@@ -6,6 +6,8 @@ name: Publish pg_clickhouse for CloudNativePG
 # The extension is pinned because the fix for LATERAL / correlated-subquery
 # crashes over foreign tables (ClickHouse/pg_clickhouse#296) is only on main
 # (unreleased 0.4).
+# Only main publishes and attests: a dispatch on another branch builds without
+# pushing, so no unmerged change can replace the tags a cluster pulls.
 
 on:
   workflow_dispatch:
@@ -16,6 +18,7 @@ on:
         default: '02505c48130e3fd7d13bf4ffb2de6bfeca76a84b'
         type: string
   push:
+    branches: [main]
     paths:
       - '.github/workflows/pg-clickhouse.yml'
       - 'docker/pg-clickhouse/**'
@@ -25,6 +28,7 @@ env:
   UPSTREAM_REF: ${{ inputs.ref || '02505c48130e3fd7d13bf4ffb2de6bfeca76a84b' }}
   PG_MAJOR: '18'
   PG_VERSION: '18.7'
+  PUBLISH: ${{ github.ref == 'refs/heads/main' }}
 
 jobs:
   docker:
@@ -58,8 +62,10 @@ jobs:
         id: meta
         run: |
           short_sha=$(printf '%s' "$UPSTREAM_REF" | cut -c1-7)
+          tidx_sha=$(printf '%s' "$GITHUB_SHA" | cut -c1-7)
           image=ghcr.io/${{ github.repository_owner }}/pg_clickhouse
-          echo "tags=${image}:${PG_VERSION}-minimal-trixie-${short_sha},${image}:${PG_VERSION}-minimal-trixie" >> "$GITHUB_OUTPUT"
+          # The tidx-<sha> tag never moves, so consumers can pin one build.
+          echo "tags=${image}:${PG_VERSION}-minimal-trixie-${short_sha},${image}:${PG_VERSION}-minimal-trixie,${image}:${PG_VERSION}-minimal-trixie-${short_sha}-tidx-${tidx_sha}" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: tempoxyz/gh-actions/vendor/docker/setup-qemu-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
@@ -68,6 +74,7 @@ jobs:
         uses: tempoxyz/gh-actions/vendor/docker/setup-buildx-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
 
       - name: Log in to GHCR
+        if: env.PUBLISH == 'true'
         uses: tempoxyz/gh-actions/vendor/docker/login-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
         with:
           registry: ghcr.io
@@ -81,7 +88,7 @@ jobs:
           context: docker/pg-clickhouse
           file: docker/pg-clickhouse/Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: true
+          push: ${{ env.PUBLISH == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           build-args: |
             CNPG_BASE=${{ env.CNPG_BASE }}
@@ -96,6 +103,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Attest the image
+        if: env.PUBLISH == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/${{ github.repository_owner }}/pg_clickhouse
