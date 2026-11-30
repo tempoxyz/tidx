@@ -22,6 +22,11 @@ on:
     paths:
       - '.github/workflows/pg-clickhouse.yml'
       - 'docker/pg-clickhouse/**'
+  # Build-only check for branch changes; PUBLISH keeps push and attest to main.
+  pull_request:
+    paths:
+      - '.github/workflows/pg-clickhouse.yml'
+      - 'docker/pg-clickhouse/**'
 
 env:
   CNPG_BASE: ghcr.io/cloudnative-pg/postgresql:18.6-minimal-trixie
@@ -64,8 +69,10 @@ jobs:
           short_sha=$(printf '%s' "$UPSTREAM_REF" | cut -c1-7)
           tidx_sha=$(printf '%s' "$GITHUB_SHA" | cut -c1-7)
           image=ghcr.io/${{ github.repository_owner }}/pg_clickhouse
-          # The tidx-<sha> tag never moves, so consumers can pin one build.
-          echo "tags=${image}:${PG_VERSION}-minimal-trixie-${short_sha},${image}:${PG_VERSION}-minimal-trixie,${image}:${PG_VERSION}-minimal-trixie-${short_sha}-tidx-${tidx_sha}" >> "$GITHUB_OUTPUT"
+          # One tag per publish (tidx commit, run and attempt), so a rerun never
+          # replaces a build a consumer pinned.
+          pin="${PG_VERSION}-minimal-trixie-${short_sha}-tidx-${tidx_sha}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "tags=${image}:${PG_VERSION}-minimal-trixie-${short_sha},${image}:${PG_VERSION}-minimal-trixie,${image}:${pin}" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: tempoxyz/gh-actions/vendor/docker/setup-qemu-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
