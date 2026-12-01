@@ -71,18 +71,27 @@ async fn wide_clickhouse_values_match_decimal_text_with_either_quoting_setting()
 
 #[tokio::test]
 #[serial(clickhouse)]
-async fn view_cli_creates_and_deletes_through_the_router() {
+async fn view_cli_creates_and_deletes_through_the_router() -> anyhow::Result<()> {
+    let chain_id = rand::random::<u64>();
+    let ch = TestClickHouse::new(&format!("analytics_{chain_id}"))?;
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse not available");
+        return Ok(());
+    }
+    // An existing namespace belongs to somebody else, even if the name collides.
+    ch.query_raw(&format!("CREATE DATABASE {}", ch.database))
+        .await?;
+    let result = exercise_view_cli(&ch, chain_id).await;
+    ch.query_raw(&format!("DROP DATABASE {} SYNC", ch.database))
+        .await?;
+    result
+}
+
+async fn exercise_view_cli(ch: &TestClickHouse, chain_id: u64) -> anyhow::Result<()> {
     use std::{collections::HashMap, net::SocketAddr, sync::Arc};
     use tidx::{api, broadcast::Broadcaster};
 
-    let ch = TestClickHouse::new(TEST_DB).unwrap();
-    if ch.wait_for_ready().await.is_err() {
-        common::skip("ClickHouse not available");
-        return;
-    }
-    ch.reset_database().await.unwrap();
-    ch.create_mock_blocks_table().await.unwrap();
-    let chain_id = 9209437;
+    ch.create_mock_blocks_table().await?;
     let engine = ClickHouseEngine::new(
         &ClickHouseConfig {
             enabled: true,
@@ -91,8 +100,7 @@ async fn view_cli_creates_and_deletes_through_the_router() {
             ..Default::default()
         },
         chain_id,
-    )
-    .unwrap();
+    )?;
     let router = api::router_shared(
         Arc::default(),
         chain_id,
@@ -102,19 +110,19 @@ async fn view_cli_creates_and_deletes_through_the_router() {
             chain_id,
             Arc::new(engine),
         )]))),
-        Arc::new(std::sync::RwLock::new(
-            api::parse_cidrs(&["127.0.0.1/32".to_string()]).unwrap(),
-        )),
+        Arc::new(std::sync::RwLock::new(api::parse_cidrs(&[
+            "127.0.0.1/32".to_string()
+        ])?)),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let mut server = tokio::task::JoinSet::new();
+    server.spawn(async move {
         axum::serve(
             listener,
             router.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await
-        .unwrap();
     });
     let chain = chain_id.to_string();
     for args in [
@@ -137,20 +145,25 @@ async fn view_cli_creates_and_deletes_through_the_router() {
             .args(["views", "--url", &url])
             .args(&args)
             .output()
-            .await
-            .unwrap();
-        assert!(
+            .await?;
+        anyhow::ensure!(
             output.status.success(),
             "{args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let present = ch.query_json("SELECT name FROM system.tables WHERE database = 'analytics_9209437' AND name IN ('cli_blocks', 'cli_blocks_mv')").await.unwrap();
-        assert_eq!(
-            present["data"].as_array().unwrap().len(),
-            if args[0] == "create" { 2 } else { 0 }
+        let present = ch.query("SELECT name FROM system.tables WHERE database = currentDatabase() AND name IN ('cli_blocks', 'cli_blocks_mv') ORDER BY name").await?;
+        let expected = if args[0] == "create" {
+            "cli_blocks\ncli_blocks_mv\n"
+        } else {
+            ""
+        };
+        anyhow::ensure!(
+            present == expected,
+            "unexpected tables after {}: {present:?}",
+            args[0]
         );
     }
-    server.abort();
+    Ok(())
 }
 
 #[tokio::test]
