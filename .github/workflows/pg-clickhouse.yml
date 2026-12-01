@@ -7,7 +7,8 @@ name: Publish pg_clickhouse for CloudNativePG
 # crashes over foreign tables (ClickHouse/pg_clickhouse#296) is only on main
 # (unreleased 0.4).
 # Only main publishes and attests: a dispatch on another branch builds without
-# pushing, so no unmerged change can replace the tags a cluster pulls.
+# pushing, so no unmerged change can replace the tags a cluster pulls. A
+# dispatch on main publishes only its run-unique pin tag.
 
 on:
   workflow_dispatch:
@@ -72,7 +73,14 @@ jobs:
           # One tag per publish (tidx commit, run and attempt), so a rerun never
           # replaces a build a consumer pinned.
           pin="${PG_VERSION}-minimal-trixie-${short_sha}-tidx-${tidx_sha}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          echo "tags=${image}:${PG_VERSION}-minimal-trixie-${short_sha},${image}:${PG_VERSION}-minimal-trixie,${image}:${pin}" >> "$GITHUB_OUTPUT"
+          tags="${image}:${pin}"
+          # Only a push to main (always the default upstream commit) moves the
+          # shared tags. A manual dispatch can name any upstream commit, so it
+          # publishes only its own pin tag and never replaces what they point to.
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            tags="${image}:${PG_VERSION}-minimal-trixie-${short_sha},${image}:${PG_VERSION}-minimal-trixie,${tags}"
+          fi
+          echo "tags=${tags}" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: tempoxyz/gh-actions/vendor/docker/setup-qemu-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
