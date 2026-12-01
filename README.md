@@ -518,6 +518,7 @@ curl "https://indexer.testnet.tempo.xyz/views?chainId=42431"
 
 ```bash
 curl -X POST "http://localhost:8080/views" \
+  -H "x-tidx-admin: 1" \
   -H "Content-Type: application/json" \
   -d '{
     "chainId": 42431,
@@ -558,7 +559,8 @@ curl "https://indexer.testnet.tempo.xyz/views/whale_holders?chainId=42431"
 #### Delete View (trusted IP only)
 
 ```bash
-curl -X DELETE "http://localhost:8080/views/whale_holders?chainId=42431"
+curl -X DELETE "http://localhost:8080/views/whale_holders?chainId=42431" \
+  -H "x-tidx-admin: 1"
 ```
 
 ```json
