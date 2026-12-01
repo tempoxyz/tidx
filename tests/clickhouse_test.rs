@@ -84,10 +84,10 @@ async fn view_cli_creates_and_deletes_through_the_router() {
     )
     .unwrap();
     let router = api::router_shared(
-        Default::default(),
+        Arc::default(),
         chain_id,
         Arc::new(Broadcaster::new()),
-        Default::default(),
+        Arc::default(),
         Arc::new(tokio::sync::RwLock::new(HashMap::from([(
             chain_id,
             Arc::new(engine),
