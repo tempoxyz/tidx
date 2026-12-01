@@ -603,27 +603,35 @@ fn spawn_sync_engine(
             }
         }
 
-        // Create sync engine with throttled pool and configured sinks (retry on transient RPC failures)
-        let mut engine = loop {
-            match SyncEngine::new(throttled_pool.clone(), sinks.clone(), &rpc_url).await {
-                Ok(e) => {
-                    break e
-                        .with_broadcaster(broadcaster)
-                        .with_batch_size(chain.batch_size)
-                        .with_concurrency(chain.concurrency)
-                        .with_backfill_first(backfill_first && chain.retention.is_none())
-                        .with_gapfill_enabled(chain.retention.is_none())
-                        .with_trust_rpc(trust_rpc);
-                }
-                Err(e) => {
-                    warn!(error = %e, chain = %chain.name, "Failed to create sync engine, retrying in 10s");
-                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                }
+        // Retry engine startup without spawning the maintenance workers a second time.
+        let mut attempt = 0u32;
+        loop {
+            let run_shutdown = shutdown_rx.resubscribe();
+            let engine = tokio::select! {
+                biased;
+                _ = shutdown_rx.recv() => return,
+                engine = SyncEngine::new(throttled_pool.clone(), sinks.clone(), &rpc_url) => engine,
+            };
+            let result = match engine {
+                Ok(engine) => engine
+                    .with_broadcaster(broadcaster.clone())
+                    .with_batch_size(chain.batch_size)
+                    .with_concurrency(chain.concurrency)
+                    .with_backfill_first(backfill_first && chain.retention.is_none())
+                    .with_gapfill_enabled(chain.retention.is_none())
+                    .with_trust_rpc(trust_rpc)
+                    .run(run_shutdown)
+                    .await,
+                Err(error) => Err(error),
+            };
+            let Err(error) = result else { return };
+            let delay = retry_delay_secs(attempt, 30);
+            attempt = attempt.saturating_add(1);
+            warn!(%error, chain = %chain.name, retry_in_secs = delay, "Sync engine failed, retrying");
+            tokio::select! {
+                _ = shutdown_rx.recv() => return,
+                () = tokio::time::sleep(std::time::Duration::from_secs(delay)) => {}
             }
-        };
-
-        if let Err(e) = engine.run(shutdown_rx).await {
-            error!(error = %e, chain = %chain.name, "Sync engine failed");
         }
     });
 }

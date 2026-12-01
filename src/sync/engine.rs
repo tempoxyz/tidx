@@ -150,7 +150,7 @@ impl SyncEngine {
             .await?
             .unwrap_or_default();
         let mut progress = SyncProgress::new(self.chain_id, state.synced_num);
-        let mut shutdown_rx = shutdown.resubscribe();
+        let mut shutdown_rx = shutdown;
 
         info!(
             chain_id = self.chain_id,
@@ -247,9 +247,9 @@ impl SyncEngine {
             .unwrap_or_default();
         let mut realtime_progress = SyncProgress::new(self.chain_id, state.tip_num);
 
-        let mut realtime_shutdown = shutdown.resubscribe();
         let gapfill_shutdown = shutdown.resubscribe();
         let receipt_shutdown = shutdown.resubscribe();
+        let mut realtime_shutdown = shutdown;
 
         info!(
             chain_id = self.chain_id,
