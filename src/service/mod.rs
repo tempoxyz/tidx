@@ -1,3 +1,5 @@
+mod numeric;
+
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
@@ -357,9 +359,7 @@ fn normalize_datetime_columns(result: &mut crate::clickhouse::QueryResult) {
 ///
 /// - `Int64`/`UInt64`: quoted string → JSON number (PG int8 is a number);
 /// - `DateTime*`: see [`normalize_datetime_columns`];
-/// - `(U)Int128`/`(U)Int256`: PG NUMERIC parity — decimal string when the
-///   value fits [`rust_decimal::Decimal`], else NULL (PG's formatter nulls
-///   values past Decimal's 96-bit mantissa, see [`try_format_column_json`]);
+/// - Wider integers already have the exact decimal string used for PG NUMERIC.
 /// - `selector_null_cols` (projection indexes): '' → NULL, undoing the
 ///   ClickHouse sink's empty-string encoding of PG NULL selectors.
 fn normalize_cold_result(
@@ -380,12 +380,10 @@ fn normalize_cold_result(
         enum Kind {
             Int64,
             UInt64,
-            BigNum,
         }
         let kind = match ch_base_type(ty) {
             "Int64" => Kind::Int64,
             "UInt64" => Kind::UInt64,
-            "Int128" | "UInt128" | "Int256" | "UInt256" => Kind::BigNum,
             _ => continue,
         };
         for row in &mut result.rows {
@@ -403,12 +401,6 @@ fn normalize_cold_result(
                     if let Ok(v) = s.parse::<u64>() {
                         *cell = serde_json::Value::Number(v.into());
                     }
-                }
-                Kind::BigNum => {
-                    *cell = match s.parse::<rust_decimal::Decimal>() {
-                        Ok(v) => serde_json::Value::String(v.to_string()),
-                        Err(_) => serde_json::Value::Null,
-                    };
                 }
             }
         }
@@ -1033,9 +1025,17 @@ async fn run_pg_query(
             message: e.to_string(),
         })
     })?;
-    let mut conn = QueryConnection { client: Some(client), preparing: false };
-    let tx = conn.client.as_mut().expect("checked-out client")
-        .transaction().await.map_err(classify_postgres_error)?;
+    let mut conn = QueryConnection {
+        client: Some(client),
+        preparing: false,
+    };
+    let tx = conn
+        .client
+        .as_mut()
+        .expect("checked-out client")
+        .transaction()
+        .await
+        .map_err(classify_postgres_error)?;
 
     let mut setup = format!("SET LOCAL statement_timeout = {}", options.timeout_ms);
     // Transaction-local settings whose values vary per request, such as the
@@ -1279,17 +1279,10 @@ fn try_format_column_json(row: &tokio_postgres::Row, idx: usize) -> Result<serde
             .map_or(serde_json::Value::Null, |v| {
                 serde_json::Value::Number(v.into())
             }),
-        Type::NUMERIC => {
-            // rust_decimal::Decimal panics (not errors) for values exceeding its
-            // 96-bit mantissa (~28 digits). Postgres NUMERIC is arbitrary precision
-            // (e.g. abi_uint() on uint256 = 78 digits), so catch the panic.
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                row.try_get::<_, Option<rust_decimal::Decimal>>(idx)
-            })) {
-                Ok(Ok(Some(v))) => serde_json::Value::String(v.to_string()),
-                _ => serde_json::Value::Null,
-            }
-        }
+        Type::NUMERIC => row
+            .try_get::<_, Option<numeric::PgNumericText>>(idx)?
+            .and_then(|v| v.0)
+            .map_or(serde_json::Value::Null, serde_json::Value::String),
         // Widen via the shortest decimal so 1.1::float4 is 1.1, as PostgreSQL
         // prints it, rather than 1.100000023841858.
         Type::FLOAT4 => row
@@ -1613,10 +1606,11 @@ mod tests {
         assert_eq!(r.rows[0][2], json!(18_446_744_073_709_551_615_u64));
         // RFC 3339 in UTC, matching PG timestamptz serialization.
         assert_eq!(r.rows[0][3], json!("2025-06-01T12:30:45.123+00:00"));
-        // Fits rust_decimal: decimal string, like PG NUMERIC.
         assert_eq!(r.rows[0][4], json!("1000000000000000000"));
-        // Exceeds Decimal's 96-bit mantissa: NULL, matching PG's formatter.
-        assert_eq!(r.rows[0][5], J::Null);
+        assert_eq!(
+            r.rows[0][5],
+            json!("115792089237316195423570985008687907853269984665640564039457584007913129639935")
+        );
     }
 
     #[test]
