@@ -437,7 +437,10 @@ impl ClickHouseEngine {
             });
         }
 
-        let mut result = parse_query_response(&json_response)?;
+        let mut result = crate::query::query_cpu_task("ClickHouse response decoding", move || {
+            parse_query_response(&json_response)
+        })
+        .await??;
         result.query_time_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
         Ok(result)
     }

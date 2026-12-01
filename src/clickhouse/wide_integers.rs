@@ -1,10 +1,11 @@
 use super::CompactResponse;
 use anyhow::{Result, ensure};
+use jiter::{Jiter, Peek};
 use serde::Deserialize;
 use serde_json::{Number, Value, value::RawValue};
 use sqlparser::dialect::ClickHouseDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 /// The default JSON decoder is exact up to u64/i64. ClickHouse can emit larger
 /// integers without quotes. Only read their original tokens for result columns
@@ -38,7 +39,7 @@ pub(super) fn restore(body: &str, response: &mut CompactResponse) -> Result<()> 
             let Some(cell) = row.get_mut(*index) else {
                 continue;
             };
-            if cell.is_string() || cell.is_null() {
+            if !ty.needs_original_token(cell) {
                 continue;
             }
             if raw_rows.is_none() {
@@ -51,7 +52,12 @@ pub(super) fn restore(body: &str, response: &mut CompactResponse) -> Result<()> 
                 raw_cells = Some(serde_json::from_str(raw_row.get())?);
             }
             if let Some(raw) = raw_cells.as_ref().and_then(|cells| cells.get(*index)) {
-                restore_cell(cell, raw, Some(ty))?;
+                let mut input = Jiter::new(raw.get().as_bytes());
+                let peek = input.peek()?;
+                // Release the first decoding before allocating its replacement.
+                drop(cell.take());
+                *cell = ty.decode(&mut input, peek)?;
+                input.finish()?;
             }
         }
     }
@@ -66,11 +72,14 @@ const MAX_TYPE_DEPTH: usize = 32;
 /// Only the parts of ClickHouse type metadata that affect JSON number decoding.
 enum ColumnType {
     WideInt,
-    FloatOrDecimal,
+    Plain,
     Unknown,
     Array(Box<Self>),
     Map(Box<Self>),
-    Tuple(Vec<(Option<String>, Self)>),
+    Tuple {
+        fields: Vec<Self>,
+        names: HashMap<String, usize>,
+    },
 }
 
 impl ColumnType {
@@ -100,7 +109,9 @@ impl ColumnType {
         match name {
             "Int128" | "UInt128" | "Int256" | "UInt256" => return Ok(Self::WideInt),
             "Float32" | "Float64" | "BFloat16" | "Decimal" | "Decimal32" | "Decimal64"
-            | "Decimal128" | "Decimal256" => return Ok(Self::FloatOrDecimal),
+            | "Decimal128" | "Decimal256" | "Bool" | "String" | "FixedString" | "Int8"
+            | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64" | "Date"
+            | "Date32" | "DateTime" | "DateTime64" => return Ok(Self::Plain),
             "Nullable"
             | "LowCardinality"
             | "Array"
@@ -131,11 +142,18 @@ impl ColumnType {
         });
         let child = |tokens: &[Token]| Self::from_tokens(tokens, depth + 1);
         Ok(match name {
-            "Array" => Self::Array(Box::new(child(args.next().unwrap_or_default())?)),
-            "Map" => Self::Map(Box::new(child(args.nth(1).unwrap_or_default())?)),
+            "Array" => match child(args.next().unwrap_or_default())? {
+                Self::Plain => Self::Plain,
+                item => Self::Array(Box::new(item)),
+            },
+            "Map" => match child(args.nth(1).unwrap_or_default())? {
+                Self::Plain => Self::Plain,
+                item => Self::Map(Box::new(item)),
+            },
             "SimpleAggregateFunction" => child(args.nth(1).unwrap_or_default())?,
             "Tuple" | "Nested" => {
                 let mut fields = Vec::new();
+                let mut names = HashMap::new();
                 for arg in args.filter(|arg| !arg.is_empty()) {
                     // Named fields have two successive words. An unnamed
                     // parameterized type has an opening paren after its name.
@@ -145,9 +163,15 @@ impl ColumnType {
                         }
                         _ => (None, arg),
                     };
-                    fields.push((name, child(ty)?));
+                    if let Some(name) = name {
+                        names.insert(name, fields.len());
+                    }
+                    fields.push(child(ty)?);
                 }
-                let tuple = Self::Tuple(fields);
+                if fields.iter().all(|field| matches!(field, Self::Plain)) {
+                    return Ok(Self::Plain);
+                }
+                let tuple = Self::Tuple { fields, names };
                 if name == "Nested" {
                     Self::Array(Box::new(tuple))
                 } else {
@@ -157,6 +181,98 @@ impl ColumnType {
             // Nullable and LowCardinality share their child's JSON representation.
             _ => child(args.next().unwrap_or_default())?,
         })
+    }
+
+    fn element(&self, index: usize) -> &Self {
+        match self {
+            Self::Array(item) => item,
+            Self::Tuple { fields, .. } => fields.get(index).unwrap_or(&Self::Unknown),
+            _ => &Self::Unknown,
+        }
+    }
+
+    fn member(&self, name: &str) -> &Self {
+        match self {
+            Self::Map(item) => item,
+            Self::Tuple { fields, names } => names
+                .get(name)
+                .map(|&i| &fields[i])
+                .unwrap_or(&Self::Unknown),
+            _ => &Self::Unknown,
+        }
+    }
+
+    fn needs_original_token(&self, value: &Value) -> bool {
+        if matches!(self, Self::Plain) {
+            return false;
+        }
+        match value {
+            Value::Number(n) => {
+                matches!(self, Self::WideInt) || matches!(self, Self::Unknown) && n.is_f64()
+            }
+            Value::Array(values) => values
+                .iter()
+                .enumerate()
+                .any(|(i, v)| self.element(i).needs_original_token(v)),
+            Value::Object(values) => values
+                .iter()
+                .any(|(k, v)| self.member(k).needs_original_token(v)),
+            _ => false,
+        }
+    }
+
+    /// The initial serde_json parse validates the document and its recursion
+    /// limit. This cursor advances through a selected cell exactly once.
+    fn decode(&self, input: &mut Jiter<'_>, peek: Peek) -> Result<Value> {
+        if !matches!(self, Self::Plain) {
+            match peek {
+                Peek::Array => {
+                    let mut values = Vec::new();
+                    let mut next = input.known_array()?;
+                    while let Some(item) = next {
+                        values.push(self.element(values.len()).decode(input, item)?);
+                        next = input.array_step()?;
+                    }
+                    return Ok(Value::Array(values));
+                }
+                Peek::Object => {
+                    let mut values = serde_json::Map::new();
+                    let mut next = input.known_object()?;
+                    while let Some(key) = next {
+                        let key = key.to_owned();
+                        let item = input.peek()?;
+                        let value = self.member(&key).decode(input, item)?;
+                        values.insert(key, value);
+                        next = input.next_key()?;
+                    }
+                    return Ok(Value::Object(values));
+                }
+                _ if peek.is_num() => {
+                    let token = std::str::from_utf8(input.known_number_bytes(peek)?)?;
+                    if !token.contains(['.', 'e', 'E']) {
+                        if matches!(self, Self::WideInt) {
+                            return Ok(Value::String(token.to_owned()));
+                        }
+                        if matches!(self, Self::Unknown)
+                            && token.parse::<u64>().is_err()
+                            && token.parse::<i64>().is_err()
+                        {
+                            return Ok(match lossless_json_float(token) {
+                                Some(n) => Value::Number(n),
+                                None => Value::String(token.to_owned()),
+                            });
+                        }
+                    }
+                    return Ok(serde_json::from_str(token)?);
+                }
+                _ => {}
+            }
+        }
+        // Keep serde_json's normal representation for an entire ordinary
+        // subtree or scalar. None of its children require type-directed decoding.
+        let start = input.current_index();
+        input.known_skip(peek)?;
+        Ok(serde_json::from_slice(input.slice_to_current(start))?)
     }
 }
 
@@ -174,64 +290,6 @@ fn lossless_json_float(token: &str) -> Option<Number> {
         rendered.strip_suffix(".0").unwrap_or(&rendered) == token
     };
     matches.then_some(number)
-}
-
-fn restore_cell(
-    value: &mut Value,
-    raw: &RawValue,
-    ty: Option<&ColumnType>,
-) -> serde_json::Result<()> {
-    match value {
-        Value::Number(number) => {
-            let wide = matches!(ty, Some(ColumnType::WideInt));
-            let token = raw.get();
-            if !token.contains(['.', 'e', 'E']) {
-                if wide {
-                    *value = Value::String(token.to_owned());
-                } else if number.is_f64() && matches!(ty, None | Some(ColumnType::Unknown)) {
-                    *value = match lossless_json_float(token) {
-                        Some(n) => Value::Number(n),
-                        None => Value::String(token.to_owned()),
-                    };
-                }
-            }
-        }
-        Value::Array(values) => {
-            let items: Vec<&RawValue> = serde_json::from_str(raw.get())?;
-            for (i, (value, raw)) in values.iter_mut().zip(items).enumerate() {
-                let child = match ty {
-                    Some(ColumnType::Array(item)) => Some(item.as_ref()),
-                    Some(ColumnType::Tuple(fields)) => fields.get(i).map(|(_, ty)| ty),
-                    _ => None,
-                };
-                restore_cell(value, raw, child)?;
-            }
-        }
-        Value::Object(values) => {
-            let mut items: BTreeMap<String, &RawValue> = serde_json::from_str(raw.get())?;
-            if let Some(ColumnType::Tuple(fields)) = ty {
-                for (name, ty) in fields {
-                    if let Some(name) = name
-                        && let Some(raw) = items.remove(name)
-                        && let Some(value) = values.get_mut(name)
-                    {
-                        restore_cell(value, raw, Some(ty))?;
-                    }
-                }
-            }
-            let child = match ty {
-                Some(ColumnType::Map(item)) => Some(item.as_ref()),
-                _ => None,
-            };
-            for (key, raw) in items {
-                if let Some(value) = values.get_mut(&key) {
-                    restore_cell(value, raw, child)?;
-                }
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -342,6 +400,16 @@ mod tests {
                 json!([[{"values":[1e20,-5e19,1.8446744073709552e19,"18446744073709551616","18446744073709551617"]}]])
             );
         }
+    }
+
+    #[test]
+    fn streaming_mixed_cells_keep_strings_plain_subtrees_and_last_object_keys() {
+        let body = r#"{"meta":[{"type":"Tuple(amount UInt256, labels Array(String), sample Dynamic)","name":"v"}],"data":[[{"labels":["123","a\"b"],"amount":9,"sample":{"n":18446744073709551617,"n":"last","a":[null,true,{"n":18446744073709551619}]}}]]}"#;
+        let result = parse_query_response(body).unwrap();
+        assert_eq!(
+            json!(result.rows),
+            json!([[{"labels":["123","a\"b"],"amount":"9","sample":{"n":"last","a":[null,true,{"n":"18446744073709551619"}]}}]])
+        );
     }
 
     #[test]

@@ -44,6 +44,7 @@ form_urlencoded = "1"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
+jiter = { version = "0.19", default-features = false }
 serde_json = { version = "1", features = ["raw_value"] }
 toml = "0.8"
 toml_edit = "0.22"
