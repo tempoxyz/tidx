@@ -787,7 +787,7 @@ async fn handle_query_live(
                                         .event("error")
                                         .json_data(serde_json::json!({ "ok": false, "error": e.to_string() }))
                                         .unwrap());
-                                    continue;
+                                    return;
                                 }
                             }
                         }
