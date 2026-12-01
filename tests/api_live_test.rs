@@ -500,16 +500,21 @@ async fn test_query_live_streams_each_new_block() {
 
 #[tokio::test]
 #[serial(db)]
-async fn live_query_ends_after_one_permanent_block_filter_error() {
+async fn live_query_ends_after_one_block_query_preparation_error() {
     let db = TestDb::empty().await;
     db.truncate_all().await;
     let broadcaster = Arc::new(Broadcaster::new());
     let (pools, chain_id) = make_pools(db.pool.clone());
     let mut app = make_test_service(pools, chain_id, broadcaster.clone()).await;
+    // The query is within the size limit as sent. Printing it back with the block
+    // filter adds a space after every comma, which puts the block query past it.
+    let list = vec!["1"; 30_000].join(",");
     let response = app
         .call(
             Request::builder()
-                .uri("/query?sql=SELECT%201%20UNION%20SELECT%202&chainId=1&live=true")
+                .uri(format!(
+                    "/query?sql=SELECT%20num%20FROM%20blocks%20WHERE%20num%20IN({list})&chainId=1&live=true"
+                ))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -533,10 +538,7 @@ async fn live_query_ends_after_one_permanent_block_filter_error() {
     let events = std::str::from_utf8(&body).unwrap();
     assert_eq!(events.matches("event: result").count(), 1, "{events}");
     assert_eq!(events.matches("event: error").count(), 1, "{events}");
-    assert!(
-        events.contains("Live mode requires a simple SELECT"),
-        "{events}"
-    );
+    assert!(events.contains("Query too large"), "{events}");
 }
 
 #[test]
