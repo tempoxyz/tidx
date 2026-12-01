@@ -190,8 +190,14 @@ pub async fn run(args: Args) -> Result<()> {
                 signature,
             };
 
-            let resp: CreateViewResponse =
-                client.post(&url).header(ADMIN_MUTATION_HEADER, "1").json(&req).send().await?.json().await?;
+            let resp: CreateViewResponse = client
+                .post(&url)
+                .header(ADMIN_MUTATION_HEADER, "1")
+                .json(&req)
+                .send()
+                .await?
+                .json()
+                .await?;
 
             if !resp.ok {
                 anyhow::bail!(
@@ -208,7 +214,13 @@ pub async fn run(args: Args) -> Result<()> {
 
         ViewsCommand::Delete { chain_id, name } => {
             let url = format!("{}/views/{}?chainId={}", base_url, name, chain_id);
-            let resp: DeleteViewResponse = client.delete(&url).header(ADMIN_MUTATION_HEADER, "1").send().await?.json().await?;
+            let resp: DeleteViewResponse = client
+                .delete(&url)
+                .header(ADMIN_MUTATION_HEADER, "1")
+                .send()
+                .await?
+                .json()
+                .await?;
 
             if !resp.ok {
                 anyhow::bail!(

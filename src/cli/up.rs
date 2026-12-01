@@ -613,15 +613,17 @@ fn spawn_sync_engine(
                 engine = SyncEngine::new(throttled_pool.clone(), sinks.clone(), &rpc_url) => engine,
             };
             let result = match engine {
-                Ok(engine) => engine
-                    .with_broadcaster(broadcaster.clone())
-                    .with_batch_size(chain.batch_size)
-                    .with_concurrency(chain.concurrency)
-                    .with_backfill_first(backfill_first && chain.retention.is_none())
-                    .with_gapfill_enabled(chain.retention.is_none())
-                    .with_trust_rpc(trust_rpc)
-                    .run(run_shutdown)
-                    .await,
+                Ok(engine) => {
+                    engine
+                        .with_broadcaster(broadcaster.clone())
+                        .with_batch_size(chain.batch_size)
+                        .with_concurrency(chain.concurrency)
+                        .with_backfill_first(backfill_first && chain.retention.is_none())
+                        .with_gapfill_enabled(chain.retention.is_none())
+                        .with_trust_rpc(trust_rpc)
+                        .run(run_shutdown)
+                        .await
+                }
                 Err(error) => Err(error),
             };
             let Err(error) = result else { return };

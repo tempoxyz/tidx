@@ -97,10 +97,12 @@ fn parse_single_statement_from_tokens(
 /// ClickHouse. See [reject_postgres_lexer_mismatch_tokens].
 pub(crate) fn reject_postgres_lexer_mismatches(sql: &str) -> Result<()> {
     let may_mismatch = sql.contains('\r')
-        || sql
-            .as_bytes()
-            .windows(2)
-            .any(|pair| matches!(pair, [b'r' | b'R', b'\'' | b'"'] | [b'b' | b'B', b'"'] | [b'e' | b'E', b'\'']));
+        || sql.as_bytes().windows(2).any(|pair| {
+            matches!(
+                pair,
+                [b'r' | b'R', b'\'' | b'"'] | [b'b' | b'B', b'"'] | [b'e' | b'E', b'\'']
+            )
+        });
     if !may_mismatch {
         return Ok(());
     }

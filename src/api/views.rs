@@ -13,7 +13,6 @@ use crate::query::{
     EventSignature, apply_event_signature_ctes_clickhouse, validate_clickhouse_query,
 };
 
-
 fn require_admin_mutation(
     headers: &HeaderMap,
     state: &AppState,
