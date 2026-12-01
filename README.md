@@ -428,7 +428,13 @@ tidx upgrade
 
 ## HTTP API
 
-tidx exposes a HTTP API for querying the indexer.
+tidx exposes an HTTP API for querying the indexer.
+
+The PostgreSQL, ClickHouse and tiered query routes return block timestamps as
+RFC 3339 strings in UTC with a `+00:00` offset. Whole seconds have no fractional
+part. Otherwise the formatter uses 3, 6 or 9 digits, whichever shortest group
+preserves the stored precision. For example, 123 milliseconds is formatted as
+`2026-09-11T22:38:08.123+00:00`.
 
 The PostgreSQL query validator rejects `replace()` (including nested calls) because
 it can allocate large intermediate strings even when the final result is small.
@@ -446,7 +452,7 @@ Hosted endpoints:
 ```bash
 # Point lookup (tiered by default: hot rows from PostgreSQL, archived rows from ClickHouse)
 curl "https://indexer.tempo.xyz/query?chainId=4217&sql=SELECT * FROM blocks WHERE num = 12345"
-> {"columns":["num","hash","timestamp"],"rows":[[12345,"0xabc...","2024-01-01T00:00:00Z"]],"row_count":1,"engine":"tiered","ok":true}
+> {"columns":["num","hash","timestamp"],"rows":[[12345,"0xabc...","2024-01-01T00:00:00+00:00"]],"row_count":1,"engine":"tiered","ok":true}
 
 # Aggregation (native ClickHouse)
 curl "https://indexer.tempo.xyz/query?chainId=4217&engine=clickhouse&sql=SELECT type, COUNT(*) FROM txs GROUP BY type"
