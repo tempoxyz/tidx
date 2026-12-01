@@ -23,6 +23,128 @@ const TEST_DB: &str = "tidx_test";
 
 #[tokio::test]
 #[serial(clickhouse)]
+async fn wide_clickhouse_values_match_decimal_text_with_either_quoting_setting() {
+    let ch = TestClickHouse::new("default").unwrap();
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse not available");
+        return;
+    }
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: ch.url,
+            database: Some(ch.database),
+            ..Default::default()
+        },
+        1,
+    )
+    .unwrap();
+    let value = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+    for quoting in ["0", "1"] {
+        let sql = format!("SELECT toUInt256('{value}') AS n, toString(n), [n]");
+        let result = engine
+            .query_user_with_settings(
+                &sql,
+                &[],
+                5000,
+                10,
+                &[("output_format_json_quote_64bit_integers", quoting)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::json!(result.rows),
+            serde_json::json!([[value, value, [value]]])
+        );
+    }
+}
+
+#[tokio::test]
+#[serial(clickhouse)]
+async fn view_cli_creates_and_deletes_through_the_router() {
+    use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+    use tidx::{api, broadcast::Broadcaster};
+
+    let ch = TestClickHouse::new(TEST_DB).unwrap();
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse not available");
+        return;
+    }
+    ch.reset_database().await.unwrap();
+    ch.create_mock_blocks_table().await.unwrap();
+    let chain_id = 9209437;
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: ch.url.clone(),
+            database: Some(ch.database.clone()),
+            ..Default::default()
+        },
+        chain_id,
+    )
+    .unwrap();
+    let router = api::router_shared(
+        Default::default(),
+        chain_id,
+        Arc::new(Broadcaster::new()),
+        Default::default(),
+        Arc::new(tokio::sync::RwLock::new(HashMap::from([(
+            chain_id,
+            Arc::new(engine),
+        )]))),
+        Arc::new(std::sync::RwLock::new(
+            api::parse_cidrs(&["127.0.0.1/32".to_string()]).unwrap(),
+        )),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let chain = chain_id.to_string();
+    for args in [
+        vec![
+            "create",
+            "--chain-id",
+            &chain,
+            "--name",
+            "cli_blocks",
+            "--sql",
+            "SELECT num FROM blocks",
+            "--order-by",
+            "num",
+            "--engine",
+            "MergeTree()",
+        ],
+        vec!["delete", "--chain-id", &chain, "cli_blocks"],
+    ] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
+            .args(["views", "--url", &url])
+            .args(&args)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let present = ch.query_json("SELECT name FROM system.tables WHERE database = 'analytics_9209437' AND name IN ('cli_blocks', 'cli_blocks_mv')").await.unwrap();
+        assert_eq!(
+            present["data"].as_array().unwrap().len(),
+            if args[0] == "create" { 2 } else { 0 }
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test]
+#[serial(clickhouse)]
 async fn test_reward_cursor_keeps_later_deposits_and_transfers() {
     let ch = TestClickHouse::new(TEST_DB).expect("Failed to create ClickHouse client");
     if ch.wait_for_ready().await.is_err() {
