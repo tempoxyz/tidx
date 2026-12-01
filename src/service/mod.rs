@@ -1025,10 +1025,10 @@ impl RetiringConnection {
         {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                tracing::debug!(%error, "could not drain retiring PostgreSQL connection")
+                tracing::debug!(%error, "could not drain retiring PostgreSQL connection");
             }
             Err(_) => {
-                tracing::warn!("retiring unresponsive PostgreSQL connection after drain deadline")
+                tracing::warn!("retiring unresponsive PostgreSQL connection after drain deadline");
             }
         }
     }
