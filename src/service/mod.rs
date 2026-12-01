@@ -293,9 +293,7 @@ impl PostgresQuery {
 
 /// ClickHouse settings for public queries (native `engine=clickhouse` and the
 /// tiered cold arm): ISO timestamps for [`normalize_datetime_columns`].
-/// 64-bit+ integers keep ClickHouse's default quoting (exact strings;
-/// unquoted UInt256 would parse lossily as f64) — [`normalize_cold_result`]
-/// then converts per column type for the tiered cold arm.
+/// The shared response decoder preserves wide integers under either quoting setting.
 const CH_QUERY_SETTINGS: &[(&str, &str)] = &[
     ("date_time_output_format", "iso"),
     // No `final = 1`: reads match the native ClickHouse engine's semantics
