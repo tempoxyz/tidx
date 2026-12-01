@@ -380,11 +380,11 @@ mod tests {
 
     #[test]
     fn aggregate_and_nested_columns_respect_each_fields_type() {
-        let body = r#"{"meta":[{"type":"SimpleAggregateFunction(sum, UInt256)","name":"sum"},{"type":"Nested(v UInt128, f Float64)","name":"items"},{"type":"SimpleAggregateFunction(groupArrayArray, Array(UInt256))","name":"a"}],"data":[[1,[{"v":10,"f":100000000000000000000}],[7]]]}"#;
+        let body = r#"{"meta":[{"type":"SimpleAggregateFunction(sum, UInt256)","name":"sum"},{"type":"Nested(v UInt128, f Float64)","name":"items"},{"type":"SimpleAggregateFunction(groupArrayArray, Array(UInt256))","name":"a"},{"type":"Tuple(Int64, UInt256)","name":"t"}],"data":[[1,[{"v":10,"f":100000000000000000000}],[7],[42,7]]]}"#;
         let result = parse_query_response(body).unwrap();
         assert_eq!(
             json!(result.rows),
-            json!([["1",[{"v":"10","f":1e20}],["7"]]])
+            json!([["1",[{"v":"10","f":1e20}],["7"],[42,"7"]]])
         );
     }
 
@@ -414,10 +414,10 @@ mod tests {
 
     #[test]
     fn dynamic_preserves_integer_tokens_and_fractional_numbers() {
-        let body = r#"{"meta":[{"type":"Dynamic","name":"v"}],"data":[[{"a":[18446744073709551617,1.25,1e4,"007"]}]]}"#;
+        let body = r#"{"meta":[{"type":"Dynamic","name":"v"}],"data":[[{"a":[18446744073709551617,-5,1.25,1e4,"007"]}]]}"#;
         assert_eq!(
             json!(parse_query_response(body).unwrap().rows),
-            json!([[{"a":["18446744073709551617",1.25,1e4,"007"]}]])
+            json!([[{"a":["18446744073709551617",-5,1.25,1e4,"007"]}]])
         );
     }
 }
