@@ -770,17 +770,11 @@ async fn handle_query_live(
                         // The block number is a parameter, so the query is
                         // rewritten and validated once for the stream.
                         if block_query.is_none() {
-                            let filtered_sql = match inject_block_filter(&sql) {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    yield Ok(SseEvent::default()
-                                        .event("error")
-                                        .json_data(serde_json::json!({ "ok": false, "error": e.to_string() }))
-                                        .unwrap());
-                                    return;
-                                }
-                            };
-                            match PostgresQuery::prepare(&filtered_sql, &sigs, &options).await {
+                            let prepared = async {
+                                let filtered = inject_block_filter(&sql).map_err(|e| anyhow!(e))?;
+                                PostgresQuery::prepare(&filtered, &sigs, &options).await
+                            }.await;
+                            match prepared {
                                 Ok(query) => block_query = Some(query),
                                 Err(e) => {
                                     yield Ok(SseEvent::default()
