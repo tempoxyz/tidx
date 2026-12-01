@@ -92,6 +92,7 @@ async fn exercise_view_cli(ch: &TestClickHouse, chain_id: u64) -> anyhow::Result
     use tidx::{api, broadcast::Broadcaster};
 
     ch.create_mock_blocks_table().await?;
+    ch.query("INSERT INTO blocks (num) VALUES (1), (2)").await?;
     let engine = ClickHouseEngine::new(
         &ClickHouseConfig {
             enabled: true,
@@ -166,6 +167,17 @@ async fn exercise_view_cli(ch: &TestClickHouse, chain_id: u64) -> anyhow::Result
             "{args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        if args[0] == "create" {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            anyhow::ensure!(stdout.contains("Backfilled 2 rows"), "{stdout}");
+            let view = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
+                .args(["views", "--url", &url, "get"])
+                .args(["--chain-id", &chain, "cli_blocks"])
+                .output()
+                .await?;
+            let stdout = String::from_utf8_lossy(&view.stdout);
+            anyhow::ensure!(stdout.contains("Row Count:  2"), "{stdout}");
+        }
         let present = ch.query("SELECT name FROM system.tables WHERE database = currentDatabase() AND name IN ('cli_blocks', 'cli_blocks_mv') ORDER BY name").await?;
         let expected = if args[0] == "create" {
             "cli_blocks\ncli_blocks_mv\n"

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 
 use super::{ADMIN_MUTATION_HEADER, ApiError, AppState};
+use crate::clickhouse::QueryResult;
 use crate::query::{
     EventSignature, apply_event_signature_ctes_clickhouse, validate_clickhouse_query,
 };
@@ -355,13 +356,7 @@ pub async fn create_view(
         .await
         .map_err(|e| ApiError::QueryError(format!("Failed to get count: {}", e)))?;
 
-    let backfill_rows = count_result
-        .rows
-        .first()
-        .and_then(|r| r.first())
-        .and_then(|v| v.as_str())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
+    let backfill_rows = count_value(&count_result);
 
     Ok(Json(CreateViewResponse {
         ok: true,
@@ -483,13 +478,10 @@ pub async fn get_view(
 
     // Get row count
     let count_sql = format!("SELECT count() FROM {}.{}", database, name);
-    let count_result = clickhouse.query(&count_sql, &[]).await.ok();
-    let row_count = count_result
-        .and_then(|r| r.rows.first().cloned())
-        .and_then(|r| r.first().cloned())
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
+    let row_count = clickhouse
+        .query(&count_sql, &[])
+        .await
+        .map_or(0, |result| count_value(&result));
 
     Ok(Json(GetViewResponse {
         ok: true,
@@ -502,6 +494,18 @@ pub async fn get_view(
         definition,
         row_count,
     }))
+}
+
+/// Value of a `SELECT count()` result, or 0 without one. ClickHouse sends the
+/// UInt64 as a JSON number or a quoted string, depending on
+/// `output_format_json_quote_64bit_integers`.
+fn count_value(result: &QueryResult) -> u64 {
+    result
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -524,6 +528,16 @@ mod tests {
         assert!(!is_valid_view_name("123view")); // Starts with number
         assert!(!is_valid_view_name("my-view")); // Has hyphen
         assert!(!is_valid_view_name("my view")); // Has space
+    }
+
+    #[test]
+    fn test_count_value_accepts_both_integer_quoting_settings() {
+        for count in ["3", r#""3""#] {
+            let body =
+                format!(r#"{{"meta":[{{"name":"count()","type":"UInt64"}}],"data":[[{count}]]}}"#);
+            let result = crate::clickhouse::parse_query_response(&body).unwrap();
+            assert_eq!(count_value(&result), 3, "{body}");
+        }
     }
 
     fn test_state_with_trusted_localhost() -> AppState {
