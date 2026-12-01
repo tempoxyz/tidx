@@ -48,7 +48,7 @@ jobs:
   binaries:
     needs: release
     if: needs.release.outputs.published == 'true' && needs.release.outputs.tag != ''
-    uses: ./.github/workflows/binary.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+    uses: $/.github/workflows/binary.yml
     with:
       tag: ${{ needs.release.outputs.tag }}
     permissions:
@@ -59,7 +59,7 @@ jobs:
   docker:
     needs: release
     if: needs.release.outputs.published == 'true' && needs.release.outputs.tag != ''
-    uses: ./.github/workflows/docker.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+    uses: $/.github/workflows/docker.yml
     with:
       tag: ${{ needs.release.outputs.tag }}
     permissions:
