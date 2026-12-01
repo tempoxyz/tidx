@@ -999,25 +999,62 @@ impl Drop for QueryConnection {
         if let Some(runtime) = self.preparing.take()
             && let Some(client) = self.client.take()
         {
-            runtime.spawn(RetiringConnection(Some(client)).drain());
+            let started = tokio::time::Instant::now();
+            runtime.spawn(RetiringConnection(Some(client)).drain(started));
         }
     }
 }
 
-/// Own the pool slot until PostgreSQL finishes the interrupted prepare. Retire
-/// the connection even if the runtime shuts down before the drain completes.
+/// Own the pool slot while waiting for PostgreSQL to finish the interrupted
+/// prepare. Always retire the connection, including at runtime shutdown.
 struct RetiringConnection(Option<deadpool_postgres::Client>);
 
 impl RetiringConnection {
-    async fn drain(self) {
+    async fn drain(self, started: tokio::time::Instant) {
         // Transaction::drop has already queued ROLLBACK. An empty simple
         // query waits for its own ReadyForQuery after all that earlier work.
         // The existing server statement timeout also applies to the prepare.
         let client = self.0.as_ref().expect("retiring connection");
-        if let Err(error) = client.batch_execute("").await {
-            tracing::debug!(%error, "could not drain retiring PostgreSQL connection");
+        let token = client.cancel_token();
+        match wait_for_prepare_drain(
+            started,
+            client.batch_execute(""),
+            token.cancel_query(tokio_postgres::NoTls),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "could not drain retiring PostgreSQL connection")
+            }
+            Err(_) => {
+                tracing::warn!("retiring unresponsive PostgreSQL connection after drain deadline")
+            }
         }
     }
+}
+
+async fn wait_for_prepare_drain<F: Future>(
+    started: tokio::time::Instant,
+    drain: F,
+    cancel: impl Future,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    // The pool's default server statement timeout is 60 seconds. If it
+    // still hasn't answered, try cancellation on a separate connection.
+    let cancel_if_stalled = async {
+        tokio::time::sleep_until(started + std::time::Duration::from_secs(60)).await;
+        let _ = cancel.await;
+    };
+    let finish = async {
+        tokio::pin!(drain);
+        tokio::select! {
+            result = &mut drain => result,
+            () = cancel_if_stalled => drain.await,
+        }
+    };
+    // A proxy can keep TCP alive without delivering protocol replies.
+    // Give cancellation another ten seconds, then close the connection.
+    tokio::time::timeout_at(started + std::time::Duration::from_secs(70), finish).await
 }
 
 impl Drop for RetiringConnection {
@@ -1603,6 +1640,26 @@ mod tests {
     use crate::query::EventSignature;
     use insta::assert_snapshot;
     use serde_json::{Value as J, json};
+
+    #[tokio::test(start_paused = true)]
+    async fn prepare_drain_deadline_also_bounds_unanswered_cancellation() {
+        use std::{future::pending, time::Duration};
+        let (started, mut observed) = tokio::sync::oneshot::channel();
+        let cancel = async {
+            started.send(()).unwrap();
+            pending::<()>().await;
+        };
+        let started_at = tokio::time::Instant::now();
+        let drain = wait_for_prepare_drain(started_at, pending::<()>(), cancel);
+        tokio::pin!(drain);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(futures::poll!(drain.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(futures::poll!(drain.as_mut()).is_pending());
+        observed.try_recv().expect("attempted cancellation");
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(matches!(futures::poll!(drain), Poll::Ready(Err(_))));
+    }
 
     // ========================================================================
     // Tiered cold-arm normalization

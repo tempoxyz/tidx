@@ -1170,50 +1170,65 @@ async fn postgres_pool_reuses_clean_sessions_and_replaces_interrupted_prepares()
     );
     assert_eq!(backend_pid(&pool).await, pid);
 
-    // Cancel an ordinary read while its preparation is waiting for a schema lock.
-    let mut admin = db.pool.get().await.unwrap();
-    let tx = admin.transaction().await.unwrap();
-    tx.batch_execute("LOCK TABLE blocks IN ACCESS EXCLUSIVE MODE")
-        .await
-        .unwrap();
-    let reader = pool.clone();
-    let read = tokio::spawn(async move {
-        execute_query_postgres(&reader, "SELECT num FROM blocks", &[], &default_options()).await
-    });
-    let observer = db.pool.get().await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let waiting: bool = observer
-                .query_one(
-                    "SELECT EXISTS(SELECT FROM pg_locks WHERE pid = $1 AND NOT granted)",
-                    &[&pid],
-                )
-                .await
-                .unwrap()
-                .get(0);
-            if waiting {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("reader waiting for the schema lock");
-    read.abort();
-    assert!(read.await.unwrap_err().is_cancelled());
-    let status = pool.status();
-    assert_eq!(status.size, 1, "a draining connection still owns its slot");
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(50), pool.get())
+    for expire_drain in [false, true] {
+        let pid = backend_pid(&pool).await;
+        // Cancel an ordinary read while its preparation is waiting for a schema lock.
+        let mut admin = db.pool.get().await.unwrap();
+        let tx = admin.transaction().await.unwrap();
+        tx.batch_execute("LOCK TABLE blocks IN ACCESS EXCLUSIVE MODE")
             .await
-            .is_err(),
-        "a replacement checkout must wait while the prior prepare is blocked"
-    );
-    tx.rollback().await.unwrap();
-    assert_ne!(backend_pid(&pool).await, pid);
-    execute_query_postgres(&pool, "SELECT 1", &[], &default_options())
+            .unwrap();
+        let reader = pool.clone();
+        let read = tokio::spawn(async move {
+            execute_query_postgres(&reader, "SELECT num FROM blocks", &[], &default_options()).await
+        });
+        let observer = db.pool.get().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let waiting: bool = observer
+                    .query_one(
+                        "SELECT EXISTS(SELECT FROM pg_locks WHERE pid = $1 AND NOT granted)",
+                        &[&pid],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
         .await
-        .unwrap();
+        .expect("reader waiting for the schema lock");
+        read.abort();
+        assert!(read.await.unwrap_err().is_cancelled());
+        let status = pool.status();
+        assert_eq!(status.size, 1, "a draining connection still owns its slot");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), pool.get())
+                .await
+                .is_err(),
+            "a replacement checkout must wait while the prior prepare is blocked"
+        );
+        if expire_drain {
+            // Advance only the client's clock. PostgreSQL's lock remains held
+            // and its real statement timeout has not elapsed.
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(70)).await;
+            tokio::time::resume();
+            let replacement =
+                tokio::time::timeout(std::time::Duration::from_secs(2), backend_pid(&pool))
+                    .await
+                    .expect("the drain deadline must release the checkout");
+            assert_ne!(replacement, pid);
+        }
+        tx.rollback().await.unwrap();
+        assert_ne!(backend_pid(&pool).await, pid);
+        execute_query_postgres(&pool, "SELECT 1", &[], &default_options())
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]
