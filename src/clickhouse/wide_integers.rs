@@ -1,15 +1,15 @@
 use super::CompactResponse;
+use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Number, Value, value::RawValue};
-use sqlparser::ast::{ArrayElemTypeDef, DataType, StructField};
 use sqlparser::dialect::ClickHouseDialect;
-use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
 use std::collections::BTreeMap;
 
 /// The default JSON decoder is exact up to u64/i64. ClickHouse can emit larger
 /// integers without quotes. Only read their original tokens for result columns
 /// whose type can contain them.
-pub(super) fn restore(body: &str, response: &mut CompactResponse) -> serde_json::Result<()> {
+pub(super) fn restore(body: &str, response: &mut CompactResponse) -> Result<()> {
     #[derive(Deserialize)]
     struct RawRows<'a> {
         #[serde(borrow, default)]
@@ -23,7 +23,7 @@ pub(super) fn restore(body: &str, response: &mut CompactResponse) -> serde_json:
             .iter()
             .any(|name| ty.contains(name))
         {
-            let parsed = parse_column_type(ty);
+            let parsed = ColumnType::parse(ty)?;
             columns.push((index, parsed));
         }
     }
@@ -51,76 +51,112 @@ pub(super) fn restore(body: &str, response: &mut CompactResponse) -> serde_json:
                 raw_cells = Some(serde_json::from_str(raw_row.get())?);
             }
             if let Some(raw) = raw_cells.as_ref().and_then(|cells| cells.get(*index)) {
-                restore_cell(cell, raw, ty.as_ref())?;
+                restore_cell(cell, raw, Some(ty))?;
             }
         }
     }
     Ok(())
 }
 
-/// ClickHouse emits the result type of a simple aggregate as its stored value.
-/// Its function name may have parameters of its own.
-fn parse_column_type(mut ty: &str) -> Option<DataType> {
-    if let Some(args) = ty
-        .strip_prefix("SimpleAggregateFunction(")
-        .and_then(|args| args.strip_suffix(')'))
-    {
-        let mut depth = 0;
-        for (i, ch) in args.char_indices() {
-            match ch {
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                ',' if depth == 0 => {
-                    ty = args[i + 1..].trim();
-                    break;
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut parsed = Parser::new(&ClickHouseDialect {})
-        .try_with_sql(ty)
-        .ok()?
-        .parse_data_type()
-        .ok()?;
-    normalize_type(&mut parsed);
-    Some(parsed)
+// Bound temporary token storage and the depth of both construction and drop.
+// The limit applies independently to each column's type metadata.
+const MAX_TYPE_BYTES: usize = 65_536;
+const MAX_TYPE_DEPTH: usize = 32;
+
+/// Only the parts of ClickHouse type metadata that affect JSON number decoding.
+enum ColumnType {
+    WideInt,
+    FloatOrDecimal,
+    Unknown,
+    Array(Box<Self>),
+    Map(Box<Self>),
+    Tuple(Vec<(Option<String>, Self)>),
 }
 
-/// A Nested value is encoded as an array of named tuples.
-fn normalize_type(ty: &mut DataType) {
-    match ty {
-        DataType::Nested(columns) => {
-            let fields = std::mem::take(columns)
-                .into_iter()
-                .map(|column| StructField {
-                    field_name: Some(column.name),
-                    field_type: column.data_type,
-                    options: None,
-                })
-                .collect();
-            *ty = DataType::Array(ArrayElemTypeDef::Parenthesis(Box::new(DataType::Tuple(
-                fields,
-            ))));
-            normalize_type(ty);
+impl ColumnType {
+    fn parse(ty: &str) -> Result<Self> {
+        ensure!(
+            ty.len() <= MAX_TYPE_BYTES,
+            "ClickHouse result type exceeds {MAX_TYPE_BYTES} bytes"
+        );
+        // Some valid ClickHouse field names use escapes the SQL tokenizer
+        // does not recognize. Keep their values on the lossless untyped path.
+        let Ok(mut tokens) = Tokenizer::new(&ClickHouseDialect {}, ty).tokenize() else {
+            return Ok(Self::Unknown);
+        };
+        tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
+        Self::from_tokens(&tokens, 0)
+    }
+
+    fn from_tokens(tokens: &[Token], depth: usize) -> Result<Self> {
+        ensure!(
+            depth <= MAX_TYPE_DEPTH,
+            "ClickHouse result type exceeds nesting depth {MAX_TYPE_DEPTH}"
+        );
+        let [Token::Word(name), rest @ ..] = tokens else {
+            return Ok(Self::Unknown);
+        };
+        let name = name.value.as_str();
+        match name {
+            "Int128" | "UInt128" | "Int256" | "UInt256" => return Ok(Self::WideInt),
+            "Float32" | "Float64" | "BFloat16" | "Decimal" | "Decimal32" | "Decimal64"
+            | "Decimal128" | "Decimal256" => return Ok(Self::FloatOrDecimal),
+            "Nullable"
+            | "LowCardinality"
+            | "Array"
+            | "Map"
+            | "SimpleAggregateFunction"
+            | "Tuple"
+            | "Nested" => {}
+            _ => return Ok(Self::Unknown),
         }
-        DataType::Nullable(inner)
-        | DataType::LowCardinality(inner)
-        | DataType::Array(ArrayElemTypeDef::Parenthesis(inner))
-        | DataType::Map(_, inner) => normalize_type(inner),
-        DataType::Tuple(fields) => {
-            for field in fields {
-                normalize_type(&mut field.field_type);
+        let [Token::LParen, args @ .., Token::RParen] = rest else {
+            return Ok(Self::Unknown);
+        };
+
+        // Split siblings iteratively. Commas and parentheses in quoted names
+        // or strings are part of a single token.
+        let mut nesting = 0usize;
+        let mut args = args.split(|token| match token {
+            Token::LParen => {
+                nesting += 1;
+                false
             }
-        }
-        DataType::Custom(name, args)
-            if name.to_string() == "SimpleAggregateFunction" && args.len() == 2 =>
-        {
-            if let Some(inner) = parse_column_type(&args[1]) {
-                *ty = inner;
+            Token::RParen => {
+                nesting = nesting.saturating_sub(1);
+                false
             }
-        }
-        _ => {}
+            Token::Comma => nesting == 0,
+            _ => false,
+        });
+        let child = |tokens: &[Token]| Self::from_tokens(tokens, depth + 1);
+        Ok(match name {
+            "Array" => Self::Array(Box::new(child(args.next().unwrap_or_default())?)),
+            "Map" => Self::Map(Box::new(child(args.nth(1).unwrap_or_default())?)),
+            "SimpleAggregateFunction" => child(args.nth(1).unwrap_or_default())?,
+            "Tuple" | "Nested" => {
+                let mut fields = Vec::new();
+                for arg in args.filter(|arg| !arg.is_empty()) {
+                    // Named fields have two successive words. An unnamed
+                    // parameterized type has an opening paren after its name.
+                    let (name, ty) = match arg {
+                        [Token::Word(field), Token::Word(_), ..] => {
+                            (Some(field.value.clone()), &arg[1..])
+                        }
+                        _ => (None, arg),
+                    };
+                    fields.push((name, child(ty)?));
+                }
+                let tuple = Self::Tuple(fields);
+                if name == "Nested" {
+                    Self::Array(Box::new(tuple))
+                } else {
+                    tuple
+                }
+            }
+            // Nullable and LowCardinality share their child's JSON representation.
+            _ => child(args.next().unwrap_or_default())?,
+        })
     }
 }
 
@@ -143,24 +179,16 @@ fn lossless_json_float(token: &str) -> Option<Number> {
 fn restore_cell(
     value: &mut Value,
     raw: &RawValue,
-    mut ty: Option<&DataType>,
+    ty: Option<&ColumnType>,
 ) -> serde_json::Result<()> {
-    while let Some(DataType::Nullable(inner) | DataType::LowCardinality(inner)) = ty {
-        ty = Some(inner);
-    }
     match value {
         Value::Number(number) => {
-            let wide = matches!(
-                ty,
-                Some(DataType::Int128 | DataType::UInt128 | DataType::Int256 | DataType::UInt256)
-            );
+            let wide = matches!(ty, Some(ColumnType::WideInt));
             let token = raw.get();
             if !token.contains(['.', 'e', 'E']) {
                 if wide {
                     *value = Value::String(token.to_owned());
-                } else if number.is_f64()
-                    && matches!(ty, None | Some(DataType::Custom(_, _) | DataType::JSON))
-                {
+                } else if number.is_f64() && matches!(ty, None | Some(ColumnType::Unknown)) {
                     *value = match lossless_json_float(token) {
                         Some(n) => Value::Number(n),
                         None => Value::String(token.to_owned()),
@@ -172,10 +200,8 @@ fn restore_cell(
             let items: Vec<&RawValue> = serde_json::from_str(raw.get())?;
             for (i, (value, raw)) in values.iter_mut().zip(items).enumerate() {
                 let child = match ty {
-                    Some(DataType::Array(ArrayElemTypeDef::Parenthesis(item))) => {
-                        Some(item.as_ref())
-                    }
-                    Some(DataType::Tuple(fields)) => fields.get(i).map(|field| &field.field_type),
+                    Some(ColumnType::Array(item)) => Some(item.as_ref()),
+                    Some(ColumnType::Tuple(fields)) => fields.get(i).map(|(_, ty)| ty),
                     _ => None,
                 };
                 restore_cell(value, raw, child)?;
@@ -183,18 +209,18 @@ fn restore_cell(
         }
         Value::Object(values) => {
             let mut items: BTreeMap<String, &RawValue> = serde_json::from_str(raw.get())?;
-            if let Some(DataType::Tuple(fields)) = ty {
-                for field in fields {
-                    if let Some(name) = &field.field_name
-                        && let Some(raw) = items.remove(&name.value)
-                        && let Some(value) = values.get_mut(&name.value)
+            if let Some(ColumnType::Tuple(fields)) = ty {
+                for (name, ty) in fields {
+                    if let Some(name) = name
+                        && let Some(raw) = items.remove(name)
+                        && let Some(value) = values.get_mut(name)
                     {
-                        restore_cell(value, raw, Some(&field.field_type))?;
+                        restore_cell(value, raw, Some(ty))?;
                     }
                 }
             }
             let child = match ty {
-                Some(DataType::Map(_, item)) => Some(item.as_ref()),
+                Some(ColumnType::Map(item)) => Some(item.as_ref()),
                 _ => None,
             };
             for (key, raw) in items {
@@ -244,6 +270,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn result_type_depth_is_bounded_even_for_empty_results() {
+        let response = |ty: &str| json!({"meta":[{"name":"v","type":ty}],"data":[]}).to_string();
+        let depth = super::MAX_TYPE_DEPTH;
+        let at_limit = format!("{}UInt256{}", "Array(".repeat(depth), ")".repeat(depth));
+        assert!(parse_query_response(&response(&at_limit)).is_ok());
+        let err = parse_query_response(&response(&format!("Nullable({at_limit})"))).unwrap_err();
+        assert!(err.to_string().contains("nesting depth"));
+        let large_type = format!(
+            "Tuple(UInt256, `{}` String)",
+            "x".repeat(super::MAX_TYPE_BYTES)
+        );
+        assert!(
+            parse_query_response(&response(&large_type))
+                .unwrap_err()
+                .to_string()
+                .contains("bytes")
+        );
+    }
+
+    #[test]
+    fn wide_shallow_tuples_and_quoted_field_names() {
+        let ty = format!(
+            "Tuple({})",
+            (0..100)
+                .map(|i| format!("`v,({i})` UInt128"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let body = json!({"meta":[{"name":"v","type":ty}],"data":[[{"v,(99)":7}]]}).to_string();
+        assert_eq!(
+            json!(parse_query_response(&body).unwrap().rows),
+            json!([[{"v,(99)":"7"}]])
+        );
+    }
+
+    #[test]
+    fn escaped_tuple_field_can_use_untyped_fallback() {
+        let ty = r"Tuple(`a\`b` UInt128)";
+        let meta = json!([{"name":"v","type":ty}]);
+        let body = format!(r#"{{"meta":{meta},"data":[[{{"a`b":18446744073709551617}}]]}}"#);
+        let result = parse_query_response(&body).unwrap();
+        assert_eq!(
+            json!(result.rows),
+            json!([[{"a`b":"18446744073709551617"}]])
+        );
     }
 
     #[test]
