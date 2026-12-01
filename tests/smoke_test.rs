@@ -1142,6 +1142,18 @@ async fn postgres_pool_reuses_clean_sessions_and_replaces_interrupted_prepares()
             .get(0)
     }
     let pid = backend_pid(&pool).await;
+    // Local validation must finish even while the only connection is in use.
+    let checkout = pool.get().await.unwrap();
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        execute_query_postgres(&pool, "SELECT 'a\0b'", &[], &default_options()),
+    )
+    .await
+    .expect("query rejected before checkout")
+    .unwrap_err();
+    assert!(error.to_string().contains("NUL byte"), "{error}");
+    drop(checkout);
+    assert_eq!(backend_pid(&pool).await, pid);
     execute_query_postgres(&pool, "SELECT 1", &[], &default_options())
         .await
         .unwrap();

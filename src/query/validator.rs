@@ -29,6 +29,10 @@ pub fn validate_query(sql: &str) -> Result<()> {
             MAX_QUERY_LENGTH
         ));
     }
+    // The PostgreSQL wire protocol encodes statement text as a C string.
+    if sql.as_bytes().contains(&0) {
+        return Err(anyhow!("PostgreSQL query text cannot contain a NUL byte"));
+    }
     if regex_lite::Regex::new(r"(?i)\blimit\s+all\b")
         .expect("valid LIMIT ALL regex")
         .is_match(sql)
