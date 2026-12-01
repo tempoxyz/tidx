@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Args as ClapArgs, Subcommand};
 use serde::{Deserialize, Serialize};
-use tidx::api::ADMIN_MUTATION_HEADER;
+use tidx::api::{ADMIN_MUTATION_HEADER, is_valid_view_name};
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -27,6 +27,7 @@ pub enum ViewsCommand {
         #[arg(long)]
         chain_id: u64,
         /// View name
+        #[arg(value_parser = parse_view_name)]
         name: String,
     },
     /// Create a new materialized view
@@ -35,7 +36,7 @@ pub enum ViewsCommand {
         #[arg(long)]
         chain_id: u64,
         /// View name
-        #[arg(long)]
+        #[arg(long, value_parser = parse_view_name)]
         name: String,
         /// SELECT statement for the view
         #[arg(long)]
@@ -56,8 +57,19 @@ pub enum ViewsCommand {
         #[arg(long)]
         chain_id: u64,
         /// View name
+        #[arg(value_parser = parse_view_name)]
         name: String,
     },
+}
+
+fn parse_view_name(value: &str) -> Result<String, &'static str> {
+    if is_valid_view_name(value) {
+        Ok(value.to_owned())
+    } else {
+        Err(
+            "view name must start with a letter and contain at most 64 ASCII letters, digits or underscores",
+        )
+    }
 }
 
 #[derive(Serialize)]

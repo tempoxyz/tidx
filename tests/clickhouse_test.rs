@@ -130,6 +130,26 @@ async fn exercise_view_cli(ch: &TestClickHouse, chain_id: u64) -> anyhow::Result
         .await
     });
     let chain = chain_id.to_string();
+    for command in ["get", "delete"] {
+        let invalid_name = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
+            .args([
+                "views",
+                "--url",
+                &url,
+                command,
+                "--chain-id",
+                &chain,
+                "sales/q1",
+            ])
+            .output()
+            .await?;
+        anyhow::ensure!(
+            invalid_name.status.code() == Some(2)
+                && String::from_utf8_lossy(&invalid_name.stderr)
+                    .contains("view name must start with a letter"),
+            "{command} should reject an invalid view name during argument parsing"
+        );
+    }
     for args in [
         vec![
             "create",

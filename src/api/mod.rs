@@ -1,5 +1,6 @@
 pub mod head_poller;
 mod views;
+pub use views::is_valid_view_name;
 
 use std::collections::HashMap;
 use std::convert::Infallible;

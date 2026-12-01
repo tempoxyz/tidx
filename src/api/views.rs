@@ -87,8 +87,8 @@ fn forwarded_client_ip(headers: &HeaderMap, state: &AppState) -> Option<IpAddr> 
     client
 }
 
-/// Validate view name (alphanumeric + underscore only)
-fn is_valid_view_name(name: &str) -> bool {
+/// View names start with an ASCII letter and contain up to 64 letters, digits or underscores.
+pub fn is_valid_view_name(name: &str) -> bool {
     is_valid_identifier(name)
 }
 
