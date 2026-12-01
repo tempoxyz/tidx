@@ -206,9 +206,14 @@ mod tests {
             "115792089237316195423570985008687907853269984665640564039457584007913129639935",
             "-170141183460469231731687303715884105728",
         ] {
+            let ty = if value.starts_with('-') {
+                "Int256"
+            } else {
+                "UInt256"
+            };
             for token in [value.to_owned(), format!(r#""{value}""#)] {
                 let body = format!(
-                    r#"{{"meta":[{{"name":"v","type":"Nullable(Int256)"}},{{"name":"a","type":"Array(UInt256)"}},{{"name":"t","type":"Tuple(n Int64, v Int256)"}},{{"name":"m","type":"Map(String, Int256)"}}],"data":[[{token},[{token}],{{"n":42,"v":{token}}},{{"v":{token}}}],[null,[],{{}},{{}}]]}}"#
+                    r#"{{"meta":[{{"name":"v","type":"Nullable({ty})"}},{{"name":"a","type":"Array({ty})"}},{{"name":"t","type":"Tuple(n Int64, v {ty})"}},{{"name":"m","type":"Map(String, {ty})"}}],"data":[[{token},[{token}],{{"n":42,"v":{token}}},{{"v":{token}}}],[null,[],{{}},{{}}]]}}"#
                 );
                 let result = parse_query_response(&body).unwrap();
                 assert_eq!(
