@@ -996,6 +996,24 @@ fn set_config_statement(settings: &[(&str, &str)]) -> String {
     format!("SELECT {}", calls.join(", "))
 }
 
+/// A named prepare can reach PostgreSQL before the driver receives its Statement
+/// handle. Discard that session if the request ends during this window: a
+/// rollback alone does not remove a session-level prepared statement.
+struct QueryConnection {
+    client: Option<deadpool_postgres::Client>,
+    preparing: bool,
+}
+
+impl Drop for QueryConnection {
+    fn drop(&mut self) {
+        if self.preparing
+            && let Some(client) = self.client.take()
+        {
+            drop(deadpool_postgres::Client::take(client));
+        }
+    }
+}
+
 /// Run prepared SQL on PostgreSQL and stream the result rows into a
 /// [`QueryResult`]. `params` are bound to the query's `$n` placeholders, and
 /// `session_setup` statements (e.g. `SET LOCAL …`) run inside the
@@ -1010,12 +1028,14 @@ async fn run_pg_query(
     engine: &str,
 ) -> Result<QueryResult> {
     let sql = bound_row_size(sql)?;
-    let mut conn = pool.get().await.map_err(|e| {
+    let client = pool.get().await.map_err(|e| {
         anyhow::Error::new(PostgresQueryFailure::Unavailable {
             message: e.to_string(),
         })
     })?;
-    let tx = conn.transaction().await.map_err(classify_postgres_error)?;
+    let mut conn = QueryConnection { client: Some(client), preparing: false };
+    let tx = conn.client.as_mut().expect("checked-out client")
+        .transaction().await.map_err(classify_postgres_error)?;
 
     let mut setup = format!("SET LOCAL statement_timeout = {}", options.timeout_ms);
     // Transaction-local settings whose values vary per request, such as the
@@ -1059,6 +1079,7 @@ async fn run_pg_query(
         futures::pin_mut!(setup, set_config, prepare);
         let setup_sent = futures::poll!(setup.as_mut());
         let set_config_sent = futures::poll!(set_config.as_mut());
+        conn.preparing = true;
         let prepare_sent = futures::poll!(prepare.as_mut());
         match setup_sent {
             Poll::Ready(result) => result?,
@@ -1072,6 +1093,7 @@ async fn run_pg_query(
             Poll::Ready(result) => result?,
             Poll::Pending => prepare.await?,
         };
+        conn.preparing = false;
         let columns: Vec<String> = statement
             .columns()
             .iter()
