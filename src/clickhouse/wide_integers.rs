@@ -1,6 +1,6 @@
 use super::CompactResponse;
 use serde::Deserialize;
-use serde_json::{Value, value::RawValue};
+use serde_json::{Number, Value, value::RawValue};
 use sqlparser::ast::{ArrayElemTypeDef, DataType, StructField};
 use sqlparser::dialect::ClickHouseDialect;
 use sqlparser::parser::Parser;
@@ -124,6 +124,22 @@ fn normalize_type(ty: &mut DataType) {
     }
 }
 
+/// A Dynamic or JSON integer token may also be ClickHouse's fixed notation
+/// for a Float64. Keep a number if its JSON serialization preserves every digit.
+fn lossless_json_float(token: &str) -> Option<Number> {
+    let number = Number::from_f64(token.parse().ok()?)?;
+    let rendered = number.to_string();
+    let matches = if let Some((mantissa, exponent)) = rendered.split_once('e') {
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let digits = token.strip_prefix(whole)?;
+        digits.len() == exponent.parse::<usize>().ok()?
+            && digits.strip_prefix(fraction)?.bytes().all(|b| b == b'0')
+    } else {
+        rendered.strip_suffix(".0").unwrap_or(&rendered) == token
+    };
+    matches.then_some(number)
+}
+
 fn restore_cell(
     value: &mut Value,
     raw: &RawValue,
@@ -139,11 +155,17 @@ fn restore_cell(
                 Some(DataType::Int128 | DataType::UInt128 | DataType::Int256 | DataType::UInt256)
             );
             let token = raw.get();
-            // Dynamic and newly introduced container types may lack static
-            // child types. Preserve any integer that exceeded the JSON decoder's range.
-            let unknown = matches!(ty, None | Some(DataType::Custom(_, _) | DataType::JSON));
-            if (wide || (unknown && number.is_f64())) && !token.contains(['.', 'e', 'E']) {
-                *value = Value::String(token.to_owned());
+            if !token.contains(['.', 'e', 'E']) {
+                if wide {
+                    *value = Value::String(token.to_owned());
+                } else if number.is_f64()
+                    && matches!(ty, None | Some(DataType::Custom(_, _) | DataType::JSON))
+                {
+                    *value = match lossless_json_float(token) {
+                        Some(n) => Value::Number(n),
+                        None => Value::String(token.to_owned()),
+                    };
+                }
             }
         }
         Value::Array(values) => {
@@ -232,6 +254,20 @@ mod tests {
             json!(result.rows),
             json!([["1",[{"v":"10","f":1e20}],["7"]]])
         );
+    }
+
+    #[test]
+    fn untyped_integral_floats_stay_numbers_when_json_preserves_their_digits() {
+        for ty in ["Dynamic", "JSON", "Object('json')"] {
+            let body = format!(
+                r#"{{"meta":[{{"type":"{ty}","name":"v"}}],"data":[[{{"values":[100000000000000000000,-50000000000000000000,18446744073709552000,18446744073709551616,18446744073709551617]}}]]}}"#
+            );
+            let result = parse_query_response(&body).unwrap();
+            assert_eq!(
+                json!(result.rows),
+                json!([[{"values":[1e20,-5e19,1.8446744073709552e19,"18446744073709551616","18446744073709551617"]}]])
+            );
+        }
     }
 
     #[test]

@@ -57,6 +57,16 @@ async fn wide_clickhouse_values_match_decimal_text_with_either_quoting_setting()
             serde_json::json!([[value, value, [value]]])
         );
     }
+
+    // Dynamic metadata leaves both the float and the wide integer untyped.
+    let mixed = engine.query(
+        "SELECT CAST(toFloat64('1e20'), 'Dynamic'), CAST(toUInt256('18446744073709551617'), 'Dynamic') SETTINGS output_format_json_quote_64bit_integers = 0",
+        &[],
+    ).await.unwrap();
+    assert_eq!(
+        serde_json::json!(mixed.rows),
+        serde_json::json!([[1e20, "18446744073709551617"]])
+    );
 }
 
 #[tokio::test]
