@@ -1000,16 +1000,34 @@ impl Drop for QueryConnection {
             && let Some(client) = self.client.take()
         {
             let started = tokio::time::Instant::now();
-            runtime.spawn(RetiringConnection(Some(client)).drain(started));
+            runtime.spawn(QueryConnectionCleanup(Some(client)).drain(started));
         }
     }
 }
 
 /// Own the pool slot while waiting for PostgreSQL to finish the interrupted
-/// prepare. Always retire the connection, including at runtime shutdown.
-struct RetiringConnection(Option<deadpool_postgres::Client>);
+/// prepare. Retire the connection unless the reuse check confirms it is clean.
+struct QueryConnectionCleanup(Option<deadpool_postgres::Client>);
 
-impl RetiringConnection {
+impl QueryConnectionCleanup {
+    async fn verify_reuse(mut self, sql: String, started: tokio::time::Instant) {
+        let client = self.0.as_ref().expect("checked-out client");
+        let params: &[(&(dyn ToSql + Sync), Type)] = &[(&sql, Type::TEXT)];
+        let check = client.query_typed_one(
+            "SELECT NOT EXISTS (SELECT FROM pg_catalog.pg_prepared_statements WHERE statement = $1)",
+            params,
+        );
+        let deadline = started + crate::db::POOL_RECYCLE_TIMEOUT;
+        if let Ok(Ok(row)) = tokio::time::timeout_at(deadline, check).await
+            && row.try_get(0).unwrap_or(false)
+        {
+            // Confirmed clean. Dropping the checkout returns it to the pool.
+            drop(self.0.take());
+        } else {
+            self.drain(started).await;
+        }
+    }
+
     async fn drain(self, started: tokio::time::Instant) {
         // Transaction::drop has already queued ROLLBACK. An empty simple
         // query waits for its own ReadyForQuery after all that earlier work.
@@ -1057,7 +1075,7 @@ async fn wait_for_prepare_drain<F: Future>(
     tokio::time::timeout_at(started + std::time::Duration::from_secs(70), finish).await
 }
 
-impl Drop for RetiringConnection {
+impl Drop for QueryConnectionCleanup {
     fn drop(&mut self) {
         if let Some(client) = self.0.take() {
             drop(deadpool_postgres::Client::take(client));
@@ -1203,25 +1221,16 @@ async fn run_pg_query(
             result
         }
         Ok(Err(e)) => {
-            // A database parse error usually leaves no statement behind. Check
-            // after rollback with an unnamed query before reusing the session.
-            // Dropping this cleanup at any await still retires the connection.
+            // Report the query error immediately. The pool's reuse check has
+            // its own budget and keeps the checkout until it is safe to reuse.
             if conn.preparing.is_some()
                 && e.downcast_ref::<tokio_postgres::Error>()
                     .is_some_and(|e| e.as_db_error().is_some())
             {
                 // Dropping the transaction queues ROLLBACK before the check.
                 drop(tx);
-                let check_params: &[(&(dyn ToSql + Sync), Type)] = &[(&sql, Type::TEXT)];
-                let check = conn.client.as_ref().expect("checked-out client").query_typed_one(
-                    "SELECT NOT EXISTS (SELECT FROM pg_catalog.pg_prepared_statements WHERE statement = $1)",
-                    check_params,
-                );
-                if let Ok(Ok(row)) = tokio::time::timeout_at((start + timeout).into(), check).await
-                    && row.try_get(0).unwrap_or(false)
-                {
-                    conn.preparing = None;
-                }
+                let cleanup = QueryConnectionCleanup(conn.client.take());
+                tokio::spawn(cleanup.verify_reuse(sql, tokio::time::Instant::now()));
             }
             return Err(classify_query_execution_error(e));
         }

@@ -1163,11 +1163,20 @@ async fn postgres_pool_reuses_clean_sessions_and_replaces_interrupted_prepares()
             &pool,
             "SELECT missing_column FROM blocks",
             &[],
-            &default_options()
+            &QueryOptions {
+                timeout_ms: 100,
+                ..default_options()
+            }
         )
         .await
         .is_err()
     );
+    // The error was delivered while the reuse check still owns the slot.
+    // Its budget extends past the original request deadline.
+    assert_eq!(pool.status().available, 0);
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    tokio::time::resume();
     assert_eq!(backend_pid(&pool).await, pid);
 
     for expire_drain in [false, true] {
