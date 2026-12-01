@@ -114,6 +114,10 @@ async fn exercise_view_cli(ch: &TestClickHouse, chain_id: u64) -> anyhow::Result
             "127.0.0.1/32".to_string()
         ])?)),
     );
+    // A retired API URL points to a read-only endpoint.
+    let retired =
+        axum::Router::new().fallback(async || axum::response::Redirect::temporary("/health"));
+    let router = router.nest("/retired", retired);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
     let mut server = tokio::task::JoinSet::new();
@@ -141,6 +145,17 @@ async fn exercise_view_cli(ch: &TestClickHouse, chain_id: u64) -> anyhow::Result
         ],
         vec!["delete", "--chain-id", &chain, "cli_blocks"],
     ] {
+        let redirected = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
+            .args(["views", "--url", &format!("{url}/retired")])
+            .args(&args)
+            .output()
+            .await?;
+        let stderr = String::from_utf8_lossy(&redirected.stderr);
+        anyhow::ensure!(
+            !redirected.status.success() && stderr.contains("View mutation received HTTP 307"),
+            "expected {} to report the redirect: {stderr}",
+            args[0]
+        );
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
             .args(["views", "--url", &url])
             .args(&args)

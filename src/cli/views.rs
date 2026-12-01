@@ -122,14 +122,36 @@ struct DeleteViewResponse {
     ok: bool,
 }
 
+async fn send_mutation<T: serde::de::DeserializeOwned>(
+    method: reqwest::Method,
+    url: &str,
+    body: Option<&CreateViewRequest>,
+) -> Result<T> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let mut request = client
+        .request(method, url)
+        .header(ADMIN_MUTATION_HEADER, "1");
+    if let Some(body) = body {
+        request = request.json(body);
+    }
+    let response = request.send().await?;
+    anyhow::ensure!(
+        !response.status().is_redirection(),
+        "View mutation received HTTP {}. Set --url to the final TIDX API URL.",
+        response.status()
+    );
+    Ok(response.json().await?)
+}
+
 pub async fn run(args: Args) -> Result<()> {
-    let client = reqwest::Client::new();
     let base_url = args.url.trim_end_matches('/');
 
     match args.command {
         ViewsCommand::List { chain_id } => {
             let url = format!("{}/views?chainId={}", base_url, chain_id);
-            let resp: ListViewsResponse = client.get(&url).send().await?.json().await?;
+            let resp: ListViewsResponse = reqwest::get(&url).await?.json().await?;
 
             if !resp.ok {
                 anyhow::bail!(
@@ -152,7 +174,7 @@ pub async fn run(args: Args) -> Result<()> {
 
         ViewsCommand::Get { chain_id, name } => {
             let url = format!("{}/views/{}?chainId={}", base_url, name, chain_id);
-            let resp: GetViewResponse = client.get(&url).send().await?.json().await?;
+            let resp: GetViewResponse = reqwest::get(&url).await?.json().await?;
 
             if !resp.ok {
                 anyhow::bail!(
@@ -190,14 +212,8 @@ pub async fn run(args: Args) -> Result<()> {
                 signature,
             };
 
-            let resp: CreateViewResponse = client
-                .post(&url)
-                .header(ADMIN_MUTATION_HEADER, "1")
-                .json(&req)
-                .send()
-                .await?
-                .json()
-                .await?;
+            let resp: CreateViewResponse =
+                send_mutation(reqwest::Method::POST, &url, Some(&req)).await?;
 
             if !resp.ok {
                 anyhow::bail!(
@@ -214,13 +230,8 @@ pub async fn run(args: Args) -> Result<()> {
 
         ViewsCommand::Delete { chain_id, name } => {
             let url = format!("{}/views/{}?chainId={}", base_url, name, chain_id);
-            let resp: DeleteViewResponse = client
-                .delete(&url)
-                .header(ADMIN_MUTATION_HEADER, "1")
-                .send()
-                .await?
-                .json()
-                .await?;
+            let resp: DeleteViewResponse =
+                send_mutation(reqwest::Method::DELETE, &url, None).await?;
 
             if !resp.ok {
                 anyhow::bail!(
