@@ -1,7 +1,7 @@
 use super::CompactResponse;
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
-use sqlparser::ast::{ArrayElemTypeDef, DataType};
+use sqlparser::ast::{ArrayElemTypeDef, DataType, StructField};
 use sqlparser::dialect::ClickHouseDialect;
 use sqlparser::parser::Parser;
 use std::collections::BTreeMap;
@@ -23,10 +23,7 @@ pub(super) fn restore(body: &str, response: &mut CompactResponse) -> serde_json:
             .iter()
             .any(|name| ty.contains(name))
         {
-            let parsed = Parser::new(&ClickHouseDialect {})
-                .try_with_sql(ty)
-                .and_then(|mut parser| parser.parse_data_type())
-                .ok();
+            let parsed = parse_column_type(ty);
             columns.push((index, parsed));
         }
     }
@@ -61,6 +58,72 @@ pub(super) fn restore(body: &str, response: &mut CompactResponse) -> serde_json:
     Ok(())
 }
 
+/// ClickHouse emits the result type of a simple aggregate as its stored value.
+/// Its function name may have parameters of its own.
+fn parse_column_type(mut ty: &str) -> Option<DataType> {
+    if let Some(args) = ty
+        .strip_prefix("SimpleAggregateFunction(")
+        .and_then(|args| args.strip_suffix(')'))
+    {
+        let mut depth = 0;
+        for (i, ch) in args.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    ty = args[i + 1..].trim();
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut parsed = Parser::new(&ClickHouseDialect {})
+        .try_with_sql(ty)
+        .ok()?
+        .parse_data_type()
+        .ok()?;
+    normalize_type(&mut parsed);
+    Some(parsed)
+}
+
+/// A Nested value is encoded as an array of named tuples.
+fn normalize_type(ty: &mut DataType) {
+    match ty {
+        DataType::Nested(columns) => {
+            let fields = std::mem::take(columns)
+                .into_iter()
+                .map(|column| StructField {
+                    field_name: Some(column.name),
+                    field_type: column.data_type,
+                    options: None,
+                })
+                .collect();
+            *ty = DataType::Array(ArrayElemTypeDef::Parenthesis(Box::new(DataType::Tuple(
+                fields,
+            ))));
+            normalize_type(ty);
+        }
+        DataType::Nullable(inner)
+        | DataType::LowCardinality(inner)
+        | DataType::Array(ArrayElemTypeDef::Parenthesis(inner))
+        | DataType::Map(_, inner) => normalize_type(inner),
+        DataType::Tuple(fields) => {
+            for field in fields {
+                normalize_type(&mut field.field_type);
+            }
+        }
+        DataType::Custom(name, args)
+            if name.to_string() == "SimpleAggregateFunction" && args.len() == 2 =>
+        {
+            if let Some(inner) = parse_column_type(&args[1]) {
+                *ty = inner;
+            }
+        }
+        _ => {}
+    }
+}
+
 fn restore_cell(
     value: &mut Value,
     raw: &RawValue,
@@ -78,7 +141,8 @@ fn restore_cell(
             let token = raw.get();
             // Dynamic and newly introduced container types may lack static
             // child types. Preserve any integer that exceeded the JSON decoder's range.
-            if (wide || number.is_f64()) && !token.contains(['.', 'e', 'E']) {
+            let unknown = matches!(ty, None | Some(DataType::Custom(_, _) | DataType::JSON));
+            if (wide || (unknown && number.is_f64())) && !token.contains(['.', 'e', 'E']) {
                 *value = Value::String(token.to_owned());
             }
         }
@@ -153,6 +217,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn aggregate_and_nested_columns_respect_each_fields_type() {
+        let body = r#"{"meta":[{"type":"SimpleAggregateFunction(sum, UInt256)","name":"sum"},{"type":"Nested(v UInt128, f Float64)","name":"items"},{"type":"SimpleAggregateFunction(groupArrayArray, Array(UInt256))","name":"a"}],"data":[[1,[{"v":10,"f":100000000000000000000}],[7]]]}"#;
+        let result = parse_query_response(body).unwrap();
+        assert_eq!(
+            json!(result.rows),
+            json!([["1",[{"v":"10","f":1e20}],["7"]]])
+        );
     }
 
     #[test]
