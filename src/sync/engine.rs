@@ -136,19 +136,25 @@ impl SyncEngine {
     /// - Gap-fill: fills any gaps in background using detect_gaps
     ///
     /// If backfill_first is true, completes all backfill before starting realtime.
-    pub async fn run(&mut self, shutdown: broadcast::Receiver<()>) -> Result<()> {
+    pub async fn run(&mut self, mut shutdown: broadcast::Receiver<()>) -> Result<()> {
+        let state = tokio::select! {
+            biased;
+            _ = shutdown.recv() => return Ok(()),
+            state = load_sync_state(self.pool(), self.chain_id) => state?.unwrap_or_default(),
+        };
         if self.backfill_first {
-            self.run_backfill_first(shutdown).await
+            self.run_backfill_first(state, shutdown).await
         } else {
-            self.run_concurrent(shutdown).await
+            self.run_concurrent(state, shutdown).await
         }
     }
 
     /// Run backfill to completion, then switch to realtime sync.
-    async fn run_backfill_first(&mut self, shutdown: broadcast::Receiver<()>) -> Result<()> {
-        let state = load_sync_state(self.pool(), self.chain_id)
-            .await?
-            .unwrap_or_default();
+    async fn run_backfill_first(
+        &mut self,
+        state: SyncState,
+        shutdown: broadcast::Receiver<()>,
+    ) -> Result<()> {
         let mut progress = SyncProgress::new(self.chain_id, state.synced_num);
         let mut shutdown_rx = shutdown;
 
@@ -241,10 +247,11 @@ impl SyncEngine {
     }
 
     /// Run realtime, gap-fill, and receipt backfill concurrently (default mode).
-    async fn run_concurrent(&mut self, shutdown: broadcast::Receiver<()>) -> Result<()> {
-        let state = load_sync_state(self.pool(), self.chain_id)
-            .await?
-            .unwrap_or_default();
+    async fn run_concurrent(
+        &mut self,
+        state: SyncState,
+        shutdown: broadcast::Receiver<()>,
+    ) -> Result<()> {
         let mut realtime_progress = SyncProgress::new(self.chain_id, state.tip_num);
 
         let gapfill_shutdown = shutdown.resubscribe();
