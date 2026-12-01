@@ -991,14 +991,38 @@ fn set_config_statement(settings: &[(&str, &str)]) -> String {
 /// rollback alone does not remove a session-level prepared statement.
 struct QueryConnection {
     client: Option<deadpool_postgres::Client>,
-    preparing: bool,
+    preparing: Option<tokio::runtime::Handle>,
 }
 
 impl Drop for QueryConnection {
     fn drop(&mut self) {
-        if self.preparing
+        if let Some(runtime) = self.preparing.take()
             && let Some(client) = self.client.take()
         {
+            runtime.spawn(RetiringConnection(Some(client)).drain());
+        }
+    }
+}
+
+/// Own the pool slot until PostgreSQL finishes the interrupted prepare. Retire
+/// the connection even if the runtime shuts down before the drain completes.
+struct RetiringConnection(Option<deadpool_postgres::Client>);
+
+impl RetiringConnection {
+    async fn drain(self) {
+        // Transaction::drop has already queued ROLLBACK. An empty simple
+        // query waits for its own ReadyForQuery after all that earlier work.
+        // The existing server statement timeout also applies to the prepare.
+        let client = self.0.as_ref().expect("retiring connection");
+        if let Err(error) = client.batch_execute("").await {
+            tracing::debug!(%error, "could not drain retiring PostgreSQL connection");
+        }
+    }
+}
+
+impl Drop for RetiringConnection {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take() {
             drop(deadpool_postgres::Client::take(client));
         }
     }
@@ -1025,7 +1049,7 @@ async fn run_pg_query(
     })?;
     let mut conn = QueryConnection {
         client: Some(client),
-        preparing: false,
+        preparing: None,
     };
     let tx = conn
         .client
@@ -1077,7 +1101,7 @@ async fn run_pg_query(
         futures::pin_mut!(setup, set_config, prepare);
         let setup_sent = futures::poll!(setup.as_mut());
         let set_config_sent = futures::poll!(set_config.as_mut());
-        conn.preparing = true;
+        conn.preparing = Some(tokio::runtime::Handle::current());
         let prepare_sent = futures::poll!(prepare.as_mut());
         match setup_sent {
             Poll::Ready(result) => result?,
@@ -1091,7 +1115,7 @@ async fn run_pg_query(
             Poll::Ready(result) => result?,
             Poll::Pending => prepare.await?,
         };
-        conn.preparing = false;
+        conn.preparing = None;
         let columns: Vec<String> = statement
             .columns()
             .iter()
@@ -1145,7 +1169,7 @@ async fn run_pg_query(
             // A database parse error usually leaves no statement behind. Check
             // after rollback with an unnamed query before reusing the session.
             // Dropping this cleanup at any await still retires the connection.
-            if conn.preparing
+            if conn.preparing.is_some()
                 && e.downcast_ref::<tokio_postgres::Error>()
                     .is_some_and(|e| e.as_db_error().is_some())
             {
@@ -1159,7 +1183,7 @@ async fn run_pg_query(
                 if let Ok(Ok(row)) = tokio::time::timeout_at((start + timeout).into(), check).await
                     && row.try_get(0).unwrap_or(false)
                 {
-                    conn.preparing = false;
+                    conn.preparing = None;
                 }
             }
             return Err(classify_query_execution_error(e));

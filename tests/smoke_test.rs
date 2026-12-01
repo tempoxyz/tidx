@@ -1201,6 +1201,14 @@ async fn postgres_pool_reuses_clean_sessions_and_replaces_interrupted_prepares()
     .expect("reader waiting for the schema lock");
     read.abort();
     assert!(read.await.unwrap_err().is_cancelled());
+    let status = pool.status();
+    assert_eq!(status.size, 1, "a draining connection still owns its slot");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), pool.get())
+            .await
+            .is_err(),
+        "a replacement checkout must wait while the prior prepare is blocked"
+    );
     tx.rollback().await.unwrap();
     assert_ne!(backend_pid(&pool).await, pid);
     execute_query_postgres(&pool, "SELECT 1", &[], &default_options())
