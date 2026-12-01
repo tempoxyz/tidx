@@ -13,24 +13,32 @@ pub(super) fn restore(body: &str, response: &mut CompactResponse) -> serde_json:
     #[derive(Deserialize)]
     struct RawRows<'a> {
         #[serde(borrow, default)]
-        data: Vec<Vec<&'a RawValue>>,
+        data: Vec<&'a RawValue>,
     }
 
-    let mut raw_rows = None;
+    let mut columns = Vec::new();
     for (index, column) in response.meta.iter().enumerate() {
         let ty = &column.ty;
-        if !["Int128", "Int256", "Dynamic", "JSON", "Object("]
+        if ["Int128", "Int256", "Dynamic", "JSON", "Object("]
             .iter()
             .any(|name| ty.contains(name))
         {
-            continue;
+            let parsed = Parser::new(&ClickHouseDialect {})
+                .try_with_sql(ty)
+                .and_then(|mut parser| parser.parse_data_type())
+                .ok();
+            columns.push((index, parsed));
         }
-        let ty = Parser::new(&ClickHouseDialect {})
-            .try_with_sql(ty)
-            .and_then(|mut parser| parser.parse_data_type())
-            .ok();
-        for (row_index, row) in response.data.iter_mut().enumerate() {
-            let Some(cell) = row.get_mut(index) else {
+    }
+    if columns.is_empty() {
+        return Ok(());
+    }
+
+    let mut raw_rows = None;
+    for (row_index, row) in response.data.iter_mut().enumerate() {
+        let mut raw_cells: Option<Vec<&RawValue>> = None;
+        for (index, ty) in &columns {
+            let Some(cell) = row.get_mut(*index) else {
                 continue;
             };
             if cell.is_string() || cell.is_null() {
@@ -39,10 +47,13 @@ pub(super) fn restore(body: &str, response: &mut CompactResponse) -> serde_json:
             if raw_rows.is_none() {
                 raw_rows = Some(serde_json::from_str::<RawRows>(body)?.data);
             }
-            if let Some(raw) = raw_rows
-                .as_ref()
-                .and_then(|rows| rows[row_index].get(index))
-            {
+            // Borrow tokens for only the current row. A wide result can have
+            // millions of ordinary cells alongside the one that needs its token.
+            if raw_cells.is_none() {
+                let raw_row = raw_rows.as_ref().expect("parsed raw rows")[row_index];
+                raw_cells = Some(serde_json::from_str(raw_row.get())?);
+            }
+            if let Some(raw) = raw_cells.as_ref().and_then(|cells| cells.get(*index)) {
                 restore_cell(cell, raw, ty.as_ref())?;
             }
         }
@@ -85,22 +96,23 @@ fn restore_cell(
             }
         }
         Value::Object(values) => {
-            let items: BTreeMap<String, &RawValue> = serde_json::from_str(raw.get())?;
+            let mut items: BTreeMap<String, &RawValue> = serde_json::from_str(raw.get())?;
+            if let Some(DataType::Tuple(fields)) = ty {
+                for field in fields {
+                    if let Some(name) = &field.field_name
+                        && let Some(raw) = items.remove(&name.value)
+                        && let Some(value) = values.get_mut(&name.value)
+                    {
+                        restore_cell(value, raw, Some(&field.field_type))?;
+                    }
+                }
+            }
+            let child = match ty {
+                Some(DataType::Map(_, item)) => Some(item.as_ref()),
+                _ => None,
+            };
             for (key, raw) in items {
                 if let Some(value) = values.get_mut(&key) {
-                    let child = match ty {
-                        Some(DataType::Map(_, item)) => Some(item.as_ref()),
-                        Some(DataType::Tuple(fields)) => fields
-                            .iter()
-                            .find(|field| {
-                                field
-                                    .field_name
-                                    .as_ref()
-                                    .is_some_and(|name| name.value == key)
-                            })
-                            .map(|field| &field.field_type),
-                        _ => None,
-                    };
                     restore_cell(value, raw, child)?;
                 }
             }
