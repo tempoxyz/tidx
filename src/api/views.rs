@@ -8,12 +8,11 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 
-use super::{ApiError, AppState};
+use super::{ADMIN_MUTATION_HEADER, ApiError, AppState};
 use crate::query::{
     EventSignature, apply_event_signature_ctes_clickhouse, validate_clickhouse_query,
 };
 
-const ADMIN_MUTATION_HEADER: &str = "x-tidx-admin";
 
 fn require_admin_mutation(
     headers: &HeaderMap,

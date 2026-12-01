@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::{Args as ClapArgs, Subcommand};
 use serde::{Deserialize, Serialize};
+use tidx::api::ADMIN_MUTATION_HEADER;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -190,7 +191,7 @@ pub async fn run(args: Args) -> Result<()> {
             };
 
             let resp: CreateViewResponse =
-                client.post(&url).json(&req).send().await?.json().await?;
+                client.post(&url).header(ADMIN_MUTATION_HEADER, "1").json(&req).send().await?.json().await?;
 
             if !resp.ok {
                 anyhow::bail!(
@@ -207,7 +208,7 @@ pub async fn run(args: Args) -> Result<()> {
 
         ViewsCommand::Delete { chain_id, name } => {
             let url = format!("{}/views/{}?chainId={}", base_url, name, chain_id);
-            let resp: DeleteViewResponse = client.delete(&url).send().await?.json().await?;
+            let resp: DeleteViewResponse = client.delete(&url).header(ADMIN_MUTATION_HEADER, "1").send().await?.json().await?;
 
             if !resp.ok {
                 anyhow::bail!(

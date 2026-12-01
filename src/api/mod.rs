@@ -34,6 +34,9 @@ use crate::query::QueryTag;
 use crate::service::{PostgresQuery, QueryOptions, QueryResult, SyncStatus};
 use tokio_postgres::types::Type;
 
+/// Required on requests that create or delete views.
+pub const ADMIN_MUTATION_HEADER: &str = "x-tidx-admin";
+
 pub type SharedPools = Arc<RwLock<HashMap<u64, Pool>>>;
 pub type SharedClickHouseEngines = Arc<RwLock<HashMap<u64, Arc<ClickHouseEngine>>>>;
 
