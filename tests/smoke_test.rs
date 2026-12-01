@@ -1127,6 +1127,77 @@ fn default_options() -> QueryOptions {
 
 #[tokio::test]
 #[serial(db)]
+async fn postgres_pool_reuses_clean_sessions_and_replaces_interrupted_prepares() {
+    let db = TestDb::empty().await;
+    let pool = tidx::db::connect_pool(&std::env::var("DATABASE_URL").unwrap(), 1)
+        .await
+        .unwrap();
+    async fn backend_pid(pool: &tidx::db::Pool) -> i32 {
+        pool.get()
+            .await
+            .unwrap()
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0)
+    }
+    let pid = backend_pid(&pool).await;
+    execute_query_postgres(&pool, "SELECT 1", &[], &default_options())
+        .await
+        .unwrap();
+    assert_eq!(backend_pid(&pool).await, pid);
+    assert!(
+        execute_query_postgres(
+            &pool,
+            "SELECT missing_column FROM blocks",
+            &[],
+            &default_options()
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(backend_pid(&pool).await, pid);
+
+    // Cancel an ordinary read while its preparation is waiting for a schema lock.
+    let mut admin = db.pool.get().await.unwrap();
+    let tx = admin.transaction().await.unwrap();
+    tx.batch_execute("LOCK TABLE blocks IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let reader = pool.clone();
+    let read = tokio::spawn(async move {
+        execute_query_postgres(&reader, "SELECT num FROM blocks", &[], &default_options()).await
+    });
+    let observer = db.pool.get().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = observer
+                .query_one(
+                    "SELECT EXISTS(SELECT FROM pg_locks WHERE pid = $1 AND NOT granted)",
+                    &[&pid],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reader waiting for the schema lock");
+    read.abort();
+    assert!(read.await.unwrap_err().is_cancelled());
+    tx.rollback().await.unwrap();
+    assert_ne!(backend_pid(&pool).await, pid);
+    execute_query_postgres(&pool, "SELECT 1", &[], &default_options())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[serial(db)]
 async fn test_query_blocks_postgres() {
     let db = TestDb::new().await;
     let opts = default_options();

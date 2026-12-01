@@ -1142,6 +1142,26 @@ async fn run_pg_query(
             result
         }
         Ok(Err(e)) => {
+            // A database parse error usually leaves no statement behind. Check
+            // after rollback with an unnamed query before reusing the session.
+            // Dropping this cleanup at any await still retires the connection.
+            if conn.preparing
+                && e.downcast_ref::<tokio_postgres::Error>()
+                    .is_some_and(|e| e.as_db_error().is_some())
+            {
+                // Dropping the transaction queues ROLLBACK before the check.
+                drop(tx);
+                let check_params: &[(&(dyn ToSql + Sync), Type)] = &[(&sql, Type::TEXT)];
+                let check = conn.client.as_ref().expect("checked-out client").query_typed_one(
+                    "SELECT NOT EXISTS (SELECT FROM pg_catalog.pg_prepared_statements WHERE statement = $1)",
+                    check_params,
+                );
+                if let Ok(Ok(row)) = tokio::time::timeout_at((start + timeout).into(), check).await
+                    && row.try_get(0).unwrap_or(false)
+                {
+                    conn.preparing = false;
+                }
+            }
             return Err(classify_query_execution_error(e));
         }
         Err(_) => return Err(PostgresQueryFailure::Timeout.into()),
