@@ -1,3 +1,5 @@
+mod numeric;
+
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
@@ -323,9 +325,7 @@ impl PostgresQuery {
 
 /// ClickHouse settings for public queries (native `engine=clickhouse` and the
 /// tiered cold arm): ISO timestamps for [`normalize_datetime_columns`].
-/// 64-bit+ integers keep ClickHouse's default quoting (exact strings;
-/// unquoted UInt256 would parse lossily as f64) — [`normalize_cold_result`]
-/// then converts per column type for the tiered cold arm.
+/// The shared response decoder preserves wide integers under either quoting setting.
 const CH_QUERY_SETTINGS: &[(&str, &str)] = &[
     ("date_time_output_format", "iso"),
     // No `final = 1`: reads match the native ClickHouse engine's semantics
@@ -389,9 +389,7 @@ fn normalize_datetime_columns(result: &mut crate::clickhouse::QueryResult) {
 ///
 /// - `Int64`/`UInt64`: quoted string → JSON number (PG int8 is a number);
 /// - `DateTime*`: see [`normalize_datetime_columns`];
-/// - `(U)Int128`/`(U)Int256`: PG NUMERIC parity — decimal string when the
-///   value fits [`rust_decimal::Decimal`], else NULL (PG's formatter nulls
-///   values past Decimal's 96-bit mantissa, see [`try_format_column_json`]);
+/// - Wider integers already have the exact decimal string used for PG NUMERIC.
 /// - `selector_null_cols` (projection indexes): '' → NULL, undoing the
 ///   ClickHouse sink's empty-string encoding of PG NULL selectors.
 fn normalize_cold_result(
@@ -412,12 +410,10 @@ fn normalize_cold_result(
         enum Kind {
             Int64,
             UInt64,
-            BigNum,
         }
         let kind = match ch_base_type(ty) {
             "Int64" => Kind::Int64,
             "UInt64" => Kind::UInt64,
-            "Int128" | "UInt128" | "Int256" | "UInt256" => Kind::BigNum,
             _ => continue,
         };
         for row in &mut result.rows {
@@ -435,12 +431,6 @@ fn normalize_cold_result(
                     if let Ok(v) = s.parse::<u64>() {
                         *cell = serde_json::Value::Number(v.into());
                     }
-                }
-                Kind::BigNum => {
-                    *cell = match s.parse::<rust_decimal::Decimal>() {
-                        Ok(v) => serde_json::Value::String(v.to_string()),
-                        Err(_) => serde_json::Value::Null,
-                    };
                 }
             }
         }
@@ -1028,6 +1018,103 @@ fn set_config_statement(settings: &[(&str, &str)]) -> String {
     format!("SELECT {}", calls.join(", "))
 }
 
+/// A named prepare can reach PostgreSQL before the driver receives its Statement
+/// handle. Discard that session if the request ends during this window: a
+/// rollback alone does not remove a session-level prepared statement.
+struct QueryConnection {
+    client: Option<deadpool_postgres::Client>,
+    preparing: Option<tokio::runtime::Handle>,
+}
+
+impl Drop for QueryConnection {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.preparing.take()
+            && let Some(client) = self.client.take()
+        {
+            let started = tokio::time::Instant::now();
+            runtime.spawn(QueryConnectionCleanup(Some(client)).drain(started));
+        }
+    }
+}
+
+/// Own the pool slot while waiting for PostgreSQL to finish the interrupted
+/// prepare. Retire the connection unless the reuse check confirms it is clean.
+struct QueryConnectionCleanup(Option<deadpool_postgres::Client>);
+
+impl QueryConnectionCleanup {
+    async fn verify_reuse(mut self, sql: String, started: tokio::time::Instant) {
+        let client = self.0.as_ref().expect("checked-out client");
+        let params: &[(&(dyn ToSql + Sync), Type)] = &[(&sql, Type::TEXT)];
+        let check = client.query_typed_one(
+            "SELECT NOT EXISTS (SELECT FROM pg_catalog.pg_prepared_statements WHERE statement = $1)",
+            params,
+        );
+        let deadline = started + crate::db::POOL_RECYCLE_TIMEOUT;
+        if let Ok(Ok(row)) = tokio::time::timeout_at(deadline, check).await
+            && row.try_get(0).unwrap_or(false)
+        {
+            // Confirmed clean. Dropping the checkout returns it to the pool.
+            drop(self.0.take());
+        } else {
+            self.drain(started).await;
+        }
+    }
+
+    async fn drain(self, started: tokio::time::Instant) {
+        // Transaction::drop has already queued ROLLBACK. An empty simple
+        // query waits for its own ReadyForQuery after all that earlier work.
+        // The existing server statement timeout also applies to the prepare.
+        let client = self.0.as_ref().expect("retiring connection");
+        let token = client.cancel_token();
+        match wait_for_prepare_drain(
+            started,
+            client.batch_execute(""),
+            token.cancel_query(tokio_postgres::NoTls),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "could not drain retiring PostgreSQL connection");
+            }
+            Err(_) => {
+                tracing::warn!("retiring unresponsive PostgreSQL connection after drain deadline");
+            }
+        }
+    }
+}
+
+async fn wait_for_prepare_drain<F: Future>(
+    started: tokio::time::Instant,
+    drain: F,
+    cancel: impl Future,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    // The pool's default server statement timeout is 60 seconds. If it
+    // still hasn't answered, try cancellation on a separate connection.
+    let cancel_if_stalled = async {
+        tokio::time::sleep_until(started + std::time::Duration::from_secs(60)).await;
+        let _ = cancel.await;
+    };
+    let finish = async {
+        tokio::pin!(drain);
+        tokio::select! {
+            result = &mut drain => result,
+            () = cancel_if_stalled => drain.await,
+        }
+    };
+    // A proxy can keep TCP alive without delivering protocol replies.
+    // Give cancellation another ten seconds, then close the connection.
+    tokio::time::timeout_at(started + std::time::Duration::from_secs(70), finish).await
+}
+
+impl Drop for QueryConnectionCleanup {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take() {
+            drop(deadpool_postgres::Client::take(client));
+        }
+    }
+}
+
 /// Run prepared SQL on PostgreSQL and stream the result rows into a
 /// [`QueryResult`]. `params` are bound to the query's `$n` placeholders, and
 /// `session_setup` statements (e.g. `SET LOCAL …`) run inside the
@@ -1042,12 +1129,22 @@ async fn run_pg_query(
     engine: &str,
 ) -> Result<QueryResult> {
     let sql = bound_row_size(sql)?;
-    let mut conn = pool.get().await.map_err(|e| {
+    let client = pool.get().await.map_err(|e| {
         anyhow::Error::new(PostgresQueryFailure::Unavailable {
             message: e.to_string(),
         })
     })?;
-    let tx = conn.transaction().await.map_err(classify_postgres_error)?;
+    let mut conn = QueryConnection {
+        client: Some(client),
+        preparing: None,
+    };
+    let tx = conn
+        .client
+        .as_mut()
+        .expect("checked-out client")
+        .transaction()
+        .await
+        .map_err(classify_postgres_error)?;
 
     let mut setup = format!("SET LOCAL statement_timeout = {}", options.timeout_ms);
     // Transaction-local settings whose values vary per request, such as the
@@ -1091,6 +1188,7 @@ async fn run_pg_query(
         futures::pin_mut!(setup, set_config, prepare);
         let setup_sent = futures::poll!(setup.as_mut());
         let set_config_sent = futures::poll!(set_config.as_mut());
+        conn.preparing = Some(tokio::runtime::Handle::current());
         let prepare_sent = futures::poll!(prepare.as_mut());
         match setup_sent {
             Poll::Ready(result) => result?,
@@ -1104,6 +1202,7 @@ async fn run_pg_query(
             Poll::Ready(result) => result?,
             Poll::Pending => prepare.await?,
         };
+        conn.preparing = None;
         let columns: Vec<String> = statement
             .columns()
             .iter()
@@ -1154,6 +1253,17 @@ async fn run_pg_query(
             result
         }
         Ok(Err(e)) => {
+            // Report the query error immediately. The pool's reuse check has
+            // its own budget and keeps the checkout until it is safe to reuse.
+            if conn.preparing.is_some()
+                && e.downcast_ref::<tokio_postgres::Error>()
+                    .is_some_and(|e| e.as_db_error().is_some())
+            {
+                // Dropping the transaction queues ROLLBACK before the check.
+                drop(tx);
+                let cleanup = QueryConnectionCleanup(conn.client.take());
+                tokio::spawn(cleanup.verify_reuse(sql, tokio::time::Instant::now()));
+            }
             return Err(classify_query_execution_error(e));
         }
         Err(_) => return Err(PostgresQueryFailure::Timeout.into()),
@@ -1289,17 +1399,10 @@ fn try_format_column_json(row: &tokio_postgres::Row, idx: usize) -> Result<serde
             .map_or(serde_json::Value::Null, |v| {
                 serde_json::Value::Number(v.into())
             }),
-        Type::NUMERIC => {
-            // rust_decimal::Decimal panics (not errors) for values exceeding its
-            // 96-bit mantissa (~28 digits). Postgres NUMERIC is arbitrary precision
-            // (e.g. abi_uint() on uint256 = 78 digits), so catch the panic.
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                row.try_get::<_, Option<rust_decimal::Decimal>>(idx)
-            })) {
-                Ok(Ok(Some(v))) => serde_json::Value::String(v.to_string()),
-                _ => serde_json::Value::Null,
-            }
-        }
+        Type::NUMERIC => row
+            .try_get::<_, Option<numeric::PgNumericText>>(idx)?
+            .and_then(|v| v.0)
+            .map_or(serde_json::Value::Null, serde_json::Value::String),
         // Widen via the shortest decimal so 1.1::float4 is 1.1, as PostgreSQL
         // prints it, rather than 1.100000023841858.
         Type::FLOAT4 => row
@@ -1579,6 +1682,26 @@ mod tests {
     use insta::assert_snapshot;
     use serde_json::{Value as J, json};
 
+    #[tokio::test(start_paused = true)]
+    async fn prepare_drain_deadline_also_bounds_unanswered_cancellation() {
+        use std::{future::pending, time::Duration};
+        let (started, mut observed) = tokio::sync::oneshot::channel();
+        let cancel = async {
+            started.send(()).unwrap();
+            pending::<()>().await;
+        };
+        let started_at = tokio::time::Instant::now();
+        let drain = wait_for_prepare_drain(started_at, pending::<()>(), cancel);
+        tokio::pin!(drain);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(futures::poll!(drain.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(futures::poll!(drain.as_mut()).is_pending());
+        observed.try_recv().expect("attempted cancellation");
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(matches!(futures::poll!(drain), Poll::Ready(Err(_))));
+    }
+
     // ========================================================================
     // Tiered cold-arm normalization
     // ========================================================================
@@ -1623,10 +1746,11 @@ mod tests {
         assert_eq!(r.rows[0][2], json!(18_446_744_073_709_551_615_u64));
         // RFC 3339 in UTC, matching PG timestamptz serialization.
         assert_eq!(r.rows[0][3], json!("2025-06-01T12:30:45.123+00:00"));
-        // Fits rust_decimal: decimal string, like PG NUMERIC.
         assert_eq!(r.rows[0][4], json!("1000000000000000000"));
-        // Exceeds Decimal's 96-bit mantissa: NULL, matching PG's formatter.
-        assert_eq!(r.rows[0][5], J::Null);
+        assert_eq!(
+            r.rows[0][5],
+            json!("115792089237316195423570985008687907853269984665640564039457584007913129639935")
+        );
     }
 
     #[test]

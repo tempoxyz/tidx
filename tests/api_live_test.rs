@@ -498,6 +498,49 @@ async fn test_query_live_streams_each_new_block() {
     );
 }
 
+#[tokio::test]
+#[serial(db)]
+async fn live_query_ends_after_one_block_query_preparation_error() {
+    let db = TestDb::empty().await;
+    db.truncate_all().await;
+    let broadcaster = Arc::new(Broadcaster::new());
+    let (pools, chain_id) = make_pools(db.pool.clone());
+    let mut app = make_test_service(pools, chain_id, broadcaster.clone()).await;
+    // The query is within the size limit as sent. Printing it back with the block
+    // filter adds a space after every comma, which puts the block query past it.
+    let list = vec!["1"; 30_000].join(",");
+    let response = app
+        .call(
+            Request::builder()
+                .uri(format!(
+                    "/query?sql=SELECT%20num%20FROM%20blocks%20WHERE%20num%20IN({list})&chainId=1&live=true"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    broadcaster.send(BlockUpdate {
+        chain_id,
+        block_num: 2,
+        block_hash: String::new(),
+        tx_count: 0,
+        log_count: 0,
+        timestamp: 0,
+    });
+    let body = tokio::time::timeout(
+        Duration::from_secs(5),
+        axum::body::to_bytes(response.into_body(), 8192),
+    )
+    .await
+    .expect("stream must end")
+    .unwrap();
+    let events = std::str::from_utf8(&body).unwrap();
+    assert_eq!(events.matches("event: result").count(), 1, "{events}");
+    assert_eq!(events.matches("event: error").count(), 1, "{events}");
+    assert!(events.contains("Query too large"), "{events}");
+}
+
 #[test]
 fn test_live_block_query_matches_literal_block_filter() {
     // The block number is bound as $1 instead of spliced in, so the rewritten

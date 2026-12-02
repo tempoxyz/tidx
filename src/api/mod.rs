@@ -1,6 +1,7 @@
 pub mod head_poller;
 pub mod tenant_auth;
 mod views;
+pub use views::is_valid_view_name;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -34,6 +35,9 @@ use crate::db::Pool;
 use crate::query::QueryTag;
 use crate::service::{PostgresQuery, QueryOptions, QueryResult, SyncStatus};
 use tokio_postgres::types::Type;
+
+/// Required on requests that create or delete views.
+pub const ADMIN_MUTATION_HEADER: &str = "x-tidx-admin";
 
 pub type SharedPools = Arc<RwLock<HashMap<u64, Pool>>>;
 pub type SharedClickHouseEngines = Arc<RwLock<HashMap<u64, Arc<ClickHouseEngine>>>>;
@@ -856,24 +860,18 @@ async fn handle_query_live(
                         // The block number is a parameter, so the query is
                         // rewritten and validated once for the stream.
                         if block_query.is_none() {
-                            let filtered_sql = match inject_block_filter(&sql) {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    yield Ok(SseEvent::default()
-                                        .event("error")
-                                        .json_data(serde_json::json!({ "ok": false, "error": e.to_string() }))
-                                        .unwrap());
-                                    return;
-                                }
-                            };
-                            match PostgresQuery::prepare(&filtered_sql, &sigs, &options).await {
+                            let prepared = async {
+                                let filtered = inject_block_filter(&sql).map_err(|e| anyhow!(e))?;
+                                PostgresQuery::prepare(&filtered, &sigs, &options).await
+                            }.await;
+                            match prepared {
                                 Ok(query) => block_query = Some(query),
                                 Err(e) => {
                                     yield Ok(SseEvent::default()
                                         .event("error")
                                         .json_data(serde_json::json!({ "ok": false, "error": e.to_string() }))
                                         .unwrap());
-                                    continue;
+                                    return;
                                 }
                             }
                         }

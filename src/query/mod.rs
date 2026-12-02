@@ -371,7 +371,7 @@ pub fn hoist_set_operation_order_by_clickhouse(sql: &str) -> anyhow::Result<Stri
 /// and validation) on the blocking pool, so that a large query cannot stall
 /// an async worker thread.
 ///
-/// At most [`PREPARE_PERMITS`] preparations run at once, process wide.
+/// At most [`QUERY_CPU_PERMITS`] preparations run at once, process wide.
 ///
 /// `f` runs with copies of `sql` and `signatures` owned by the blocking task.
 pub(crate) async fn prepare_blocking<T: Send + 'static>(
@@ -381,14 +381,22 @@ pub(crate) async fn prepare_blocking<T: Send + 'static>(
 ) -> anyhow::Result<T> {
     let sql = sql.to_owned();
     let signatures: Vec<String> = signatures.iter().map(|s| (*s).to_owned()).collect();
-    spawn_blocking_bounded(&PREPARE_PERMITS, move || {
+    query_cpu_task("Query preparation", move || {
         let signatures: Vec<&str> = signatures.iter().map(String::as_str).collect();
         f(&sql, &signatures)
     })
     .await?
 }
 
-/// Process-wide bound on concurrent query preparations, sized to the available
+/// Run query preparation or response decoding under the shared CPU budget.
+pub(crate) async fn query_cpu_task<T: Send + 'static>(
+    operation: &'static str,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> anyhow::Result<T> {
+    spawn_blocking_bounded(&QUERY_CPU_PERMITS, operation, job).await
+}
+
+/// Process-wide bound on concurrent query CPU work, sized to the available
 /// parallelism.
 ///
 /// A blocking job cannot be cancelled, so it keeps running after its request
@@ -397,7 +405,7 @@ pub(crate) async fn prepare_blocking<T: Send + 'static>(
 /// closure and is only released when the job finishes. Otherwise repeated
 /// connect-and-drop requests could stack parses up to the size of tokio's
 /// blocking pool, each holding its own copy of the query.
-static PREPARE_PERMITS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+static QUERY_CPU_PERMITS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
     let parallelism = std::thread::available_parallelism().map_or(4, usize::from);
     Arc::new(Semaphore::new(parallelism))
 });
@@ -408,12 +416,13 @@ static PREPARE_PERMITS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
 /// dropped first.
 async fn spawn_blocking_bounded<T: Send + 'static>(
     semaphore: &Arc<Semaphore>,
+    operation: &'static str,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> anyhow::Result<T> {
     let permit = Arc::clone(semaphore)
         .acquire_owned()
         .await
-        .map_err(|e| anyhow::anyhow!("Query preparation failed: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("{operation} failed: {e}"))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         job()
@@ -421,8 +430,8 @@ async fn spawn_blocking_bounded<T: Send + 'static>(
     .await
     .map_err(|e| {
         // A panic's message can carry query internals: log it, don't return it.
-        tracing::error!(target: "tidx::query", error = %e, "query preparation task failed");
-        anyhow::anyhow!("Query preparation failed")
+        tracing::error!(target: "tidx::query", error = %e, operation, "query CPU task failed");
+        anyhow::anyhow!("{operation} failed")
     })
 }
 
@@ -443,7 +452,7 @@ mod tests {
         let task = tokio::spawn({
             let semaphore = Arc::clone(&semaphore);
             async move {
-                spawn_blocking_bounded(&semaphore, move || {
+                spawn_blocking_bounded(&semaphore, "Query preparation", move || {
                     started_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
                 })
@@ -465,9 +474,11 @@ mod tests {
     #[tokio::test]
     async fn blocking_panic_is_not_returned_to_the_caller() {
         let semaphore = Arc::new(Semaphore::new(1));
-        let error = spawn_blocking_bounded::<()>(&semaphore, || panic!("internal detail"))
-            .await
-            .unwrap_err();
+        let error = spawn_blocking_bounded::<()>(&semaphore, "Query preparation", || {
+            panic!("internal detail")
+        })
+        .await
+        .unwrap_err();
         assert_eq!(error.to_string(), "Query preparation failed");
         assert_eq!(semaphore.available_permits(), 1);
     }

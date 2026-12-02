@@ -34,6 +34,10 @@ pub fn validate_query(sql: &str) -> Result<()> {
             MAX_QUERY_LENGTH
         ));
     }
+    // The PostgreSQL wire protocol encodes statement text as a C string.
+    if sql.as_bytes().contains(&0) {
+        return Err(anyhow!("PostgreSQL query text cannot contain a NUL byte"));
+    }
     if regex_lite::Regex::new(r"(?i)\blimit\s+all\b")
         .expect("valid LIMIT ALL regex")
         .is_match(sql)
@@ -102,10 +106,12 @@ fn parse_single_statement_from_tokens(
 /// ClickHouse. See [reject_postgres_lexer_mismatch_tokens].
 pub(crate) fn reject_postgres_lexer_mismatches(sql: &str) -> Result<()> {
     let may_mismatch = sql.contains('\r')
-        || sql
-            .as_bytes()
-            .windows(2)
-            .any(|pair| matches!(pair, [b'r' | b'R', b'\'' | b'"'] | [b'b' | b'B', b'"']));
+        || sql.as_bytes().windows(2).any(|pair| {
+            matches!(
+                pair,
+                [b'r' | b'R', b'\'' | b'"'] | [b'b' | b'B', b'"'] | [b'e' | b'E', b'\'']
+            )
+        });
     if !may_mismatch {
         return Ok(());
     }
@@ -124,6 +130,9 @@ pub(crate) fn reject_postgres_lexer_mismatches(sql: &str) -> Result<()> {
 ///   byte strings (`b"..."`). It reads the prefix as a name and the quotes as
 ///   identifiers or strings, which can end inside the validator's literal.
 fn reject_postgres_lexer_mismatch_tokens(tokens: &[TokenWithSpan]) -> Result<()> {
+    // PostgreSQL carries escape mode into a following quoted segment. The
+    // generic tokenizer treats that segment as an ordinary string instead.
+    let mut after_escape_string = false;
     for token in tokens {
         match &token.token {
             Token::Whitespace(Whitespace::SingleLineComment { comment, .. })
@@ -145,8 +154,15 @@ fn reject_postgres_lexer_mismatch_tokens(tokens: &[TokenWithSpan]) -> Result<()>
             Token::DoubleQuotedByteStringLiteral(_) => {
                 return Err(anyhow!("Double-quoted byte strings are not allowed"));
             }
+            Token::Whitespace(_) => continue,
+            Token::SingleQuotedString(_) | Token::TripleSingleQuotedString(_)
+                if after_escape_string =>
+            {
+                return Err(anyhow!("Use one literal for a PostgreSQL escape string"));
+            }
             _ => {}
         }
+        after_escape_string = matches!(&token.token, Token::EscapedStringLiteral(_));
     }
     Ok(())
 }
@@ -2270,6 +2286,18 @@ mod tests {
             "SELECT num -- block number\r\nFROM blocks",
             "SELECT 'r' || \"num\" FROM blocks",
         ] {
+            assert!(reject_postgres_lexer_mismatches(sql).is_ok(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn postgres_escape_literal_continuations() {
+        for sql in ["SELECT E'hello'\n'world'", "SELECT e'a' -- comment\n'b'"] {
+            assert!(validate_query(sql).is_err());
+            assert!(reject_postgres_lexer_mismatches(sql).is_err());
+        }
+        for sql in ["SELECT E'hello'", "SELECT E'a' || 'b'", "SELECT 'a'\n'b'"] {
+            assert!(validate_query(sql).is_ok(), "{sql}");
             assert!(reject_postgres_lexer_mismatches(sql).is_ok(), "{sql}");
         }
     }

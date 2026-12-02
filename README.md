@@ -454,7 +454,17 @@ tidx upgrade
 
 ## HTTP API
 
-tidx exposes a HTTP API for querying the indexer.
+tidx exposes an HTTP API for querying the indexer.
+
+The PostgreSQL, ClickHouse and tiered query routes return block timestamps as
+RFC 3339 strings in UTC with a `+00:00` offset. Whole seconds have no fractional
+part. Otherwise the formatter uses 3, 6 or 9 digits, whichever shortest group
+preserves the stored precision. For example, 123 milliseconds is formatted as
+`2026-09-11T22:38:08.123+00:00`.
+
+Finite PostgreSQL `NUMERIC` values and ClickHouse 128-bit and 256-bit integer
+columns are returned as exact decimal strings. This also applies to the hot and
+cold halves of a tiered query. SQL NULL is returned as JSON `null`.
 
 The PostgreSQL query validator rejects `replace()` (including nested calls) because
 it can allocate large intermediate strings even when the final result is small.
@@ -472,7 +482,7 @@ Hosted endpoints:
 ```bash
 # Point lookup (tiered by default: hot rows from PostgreSQL, archived rows from ClickHouse)
 curl "https://indexer.tempo.xyz/query?chainId=4217&sql=SELECT * FROM blocks WHERE num = 12345"
-> {"columns":["num","hash","timestamp"],"rows":[[12345,"0xabc...","2024-01-01T00:00:00Z"]],"row_count":1,"engine":"tiered","ok":true}
+> {"columns":["num","hash","timestamp"],"rows":[[12345,"0xabc...","2024-01-01T00:00:00+00:00"]],"row_count":1,"engine":"tiered","ok":true}
 
 # Aggregation (native ClickHouse)
 curl "https://indexer.tempo.xyz/query?chainId=4217&engine=clickhouse&sql=SELECT type, COUNT(*) FROM txs GROUP BY type"
@@ -538,6 +548,7 @@ curl "https://indexer.testnet.tempo.xyz/views?chainId=42431"
 
 ```bash
 curl -X POST "http://localhost:8080/views" \
+  -H "x-tidx-admin: 1" \
   -H "Content-Type: application/json" \
   -d '{
     "chainId": 42431,
@@ -578,7 +589,8 @@ curl "https://indexer.testnet.tempo.xyz/views/whale_holders?chainId=42431"
 #### Delete View (trusted IP only)
 
 ```bash
-curl -X DELETE "http://localhost:8080/views/whale_holders?chainId=42431"
+curl -X DELETE "http://localhost:8080/views/whale_holders?chainId=42431" \
+  -H "x-tidx-admin: 1"
 ```
 
 ```json
