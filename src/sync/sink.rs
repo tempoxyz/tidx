@@ -1,11 +1,12 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
 use tracing::info;
 
 use crate::db::Pool;
 use crate::db::partitions::PartitionCoverage;
 use crate::metrics;
+use crate::pseudonym::Pseudonymizer;
 use crate::types::{BlockRow, LogRow, ReceiptRow, TxRow};
 
 use super::ch_sink::{ClickHouseSink, batch_deduplication_seed, replay_deduplication_seed};
@@ -35,6 +36,9 @@ pub struct ClickHouseBackfillPlan {
     pub complete_before_realtime: bool,
 }
 
+/// Transactions, logs and receipts in their stored form, borrowed when unchanged.
+type StoredRows<'a> = (Cow<'a, [TxRow]>, Cow<'a, [LogRow]>, Cow<'a, [ReceiptRow]>);
+
 /// Fan-out writer that sends data to all configured sinks.
 ///
 /// PostgreSQL is always present. ClickHouse is optional.
@@ -44,6 +48,8 @@ pub struct SinkSet {
     pool: Pool,
     ch: Option<ClickHouseSink>,
     partitions: PartitionCoverage,
+    /// Replaces account addresses in rows decoded from RPC before any write.
+    pseudonymizer: Option<Arc<Pseudonymizer>>,
 }
 
 impl SinkSet {
@@ -52,12 +58,43 @@ impl SinkSet {
             pool,
             ch: None,
             partitions: PartitionCoverage::default(),
+            pseudonymizer: None,
         }
     }
 
     pub fn with_clickhouse(mut self, ch: ClickHouseSink) -> Self {
         self.ch = Some(ch);
         self
+    }
+
+    /// Pseudonymize account addresses in every batch decoded from RPC.
+    pub fn with_pseudonymizer(mut self, pseudonymizer: Arc<Pseudonymizer>) -> Self {
+        self.pseudonymizer = Some(pseudonymizer);
+        self
+    }
+
+    /// The rows as they are stored: with tokens in place of account addresses when
+    /// pseudonymization is on. Only rows decoded from RPC pass here; rows read back from storage
+    /// (archive hydration) already hold tokens and must not be transformed again.
+    fn prepare<'a>(
+        &self,
+        txs: &'a [TxRow],
+        logs: &'a [LogRow],
+        receipts: &'a [ReceiptRow],
+    ) -> StoredRows<'a> {
+        match &self.pseudonymizer {
+            None => (
+                Cow::Borrowed(txs),
+                Cow::Borrowed(logs),
+                Cow::Borrowed(receipts),
+            ),
+            Some(p) => {
+                let (mut txs, mut logs, mut receipts) =
+                    (txs.to_vec(), logs.to_vec(), receipts.to_vec());
+                p.batch(&mut txs, &mut logs, &mut receipts);
+                (Cow::Owned(txs), Cow::Owned(logs), Cow::Owned(receipts))
+            }
+        }
     }
 
     /// Access the underlying PG pool for read operations (sync state, gap detection, etc.)
@@ -113,6 +150,8 @@ impl SinkSet {
     }
 
     pub async fn write_txs(&self, txs: &[TxRow]) -> Result<()> {
+        let (txs, _, _) = self.prepare(txs, &[], &[]);
+        let txs = txs.as_ref();
         self.ensure_partitions(txs.iter().map(|t| t.block_timestamp))
             .await?;
         if let Some(ch) = &self.ch {
@@ -124,6 +163,8 @@ impl SinkSet {
     }
 
     pub async fn write_logs(&self, logs: &[LogRow]) -> Result<()> {
+        let (_, logs, _) = self.prepare(&[], logs, &[]);
+        let logs = logs.as_ref();
         self.ensure_partitions(logs.iter().map(|l| l.block_timestamp))
             .await?;
         if let Some(ch) = &self.ch {
@@ -135,6 +176,8 @@ impl SinkSet {
     }
 
     pub async fn write_receipts(&self, receipts: &[ReceiptRow]) -> Result<()> {
+        let (_, _, receipts) = self.prepare(&[], &[], receipts);
+        let receipts = receipts.as_ref();
         self.ensure_partitions(receipts.iter().map(|r| r.block_timestamp))
             .await?;
         if let Some(ch) = &self.ch {
@@ -188,11 +231,12 @@ impl SinkSet {
         let ch = self.ch.as_ref().ok_or_else(|| {
             anyhow::anyhow!("ClickHouse archive backfill requested without an active sink")
         })?;
+        let (txs, logs, receipts) = self.prepare(txs, logs, receipts);
         let (mut blocks, mut txs, mut logs, mut receipts) = (
             blocks.to_vec(),
-            txs.to_vec(),
-            logs.to_vec(),
-            receipts.to_vec(),
+            txs.into_owned(),
+            logs.into_owned(),
+            receipts.into_owned(),
         );
         let repair_blocks =
             filter_clickhouse_rows(ch, &mut blocks, &mut txs, &mut logs, &mut receipts).await?;
@@ -218,8 +262,16 @@ impl SinkSet {
             );
         }
 
-        self.write_all_postgres(&batch.blocks, &batch.txs, &batch.logs, &batch.receipts)
-            .await
+        // Archive rows already hold tokens when pseudonymization is on: write them as they are.
+        self.write_all_stored(
+            &batch.blocks,
+            &batch.txs,
+            &batch.logs,
+            &batch.receipts,
+            Some("tidx postgres hot backfill"),
+            WriteTarget::Postgres,
+        )
+        .await
     }
 
     pub async fn write_all_with_application_name(
@@ -242,6 +294,21 @@ impl SinkSet {
     }
 
     async fn write_all_to(
+        &self,
+        blocks: &[BlockRow],
+        txs: &[TxRow],
+        logs: &[LogRow],
+        receipts: &[ReceiptRow],
+        application_name: Option<&str>,
+        target: WriteTarget,
+    ) -> Result<()> {
+        let (txs, logs, receipts) = self.prepare(txs, logs, receipts);
+        self.write_all_stored(blocks, &txs, &logs, &receipts, application_name, target)
+            .await
+    }
+
+    /// Writes rows exactly as given, which must already be in their stored form.
+    async fn write_all_stored(
         &self,
         blocks: &[BlockRow],
         txs: &[TxRow],

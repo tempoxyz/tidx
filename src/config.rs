@@ -162,6 +162,11 @@ pub struct ChainConfig {
     /// rest once durable in ClickHouse. Requires `[chains.clickhouse]` enabled.
     #[serde(default)]
     pub retention: Option<RetentionConfig>,
+
+    /// Replace account addresses with reversible tokens before they are stored
+    /// (see `crate::pseudonym`). Off when absent.
+    #[serde(default)]
+    pub pseudonymize: Option<crate::pseudonym::PseudonymizeConfig>,
 }
 
 /// Tiered-storage retention settings (Postgres hot window).
@@ -779,6 +784,7 @@ mod tests {
             trust_rpc: false,
             clickhouse: None,
             retention: None,
+            pseudonymize: None,
         }
     }
 
