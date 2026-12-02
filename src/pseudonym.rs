@@ -25,7 +25,10 @@ use alloy::primitives::keccak256;
 use anyhow::{Context, Result, bail};
 use fpe::ff1::{BinaryNumeralString, FF1};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+};
 
 /// `[chains.pseudonymize]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +43,10 @@ pub struct PseudonymizeConfig {
     /// calls (with and without memo).
     #[serde(default = "default_calls")]
     pub calls: Vec<CallRule>,
+    /// Addresses that are never replaced, such as well-known system contracts that derived
+    /// tables match by address. The zero address is always kept: mints and burns are found by it.
+    #[serde(default)]
+    pub keep: Vec<String>,
 }
 
 /// An event and where its account addresses are.
@@ -109,6 +116,7 @@ pub struct Pseudonymizer {
     tweak: [u8; 8],
     events: HashMap<[u8; 32], (Vec<usize>, Vec<usize>)>,
     calls: HashMap<[u8; 4], Vec<usize>>,
+    keep: HashSet<[u8; 20]>,
 }
 
 impl fmt::Debug for Pseudonymizer {
@@ -126,7 +134,15 @@ impl Pseudonymizer {
         let hex_key = std::env::var(&config.key_env)
             .with_context(|| format!("pseudonymize.key_env: {} is not set", config.key_env))?;
         let key = parse_key(hex_key.trim())?;
-        Ok(Self::new(&key, chain_id, &config.events, &config.calls))
+        let mut pseudonymizer = Self::new(&key, chain_id, &config.events, &config.calls);
+        for address in &config.keep {
+            let bytes = hex::decode(address.trim_start_matches("0x"))
+                .ok()
+                .and_then(|bytes| <[u8; 20]>::try_from(bytes).ok())
+                .with_context(|| format!("pseudonymize.keep: {address} is not an address"))?;
+            pseudonymizer.keep.insert(bytes);
+        }
+        Ok(pseudonymizer)
     }
 
     /// Under `key` for `chain_id`, with these rules.
@@ -152,6 +168,7 @@ impl Pseudonymizer {
             tweak: chain_id.to_be_bytes(),
             events,
             calls,
+            keep: HashSet::from([[0u8; 20]]),
         }
     }
 
@@ -184,7 +201,14 @@ impl Pseudonymizer {
         out.to_bytes_le().try_into().ok()
     }
 
+    fn kept(&self, address: &[u8]) -> bool {
+        <[u8; 20]>::try_from(address).is_ok_and(|address| self.keep.contains(&address))
+    }
+
     fn replace(&self, address: &mut Vec<u8>) {
+        if self.kept(address) {
+            return;
+        }
         if let Some(token) = self.encode(address) {
             address.copy_from_slice(&token);
         }
@@ -195,6 +219,7 @@ impl Pseudonymizer {
     fn replace_word(&self, word: &mut [u8]) {
         if word.len() == 32
             && word[..12].iter().all(|b| *b == 0)
+            && !self.kept(&word[12..])
             && let Some(token) = self.encode(&word[12..])
         {
             word[12..].copy_from_slice(&token);
@@ -459,6 +484,31 @@ mod tests {
         let before = odd.clone();
         p.replace_calldata(&mut odd);
         assert_eq!(odd, before);
+    }
+
+    #[test]
+    fn keeps_the_zero_address_so_mints_and_burns_stay_visible() {
+        let p = Pseudonymizer::with_defaults(&[5; 32], 1);
+        let topic0 = keccak256("Transfer(address,address,uint256)").0;
+        let holder = [0x09; 20];
+        let mut mint = log(
+            topic0,
+            [Some(word(&[0; 20])), Some(word(&holder)), None],
+            vec![],
+        );
+        p.log(&mut mint);
+        assert_eq!(
+            mint.topic1.as_deref().unwrap(),
+            word(&[0; 20]),
+            "mint source stays zero"
+        );
+        assert_eq!(
+            mint.topic2.as_deref().unwrap(),
+            word(&p.encode(&holder).unwrap())
+        );
+        let mut zero = vec![0u8; 20];
+        p.replace(&mut zero);
+        assert_eq!(zero, vec![0u8; 20]);
     }
 
     #[test]
