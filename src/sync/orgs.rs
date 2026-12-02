@@ -708,6 +708,18 @@ async fn load_membership<C: GenericClient + Sync>(
         .collect())
 }
 
+/// The zone's own events that carry a member's address, for sealing: deposit recipients,
+/// withdrawal senders and membership changes.
+fn zone_address_events() -> Vec<([u8; 32], Vec<usize>)> {
+    vec![
+        (DepositProcessed::SIGNATURE_HASH.0, vec![3]),
+        (VirtualDepositProcessed::SIGNATURE_HASH.0, vec![1]),
+        (WithdrawalRequested::SIGNATURE_HASH.0, vec![2]),
+        (MemberAdded::SIGNATURE_HASH.0, vec![1]),
+        (MemberRemoved::SIGNATURE_HASH.0, vec![1]),
+    ]
+}
+
 fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
@@ -722,6 +734,8 @@ pub struct OrgProjector {
     clickhouse: Option<ClickHouseSink>,
     /// Orgs whose ClickHouse database and user this process has provisioned.
     clickhouse_ready: Mutex<HashSet<i64>>,
+    /// Seals account addresses in org copies (`[chains.orgs.seal]`).
+    sealer: Option<super::org_seal::OrgSealer>,
     /// The role tidx serves queries as (`postgres.api_url`'s user), granted SET on each org
     /// role; `CURRENT_USER` when the chain has no separate API role.
     serve_role: Option<String>,
@@ -750,6 +764,13 @@ impl OrgProjector {
             identity: orgs.identity_address_bytes()?,
             clickhouse: if orgs.clickhouse { clickhouse } else { None },
             clickhouse_ready: Mutex::new(HashSet::new()),
+            sealer: orgs
+                .seal
+                .as_ref()
+                .map(|seal| {
+                    super::org_seal::OrgSealer::new(seal, &chain.name, &zone_address_events())
+                })
+                .transpose()?,
             // Missing or unparsable postgres settings fail elsewhere; here they mean no API role.
             serve_role: chain.api_pg_role().ok().flatten(),
         };
@@ -778,6 +799,12 @@ impl OrgProjector {
     /// Whether orgs are also projected into ClickHouse.
     pub fn has_clickhouse(&self) -> bool {
         self.clickhouse.is_some()
+    }
+
+    /// Seals org copies with `sealer` instead of what `[chains.orgs.seal]` configures.
+    pub fn with_sealer(mut self, sealer: super::org_seal::OrgSealer) -> Self {
+        self.sealer = Some(sealer);
+        self
     }
 
     /// PostgreSQL schema holding org `org_id`'s rows.
@@ -946,6 +973,7 @@ impl OrgProjector {
             sql.push_str(";\n");
         }
 
+        sql.push_str(&super::org_seal::book_ddl(&schema));
         sql.push_str(&create_role_sql(&role_name));
         // The serving role may switch to the org role but never inherits it, so it reads an
         // org's schema only inside a request confined to that org (PostgreSQL 16+).
@@ -1144,14 +1172,15 @@ impl OrgProjector {
 
         let parties = batch_parties(txs, logs);
         let membership = load_membership(tx, parties.values().flatten().copied()).await?;
-        let batch = classify(blocks, txs, logs, receipts, &membership);
+        let mut batch = classify(blocks, txs, logs, receipts, &membership);
         if !batch.is_empty() {
             let search_path: String = tx
                 .query_one("SELECT current_setting('search_path')", &[])
                 .await?
                 .get(0);
-            for (org_id, rows) in &batch.orgs {
+            for (org_id, rows) in &mut batch.orgs {
                 let schema = Self::org_schema(*org_id);
+                self.seal_rows(tx, *org_id, rows).await?;
                 if replace {
                     let nums: Vec<i64> = rows.blocks.iter().map(|b| b.num).collect();
                     tx.batch_execute(&format!(
@@ -1222,8 +1251,29 @@ impl OrgProjector {
         let conn = pool.get().await?;
         let parties = batch_parties(txs, logs);
         let membership = load_membership(&**conn, parties.values().flatten().copied()).await?;
-        let batch = classify(blocks, txs, logs, receipts, &membership);
+        let mut batch = classify(blocks, txs, logs, receipts, &membership);
+        for (org_id, rows) in &mut batch.orgs {
+            self.seal_rows(&**conn, *org_id, rows).await?;
+        }
         self.write_clickhouse(&batch).await
+    }
+
+    /// Seals the account addresses of an org's rows in place and records new tokens in its
+    /// address book. A no-op without `[chains.orgs.seal]`.
+    async fn seal_rows<C: GenericClient + Sync>(
+        &self,
+        client: &C,
+        org_id: i64,
+        rows: &mut OrgRows,
+    ) -> Result<()> {
+        let Some(sealer) = &self.sealer else {
+            return Ok(());
+        };
+        let entries = sealer
+            .seal(org_id, &mut rows.txs, &mut rows.logs, &mut rows.receipts)
+            .await
+            .with_context(|| format!("seal org {org_id}"))?;
+        super::org_seal::write_book(client, &Self::org_schema(org_id), &entries).await
     }
 
     /// The ClickHouse sink of org `org_id`, creating its database, tables and
@@ -1346,7 +1396,7 @@ impl OrgProjector {
             let tx = conn.transaction().await?;
             lock(&tx).await?;
             if lo <= hi.min(limit) {
-                copy_member_rows_pg(&tx, org_id, &account, lo, hi.min(limit)).await?;
+                copy_member_rows_pg(self, &tx, org_id, &account, lo, hi.min(limit)).await?;
             }
             tx.execute(
                 "UPDATE zone_org_backfill SET pg_through = GREATEST(pg_through, $3) \
@@ -1382,6 +1432,8 @@ impl OrgProjector {
             let sink = self.ensure_clickhouse_org(org_id).await?;
             let membership = load_org_membership(&**conn, org_id).await?;
             copy_member_rows_clickhouse(
+                self,
+                &**conn,
                 ch,
                 &sink,
                 org_id,
@@ -1499,6 +1551,7 @@ fn transfer_topics() -> Vec<Vec<u8>> {
 /// Copy the stored rows of `account`'s transactions in `[lo, hi]` from
 /// PostgreSQL's `public` tables into `org_<org_id>`.
 async fn copy_member_rows_pg(
+    projector: &OrgProjector,
     tx: &tokio_postgres::Transaction<'_>,
     org_id: i64,
     account: &[u8; 20],
@@ -1665,12 +1718,13 @@ async fn copy_member_rows_pg(
     // Classify against the whole org, as live projection would have, so a
     // transaction another member sent stays whole.
     let membership = load_org_membership(tx, org_id).await?;
-    let Some(rows) = classify(&blocks, &txs, &logs, &receipts, &membership)
+    let Some(mut rows) = classify(&blocks, &txs, &logs, &receipts, &membership)
         .orgs
         .remove(&org_id)
     else {
         return Ok(());
     };
+    projector.seal_rows(tx, org_id, &mut rows).await?;
     if !rows.whole.is_empty() {
         let (nums, idxs): (Vec<i64>, Vec<i32>) = rows.whole.iter().copied().unzip();
         for (table, idx) in [("txs", "idx"), ("receipts", "tx_idx"), ("logs", "tx_idx")] {
@@ -1724,7 +1778,10 @@ async fn load_org_membership<C: GenericClient + Sync>(
 
 /// Copy `account`'s transactions in `[lo, hi]` from the chain's ClickHouse
 /// archive into `org_sink`'s database, by the same rules as live projection.
-async fn copy_member_rows_clickhouse(
+#[allow(clippy::too_many_arguments)]
+async fn copy_member_rows_clickhouse<C: GenericClient + Sync>(
+    projector: &OrgProjector,
+    client: &C,
     ch: &ClickHouseSink,
     org_sink: &ClickHouseSink,
     org_id: i64,
@@ -1758,7 +1815,7 @@ async fn copy_member_rows_clickhouse(
              OR (address = '{outbox}' AND topic0 = '{withdrawal}' AND topic2 = '{word}'))"
     );
     let batch = ch.read_matching_archive_rows(lo, hi, &matches).await?;
-    let Some(rows) = classify(
+    let Some(mut rows) = classify(
         &batch.blocks,
         &batch.txs,
         &batch.logs,
@@ -1769,6 +1826,7 @@ async fn copy_member_rows_clickhouse(
     .remove(&org_id) else {
         return Ok(());
     };
+    projector.seal_rows(client, org_id, &mut rows).await?;
     // Tables are ReplacingMergeTree on the same keys: a whole copy written
     // here replaces a redacted one at merge time (and under FINAL).
     org_sink.write_txs(&rows.txs).await?;

@@ -179,11 +179,6 @@ pub struct ChainConfig {
     /// that org's role.
     #[serde(default)]
     pub orgs: Option<OrgsConfig>,
-
-    /// Replace account addresses with reversible tokens before they are stored
-    /// (see `crate::pseudonym`). Off when absent.
-    #[serde(default)]
-    pub pseudonymize: Option<crate::pseudonym::PseudonymizeConfig>,
 }
 
 /// ZoneIdentity predeploy address on every zone.
@@ -204,6 +199,11 @@ pub struct OrgsConfig {
     /// Requires `[chains.clickhouse]` enabled.
     #[serde(default)]
     pub clickhouse: bool,
+
+    /// Seal account addresses in each org's copy with that org's key in OpenBao Transit (see
+    /// `crate::sync::org_seal`). Off when absent.
+    #[serde(default)]
+    pub seal: Option<crate::sync::org_seal::SealConfig>,
 }
 
 impl Default for OrgsConfig {
@@ -212,6 +212,7 @@ impl Default for OrgsConfig {
             enabled: false,
             identity_address: default_zone_identity_address(),
             clickhouse: false,
+            seal: None,
         }
     }
 }
@@ -882,7 +883,6 @@ mod tests {
             clickhouse: None,
             retention: None,
             orgs: None,
-            pseudonymize: None,
         }
     }
 

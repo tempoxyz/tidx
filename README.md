@@ -1275,22 +1275,6 @@ make clean             Stop services and clean
 - [golden-axe](https://github.com/indexsupply/golden-axe): Inspiration for everything.
 
 
-## Address pseudonymization
-
-tidx can store reversible tokens instead of account addresses. Set it per chain:
-
-```toml
-[chains.pseudonymize]
-key_env = "TIDX_PSEUDONYM_KEY"   # 32-byte key, 64 hex characters
-# events and calls default to token transfer, approval, mint and burn; override to add more:
-# events = [{ signature = "Transfer(address,address,uint256)", topics = [1, 2] }]
-# calls  = [{ signature = "transfer(address,uint256)", args = [0] }]
-# keep   = ["0x…"]   # addresses never replaced (the zero address always is)
-```
-
-Each account address (transaction and receipt `from` and `fee_payer`, the configured event topics and data words, and the configured call arguments, including inside batched calls) is replaced at ingest by FF1-AES-256 (NIST SP 800-38G) over its 160 bits, tweaked by the chain id. Tokens keep the address's 20 bytes, so tables, indexes and `abi_address` decoding are unchanged and equal addresses still join. Contract addresses, the zero address (so mints and burns stay visible) and any `keep` addresses stay as they are. Query with the token of an address. Only a holder of the key can turn tokens back into addresses. A chain with the setting but no usable key does not sync. Changing the key changes every token, so it needs a reindex.
-
-
 ## Tenant-scoped queries
 
 With `[chains.orgs]` projecting each org into its own schema, `/query` can serve org-scoped reads authorized by short-lived access tokens instead of database credentials:
@@ -1304,5 +1288,25 @@ require_token = false                       # true: refuse /query without a toke
 
 A request with `Authorization: Bearer <token>` (or `DPoP <token>`) must carry an RFC 9068 JWT access token (`typ: at+jwt`, ES256) from that issuer, unexpired, lifetime at most 10 minutes, with `aud = "tidx:<chain_id>:org:<org>"` matching the queried chain and its `org` claim. The token's `reader` claim (an address) must be a reader ZoneIdentity allows for the org: each query checks it first (`zone_identity.assert_reader`), so a reader revoked on chain loses access at its next query. Such a request runs on the PostgreSQL engine in a read-only transaction after `SET LOCAL ROLE` to the org's role and `search_path = org_<org>, public`, so PostgreSQL itself confines it to that org's schema. The serving role is granted each org role with `SET` but not `INHERIT` (PostgreSQL 16+), so outside such a request it reads no org schema. Org roles cannot log in.
 
-`[chains.pseudonymize]` and `[chains.orgs]` cannot both be enabled on one chain: run pseudonymization on a separate deployment of the chain (for example one serving `query_scope = "aggregate"`).
+
+
+
+## Sealed org copies
+
+`[chains.orgs.seal]` replaces every account address in each org's copy with a one-way token made by OpenBao Transit under that org's own key, and keeps the address sealed (Transit encryption, same key) in the org's `address_book`. No key ever leaves OpenBao:
+
+```toml
+[chains.orgs.seal]
+transit_addr = "https://openbao:8200"
+transit_mount = "tidx-org-keys"            # one key per org: <key_prefix>org-<n>
+writer_auth_mount = "kubernetes"           # tidx sync's login: create keys, HMAC, encrypt (no decrypt)
+writer_auth_role = "tidx-<chain>-writer"
+reader_auth_mount = "jwt-tidx-tenant"      # callers' org access tokens log in here
+reader_auth_role = "tidx-<chain>"          # policy: HMAC and decrypt on the token's org key only
+```
+
+- **Writing:** tokens are the first 20 bytes of HMAC-SHA256 at key version 1, so they keep an address's shape and never change. Equal addresses match within an org, and differ between orgs. The full-zone copy (`public`) is unchanged and has no API role.
+- **Reading:** a tenant query (`[http.tenant_auth]`) logs in to OpenBao with the caller's own access token. Address literals in its SQL (`'0x'` + 40 hex, or a 32-byte word holding one) become the org's tokens. Tokens in the result become addresses again from the org's book, decrypted with that login.
+- **What the sync role can do:** create keys, HMAC and encrypt, never decrypt. A database dump, a backup or the archive holds only tokens. Deleting an org's key makes its tokens irreversible.
+- **Which slots are sealed:** see `src/address_rules.rs`. Contract addresses, the zero address and `keep` addresses are left as they are.
 

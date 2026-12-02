@@ -1,0 +1,806 @@
+//! Per-org sealing of account addresses with keys that stay in OpenBao Transit.
+//!
+//! With `[chains.orgs.seal]`, every account address an org's copy holds (see
+//! [`crate::address_rules`]) is replaced before it is stored by a one-way token: the first 20
+//! bytes of Transit's HMAC-SHA256 of the address under that org's own key, at key version 1 so
+//! tokens never change. The address itself is kept sealed (Transit encryption under the same key)
+//! in the org's `address_book` table, keyed by its token. So:
+//!
+//! - tokens keep an address's 20-byte shape: tables, indexes and joins are unchanged, and equal
+//!   addresses within an org still match;
+//! - the same address has a different token in every org, so orgs' copies don't join;
+//! - tidx's sync role can create an org's key, HMAC and encrypt, but never decrypt, and no key
+//!   leaves OpenBao: neither tidx, a database dump, a backup nor the archive can turn a token
+//!   back into an address;
+//! - tidx serve turns tokens back into addresses only for a request carrying that org's access
+//!   token, which it uses as its OpenBao login (see [`Transit::login_with`]);
+//! - deleting an org's key in OpenBao makes its tokens irreversible everywhere.
+//!
+//! The full-zone copy (`public`) keeps plaintext addresses: no API role can read it.
+
+use crate::{
+    address_rules::{AddressRules, CallRule, EventRule, default_calls, default_events},
+    types::{LogRow, ReceiptRow, TxRow},
+};
+use anyhow::{Context, Result, anyhow, bail};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+/// The HMAC key version tokens are made with. Rotating the key never changes a token.
+pub const TOKEN_KEY_VERSION: u64 = 1;
+/// Transit batch size.
+const BATCH: usize = 500;
+/// Tokens cached in process before the cache is cleared.
+const CACHE_MAX: usize = 1_000_000;
+
+/// `[chains.orgs.seal]`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SealConfig {
+    /// OpenBao's address.
+    pub transit_addr: String,
+    /// The Transit mount (default `tidx-org-keys`).
+    #[serde(default = "default_mount")]
+    pub transit_mount: String,
+    /// The prefix of each org's key name, followed by `org-<n>` (default `tidx-<chain name>-`).
+    #[serde(default)]
+    pub key_prefix: Option<String>,
+    /// The auth mount tidx sync logs in on with its service-account token.
+    pub writer_auth_mount: String,
+    /// The auth role it logs in as (policy: create keys, HMAC, encrypt).
+    pub writer_auth_role: String,
+    /// The projected service-account token (default `/var/run/secrets/openbao/token`).
+    #[serde(default = "default_jwt_path")]
+    pub writer_jwt_path: String,
+    /// The JWT auth mount that accepts callers' org access tokens.
+    pub reader_auth_mount: String,
+    /// The role it logs them in as (policy: HMAC and decrypt on the token's org key).
+    pub reader_auth_role: String,
+    /// PEM file of the CA OpenBao's certificate is verified against, beside the system roots.
+    #[serde(default)]
+    pub ca_file: Option<String>,
+    /// Events whose address slots are sealed (default: token transfers, approvals, mints, burns).
+    #[serde(default = "default_events")]
+    pub events: Vec<EventRule>,
+    /// Calls whose address arguments are sealed (default: token transfer, approve, mint calls).
+    #[serde(default = "default_calls")]
+    pub calls: Vec<CallRule>,
+    /// Addresses never sealed, such as system contracts queries filter by.
+    #[serde(default)]
+    pub keep: Vec<String>,
+}
+
+fn default_mount() -> String {
+    "tidx-org-keys".into()
+}
+
+fn default_jwt_path() -> String {
+    "/var/run/secrets/openbao/token".into()
+}
+
+impl SealConfig {
+    /// The key name prefix for chain `chain_name`.
+    pub fn prefix(&self, chain_name: &str) -> String {
+        self.key_prefix
+            .clone()
+            .unwrap_or_else(|| format!("tidx-{chain_name}-"))
+    }
+
+    /// An OpenBao HTTP client honoring `ca_file`.
+    pub fn http(&self) -> Result<reqwest::Client> {
+        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
+        if let Some(path) = &self.ca_file {
+            let pem = std::fs::read(path).with_context(|| format!("seal.ca_file {path}"))?;
+            builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
+        }
+        Ok(builder.build()?)
+    }
+}
+
+/// How a [`Transit`] client gets its OpenBao token.
+enum Auth {
+    /// A service-account login, renewed at three quarters of its lease.
+    Login {
+        mount: String,
+        role: String,
+        jwt_path: String,
+    },
+    /// A token already issued (a caller's org login, or tests).
+    Token(String),
+}
+
+/// A Transit client for one mount.
+pub struct Transit {
+    http: reqwest::Client,
+    addr: String,
+    mount: String,
+    auth: Auth,
+    session: Mutex<Option<(String, Instant)>>,
+}
+
+impl fmt::Debug for Transit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Transit")
+            .field("addr", &self.addr)
+            .field("mount", &self.mount)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Transit {
+    /// A client that logs in with the service-account token at `jwt_path`.
+    pub fn with_login(
+        http: reqwest::Client,
+        addr: &str,
+        mount: &str,
+        auth_mount: &str,
+        role: &str,
+        jwt_path: &str,
+    ) -> Self {
+        Self::new(
+            http,
+            addr,
+            mount,
+            Auth::Login {
+                mount: auth_mount.into(),
+                role: role.into(),
+                jwt_path: jwt_path.into(),
+            },
+        )
+    }
+
+    /// A client with an OpenBao token.
+    pub fn with_token(http: reqwest::Client, addr: &str, mount: &str, token: &str) -> Self {
+        Self::new(http, addr, mount, Auth::Token(token.into()))
+    }
+
+    fn new(http: reqwest::Client, addr: &str, mount: &str, auth: Auth) -> Self {
+        Self {
+            http,
+            addr: addr.trim_end_matches('/').into(),
+            mount: mount.into(),
+            auth,
+            session: Mutex::new(None),
+        }
+    }
+
+    /// Logs in on `auth_mount` as `role` with `jwt` (a caller's org access token) and returns a
+    /// client for that login, valid for the login's lease.
+    pub async fn login_with(
+        http: reqwest::Client,
+        addr: &str,
+        mount: &str,
+        auth_mount: &str,
+        role: &str,
+        jwt: &str,
+    ) -> Result<(Self, Duration)> {
+        let addr = addr.trim_end_matches('/');
+        let (token, lease) = login(&http, addr, auth_mount, role, jwt).await?;
+        Ok((Self::with_token(http, addr, mount, &token), lease))
+    }
+
+    async fn token(&self) -> Result<String> {
+        let (mount, role, jwt_path) = match &self.auth {
+            Auth::Token(token) => return Ok(token.clone()),
+            Auth::Login {
+                mount,
+                role,
+                jwt_path,
+            } => (mount, role, jwt_path),
+        };
+        if let Some((token, until)) = self
+            .session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            && until > Instant::now()
+        {
+            return Ok(token);
+        }
+        let jwt = tokio::fs::read_to_string(jwt_path)
+            .await
+            .with_context(|| format!("read {jwt_path}"))?;
+        let (token, lease) = login(&self.http, &self.addr, mount, role, jwt.trim()).await?;
+        *self.session.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((token.clone(), Instant::now() + lease * 3 / 4));
+        Ok(token)
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Result<Value> {
+        let token = self.token().await?;
+        let response = self
+            .http
+            .post(format!("{}/v1/{}/{path}", self.addr, self.mount))
+            .header("X-Vault-Token", token)
+            .json(&body)
+            .send()
+            .await
+            .with_context(|| format!("Transit {path}"))?;
+        let status = response.status();
+        let body: Value = response.json().await.unwrap_or_default();
+        if !status.is_success() {
+            let errors = body["errors"].as_array().map(|e| {
+                e.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            });
+            bail!("Transit {path}: {status} {}", errors.unwrap_or_default());
+        }
+        Ok(body)
+    }
+
+    /// Creates `key` (`aes256-gcm96`, not exportable) if it does not exist.
+    pub async fn ensure_key(&self, key: &str) -> Result<()> {
+        self.post(&format!("keys/{key}"), json!({ "type": "aes256-gcm96" }))
+            .await
+            .map(drop)
+    }
+
+    /// The HMAC-SHA256 of each input under `key` at [`TOKEN_KEY_VERSION`].
+    pub async fn hmac(&self, key: &str, inputs: &[&[u8]]) -> Result<Vec<[u8; 32]>> {
+        let mut out = Vec::with_capacity(inputs.len());
+        for chunk in inputs.chunks(BATCH) {
+            let batch: Vec<Value> = chunk
+                .iter()
+                .map(|i| json!({ "input": STANDARD.encode(i) }))
+                .collect();
+            let body = self
+                .post(
+                    &format!("hmac/{key}/sha2-256"),
+                    json!({ "batch_input": batch, "key_version": TOKEN_KEY_VERSION }),
+                )
+                .await?;
+            for result in batch_results(&body, chunk.len())? {
+                let hmac = result["hmac"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("Transit hmac: no hmac"))?;
+                let raw = STANDARD.decode(strip_prefix(hmac)?)?;
+                out.push(
+                    raw.try_into()
+                        .map_err(|_| anyhow!("Transit hmac: not 32 bytes"))?,
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// Each input encrypted under `key` (random nonce: equal inputs give different ciphertexts).
+    pub async fn encrypt(&self, key: &str, inputs: &[&[u8]]) -> Result<Vec<String>> {
+        let mut out = Vec::with_capacity(inputs.len());
+        for chunk in inputs.chunks(BATCH) {
+            let batch: Vec<Value> = chunk
+                .iter()
+                .map(|i| json!({ "plaintext": STANDARD.encode(i) }))
+                .collect();
+            let body = self
+                .post(&format!("encrypt/{key}"), json!({ "batch_input": batch }))
+                .await?;
+            for result in batch_results(&body, chunk.len())? {
+                out.push(
+                    result["ciphertext"]
+                        .as_str()
+                        .ok_or_else(|| anyhow!("Transit encrypt: no ciphertext"))?
+                        .to_owned(),
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// Each ciphertext decrypted under `key`.
+    pub async fn decrypt(&self, key: &str, ciphertexts: &[&str]) -> Result<Vec<Vec<u8>>> {
+        let mut out = Vec::with_capacity(ciphertexts.len());
+        for chunk in ciphertexts.chunks(BATCH) {
+            let batch: Vec<Value> = chunk.iter().map(|c| json!({ "ciphertext": c })).collect();
+            let body = self
+                .post(&format!("decrypt/{key}"), json!({ "batch_input": batch }))
+                .await?;
+            for result in batch_results(&body, chunk.len())? {
+                let plain = result["plaintext"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("Transit decrypt: no plaintext"))?;
+                out.push(STANDARD.decode(plain)?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+async fn login(
+    http: &reqwest::Client,
+    addr: &str,
+    auth_mount: &str,
+    role: &str,
+    jwt: &str,
+) -> Result<(String, Duration)> {
+    let response = http
+        .post(format!("{addr}/v1/auth/{auth_mount}/login"))
+        .json(&json!({ "role": role, "jwt": jwt }))
+        .send()
+        .await
+        .context("OpenBao login")?;
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or_default();
+    if !status.is_success() {
+        bail!("OpenBao login on {auth_mount}: {status}");
+    }
+    let token = body["auth"]["client_token"]
+        .as_str()
+        .ok_or_else(|| anyhow!("OpenBao login: no client_token"))?;
+    let lease = Duration::from_secs(body["auth"]["lease_duration"].as_u64().unwrap_or(60));
+    Ok((token.to_owned(), lease))
+}
+
+fn batch_results(body: &Value, expected: usize) -> Result<&Vec<Value>> {
+    let results = body["data"]["batch_results"]
+        .as_array()
+        .ok_or_else(|| anyhow!("Transit: no batch_results"))?;
+    if results.len() != expected {
+        bail!(
+            "Transit answered {} results for {expected} inputs",
+            results.len()
+        );
+    }
+    if let Some(error) = results
+        .iter()
+        .find_map(|r| r["error"].as_str().filter(|e| !e.is_empty()))
+    {
+        bail!("Transit: {error}");
+    }
+    Ok(results)
+}
+
+/// `vault:v<n>:<base64>` → `<base64>`.
+fn strip_prefix(value: &str) -> Result<&str> {
+    let mut parts = value.splitn(3, ':');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("vault"), Some(_), Some(rest)) => Ok(rest),
+        _ => Err(anyhow!("Transit: unexpected value format")),
+    }
+}
+
+/// The token of an HMAC: its first 20 bytes.
+pub fn token_of(hmac: &[u8; 32]) -> [u8; 20] {
+    hmac[..20].try_into().expect("20 of 32 bytes")
+}
+
+/// A new address book entry: an org's token and its sealed address.
+pub type BookEntry = ([u8; 20], String);
+
+/// (org, address) -> token.
+type TokenCache = HashMap<(i64, [u8; 20]), [u8; 20]>;
+
+/// Seals org copies as tidx sync writes them.
+pub struct OrgSealer {
+    rules: AddressRules,
+    transit: Transit,
+    prefix: String,
+    cache: Mutex<TokenCache>,
+    keys: Mutex<std::collections::HashSet<i64>>,
+}
+
+impl fmt::Debug for OrgSealer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OrgSealer")
+            .field("prefix", &self.prefix)
+            .field("transit", &self.transit)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OrgSealer {
+    /// The sealer for `chain_name` from `config`, with the zone's own address-carrying events
+    /// added to the rules (deposit recipients, withdrawal senders, membership changes).
+    pub fn new(
+        config: &SealConfig,
+        chain_name: &str,
+        zone_events: &[([u8; 32], Vec<usize>)],
+    ) -> Result<Self> {
+        let mut rules = AddressRules::new(&config.events, &config.calls, &config.keep)?;
+        for (topic0, topics) in zone_events {
+            rules.add_event(*topic0, topics, &[]);
+        }
+        let transit = Transit::with_login(
+            config.http()?,
+            &config.transit_addr,
+            &config.transit_mount,
+            &config.writer_auth_mount,
+            &config.writer_auth_role,
+            &config.writer_jwt_path,
+        );
+        Ok(Self::with_transit(
+            rules,
+            transit,
+            config.prefix(chain_name),
+        ))
+    }
+
+    /// A sealer over an existing client (tests).
+    pub fn with_transit(rules: AddressRules, transit: Transit, prefix: String) -> Self {
+        Self {
+            rules,
+            transit,
+            prefix,
+            cache: Mutex::default(),
+            keys: Mutex::default(),
+        }
+    }
+
+    /// The org's key name.
+    pub fn key(&self, org_id: i64) -> String {
+        format!("{}org-{org_id}", self.prefix)
+    }
+
+    /// Replaces every account address in the rows with the org's token, and returns the book
+    /// entries for tokens this process had not made before.
+    pub async fn seal(
+        &self,
+        org_id: i64,
+        txs: &mut [TxRow],
+        logs: &mut [LogRow],
+        receipts: &mut [ReceiptRow],
+    ) -> Result<Vec<BookEntry>> {
+        let addresses = self.rules.collect(txs, logs, receipts);
+        if addresses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut map = HashMap::with_capacity(addresses.len());
+        let mut missing = Vec::new();
+        {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            for address in &addresses {
+                match cache.get(&(org_id, *address)) {
+                    Some(token) => {
+                        map.insert(*address, *token);
+                    }
+                    None => missing.push(*address),
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        if !missing.is_empty() {
+            let key = self.key(org_id);
+            let fresh_key = self
+                .keys
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(org_id);
+            if fresh_key {
+                self.transit.ensure_key(&key).await?;
+            }
+            let inputs: Vec<&[u8]> = missing.iter().map(|a| a.as_slice()).collect();
+            let hmacs = self.transit.hmac(&key, &inputs).await?;
+            let sealed = self.transit.encrypt(&key, &inputs).await?;
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.len() + missing.len() > CACHE_MAX {
+                cache.clear();
+            }
+            for ((address, hmac), sealed) in missing.iter().zip(&hmacs).zip(sealed) {
+                let token = token_of(hmac);
+                cache.insert((org_id, *address), token);
+                map.insert(*address, token);
+                entries.push((token, sealed));
+            }
+        }
+        self.rules.rewrite(txs, logs, receipts, &map);
+        Ok(entries)
+    }
+}
+
+/// The address book's DDL in `schema`.
+pub fn book_ddl(schema: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {schema}.address_book (token BYTEA PRIMARY KEY, sealed TEXT NOT NULL);"
+    )
+}
+
+/// Inserts `entries` into `schema`'s address book, keeping entries already there.
+pub async fn write_book<C: tokio_postgres::GenericClient + Sync>(
+    client: &C,
+    schema: &str,
+    entries: &[BookEntry],
+) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    client
+        .batch_execute(&book_ddl(schema))
+        .await
+        .with_context(|| format!("create {schema}.address_book"))?;
+    let tokens: Vec<Vec<u8>> = entries.iter().map(|(t, _)| t.to_vec()).collect();
+    let sealed: Vec<&str> = entries.iter().map(|(_, s)| s.as_str()).collect();
+    client
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.address_book (token, sealed) \
+                 SELECT * FROM unnest($1::bytea[], $2::text[]) ON CONFLICT (token) DO NOTHING"
+            ),
+            &[&tokens, &sealed],
+        )
+        .await
+        .with_context(|| format!("write {schema}.address_book"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_transit_prefixes_and_truncates_tokens() {
+        assert_eq!(strip_prefix("vault:v1:QUJD").unwrap(), "QUJD");
+        assert!(strip_prefix("QUJD").is_err());
+        let hmac = [7u8; 32];
+        assert_eq!(token_of(&hmac), [7u8; 20]);
+    }
+
+    #[test]
+    fn parses_config_with_defaults() {
+        let config: SealConfig = toml::from_str(
+            r#"
+            transit_addr = "https://bao:8200"
+            writer_auth_mount = "jwt-prd"
+            writer_auth_role = "w"
+            reader_auth_mount = "jwt-tidx-tenant"
+            reader_auth_role = "r"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.transit_mount, "tidx-org-keys");
+        assert_eq!(
+            config.prefix("moderato-zone-internal"),
+            "tidx-moderato-zone-internal-"
+        );
+        assert_eq!(config.writer_jwt_path, "/var/run/secrets/openbao/token");
+        assert!(config.events.len() > 1);
+    }
+
+    /// Against a dev OpenBao (`TIDX_TEST_BAO_ADDR`, `TIDX_TEST_BAO_TOKEN`) with a Transit mount
+    /// at `tidx-org-keys`.
+    #[tokio::test]
+    async fn seals_with_per_org_tokens_that_only_the_key_reverses() {
+        let (Ok(addr), Ok(token)) = (
+            std::env::var("TIDX_TEST_BAO_ADDR"),
+            std::env::var("TIDX_TEST_BAO_TOKEN"),
+        ) else {
+            return;
+        };
+        let transit = Transit::with_token(reqwest::Client::new(), &addr, "tidx-org-keys", &token);
+        let prefix = format!("tidx-test-{}-", std::process::id());
+        let sealer = OrgSealer::with_transit(AddressRules::with_defaults(), transit, prefix);
+        let member = [0x42u8; 20];
+        let tx = || {
+            vec![TxRow {
+                from: member.to_vec(),
+                ..TxRow::default()
+            }]
+        };
+        let (mut a, mut b, mut again) = (tx(), tx(), tx());
+        let entries_a = sealer.seal(1, &mut a, &mut [], &mut []).await.unwrap();
+        let entries_b = sealer.seal(2, &mut b, &mut [], &mut []).await.unwrap();
+        assert_ne!(a[0].from, member.to_vec(), "no plaintext address is stored");
+        assert_ne!(a[0].from, b[0].from, "orgs' tokens don't join");
+        assert_eq!(entries_a.len(), 1);
+        assert!(
+            sealer
+                .seal(1, &mut again, &mut [], &mut [])
+                .await
+                .unwrap()
+                .is_empty(),
+            "cached"
+        );
+        assert_eq!(again[0].from, a[0].from, "deterministic within an org");
+        // A fresh process makes the same token (key version pinned).
+        let fresh = OrgSealer::with_transit(
+            AddressRules::with_defaults(),
+            Transit::with_token(reqwest::Client::new(), &addr, "tidx-org-keys", &token),
+            sealer.prefix.clone(),
+        );
+        let mut c = tx();
+        fresh.seal(1, &mut c, &mut [], &mut []).await.unwrap();
+        assert_eq!(c[0].from, a[0].from);
+        // Only the org's key reverses the sealed address.
+        let reader = Transit::with_token(reqwest::Client::new(), &addr, "tidx-org-keys", &token);
+        let opened = reader
+            .decrypt(&sealer.key(1), &[entries_a[0].1.as_str()])
+            .await
+            .unwrap();
+        assert_eq!(opened[0], member.to_vec());
+        assert!(
+            reader
+                .decrypt(&sealer.key(2), &[entries_a[0].1.as_str()])
+                .await
+                .is_err()
+        );
+        let _ = entries_b;
+    }
+
+    /// The OpenBao side of the reader contract, against a dev OpenBao: a JWT auth mount that
+    /// accepts org access tokens (second audience `openbao:tidx`, org audience glob, `org` claim
+    /// mapped), and a templated policy giving each login HMAC and decrypt on its own org's key
+    /// only.
+    #[tokio::test]
+    async fn an_org_token_unlocks_only_its_own_org_key() {
+        use p256::{
+            ecdsa::{Signature, SigningKey, signature::Signer as _},
+            pkcs8::{EncodePublicKey, LineEnding},
+        };
+        let (Ok(addr), Ok(root)) = (
+            std::env::var("TIDX_TEST_BAO_ADDR"),
+            std::env::var("TIDX_TEST_BAO_TOKEN"),
+        ) else {
+            return;
+        };
+        let http = reqwest::Client::new();
+        let admin = |method: reqwest::Method, path: String, body: Value| {
+            let (http, addr, root) = (http.clone(), addr.clone(), root.clone());
+            async move {
+                let r = http
+                    .request(method, format!("{addr}/v1/{path}"))
+                    .header("X-Vault-Token", root)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap();
+                let status = r.status();
+                let body: Value = r.json().await.unwrap_or_default();
+                assert!(status.is_success(), "{path}: {status} {body}");
+                body
+            }
+        };
+        let run = std::process::id();
+        let mount = format!("jwt-tidx-test-{run}");
+        let chain = 777_000 + u64::from(run % 1000);
+        let prefix = format!("tidx-contract-{run}-");
+        let key = SigningKey::from_slice(&[9u8; 32]).unwrap();
+        let pem = key
+            .verifying_key()
+            .to_public_key_pem(LineEnding::LF)
+            .unwrap();
+        admin(
+            reqwest::Method::POST,
+            format!("sys/auth/{mount}"),
+            json!({ "type": "jwt" }),
+        )
+        .await;
+        admin(
+            reqwest::Method::POST,
+            format!("auth/{mount}/config"),
+            json!({ "jwt_validation_pubkeys": [pem], "bound_issuer": "https://api.example" }),
+        )
+        .await;
+        let auths = admin(reqwest::Method::GET, "sys/auth".into(), json!({})).await;
+        let accessor = auths["data"][format!("{mount}/")]["accessor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let policy = format!(
+            "path \"tidx-org-keys/hmac/{prefix}org-{{{{identity.entity.aliases.{accessor}.metadata.org}}}}\" {{ capabilities = [\"update\"] }}\n\
+             path \"tidx-org-keys/hmac/{prefix}org-{{{{identity.entity.aliases.{accessor}.metadata.org}}}}/*\" {{ capabilities = [\"update\"] }}\n\
+             path \"tidx-org-keys/decrypt/{prefix}org-{{{{identity.entity.aliases.{accessor}.metadata.org}}}}\" {{ capabilities = [\"update\"] }}\n"
+        );
+        admin(
+            reqwest::Method::PUT,
+            format!("sys/policies/acl/{mount}-reader"),
+            json!({ "policy": policy }),
+        )
+        .await;
+        admin(
+            reqwest::Method::POST,
+            format!("auth/{mount}/role/reader"),
+            json!({
+                "role_type": "jwt",
+                "user_claim": "sub",
+                "bound_audiences": ["openbao:tidx"],
+                "bound_claims_type": "glob",
+                "bound_claims": { "aud": format!("tidx:{chain}:org:*") },
+                "claim_mappings": { "org": "org" },
+                "token_policies": [format!("{mount}-reader")],
+                "token_no_default_policy": true,
+                "token_ttl": 300,
+            }),
+        )
+        .await;
+        // The writer makes both orgs' keys and seals one address under each.
+        let writer = Transit::with_token(http.clone(), &addr, "tidx-org-keys", &root);
+        let sealer = OrgSealer::with_transit(AddressRules::with_defaults(), writer, prefix.clone());
+        let member = [0x31u8; 20];
+        let mut one = vec![TxRow {
+            from: member.to_vec(),
+            ..TxRow::default()
+        }];
+        let mut two = one.clone();
+        let sealed_one = sealer.seal(1, &mut one, &mut [], &mut []).await.unwrap();
+        let sealed_two = sealer.seal(2, &mut two, &mut [], &mut []).await.unwrap();
+
+        let token = |org: &str, aud: Value, sub: &str| {
+            let b64 =
+                |v: &Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
+            let now = chrono::Utc::now().timestamp();
+            let header = json!({ "typ": "at+jwt", "alg": "ES256", "kid": "k1" });
+            let claims = json!({ "iss": "https://api.example", "sub": sub, "aud": aud, "org": org,
+                "iat": now, "nbf": now, "exp": now + 300 });
+            let input = format!("{}.{}", b64(&header), b64(&claims));
+            let sig: Signature = key.sign(input.as_bytes());
+            format!(
+                "{input}.{}",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig.to_bytes())
+            )
+        };
+        let both = |org: u64| json!([format!("tidx:{chain}:org:{org}"), "openbao:tidx"]);
+        let (reader, _) = Transit::login_with(
+            http.clone(),
+            &addr,
+            "tidx-org-keys",
+            &mount,
+            "reader",
+            &token("1", both(1), "key_a"),
+        )
+        .await
+        .unwrap();
+        // Org 1's login reverses org 1's sealed address and makes org 1's tokens ...
+        let opened = reader
+            .decrypt(&sealer.key(1), &[sealed_one[0].1.as_str()])
+            .await
+            .unwrap();
+        assert_eq!(opened[0], member.to_vec());
+        let hmac = reader
+            .hmac(&sealer.key(1), &[member.as_slice()])
+            .await
+            .unwrap();
+        assert_eq!(
+            token_of(&hmac[0]).to_vec(),
+            one[0].from,
+            "the reader's tokens match the stored ones"
+        );
+        // ... and nothing of org 2's.
+        assert!(
+            reader
+                .decrypt(&sealer.key(2), &[sealed_two[0].1.as_str()])
+                .await
+                .is_err()
+        );
+        assert!(
+            reader
+                .hmac(&sealer.key(2), &[member.as_slice()])
+                .await
+                .is_err()
+        );
+        // A token without the OpenBao audience, or for another chain, cannot log in.
+        let only_org = json!(format!("tidx:{chain}:org:1"));
+        assert!(
+            Transit::login_with(
+                http.clone(),
+                &addr,
+                "tidx-org-keys",
+                &mount,
+                "reader",
+                &token("1", only_org, "key_a")
+            )
+            .await
+            .is_err()
+        );
+        let other_chain = json!([format!("tidx:{}:org:1", chain + 1), "openbao:tidx"]);
+        assert!(
+            Transit::login_with(
+                http.clone(),
+                &addr,
+                "tidx-org-keys",
+                &mount,
+                "reader",
+                &token("1", other_chain, "key_b")
+            )
+            .await
+            .is_err()
+        );
+        // The writer has no decrypt in production; here it is root, so this only shows the
+        // reader's own limits.
+    }
+}

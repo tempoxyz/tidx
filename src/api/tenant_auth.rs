@@ -69,6 +69,8 @@ struct State {
     config: TenantAuthConfig,
     /// chain id -> chain slug, for chains with per-org projection.
     chains: HashMap<u64, String>,
+    /// chain id -> its seal, for chains whose org copies are sealed.
+    seals: HashMap<u64, std::sync::Arc<TenantSeal>>,
     keys: RwLock<HashMap<String, VerifyingKey>>,
 }
 
@@ -76,11 +78,29 @@ static STATE: OnceLock<State> = OnceLock::new();
 
 /// Turns tenant auth on for this process, for the chains (id, slug) that project orgs.
 pub fn configure(config: TenantAuthConfig, chains: impl IntoIterator<Item = (u64, String)>) {
+    configure_sealed(config, chains, std::iter::empty());
+}
+
+/// [`configure`], with the seals of the chains whose org copies are sealed.
+pub fn configure_sealed(
+    config: TenantAuthConfig,
+    chains: impl IntoIterator<Item = (u64, String)>,
+    seals: impl IntoIterator<Item = (u64, TenantSeal)>,
+) {
     let _ = STATE.set(State {
         config,
         chains: chains.into_iter().collect(),
+        seals: seals
+            .into_iter()
+            .map(|(id, seal)| (id, std::sync::Arc::new(seal)))
+            .collect(),
         keys: RwLock::default(),
     });
+}
+
+/// The chain's seal, when its org copies are sealed.
+pub fn seal_for(chain_id: u64) -> Option<std::sync::Arc<TenantSeal>> {
+    STATE.get().and_then(|s| s.seals.get(&chain_id).cloned())
 }
 
 /// Whether tenant auth is on.
@@ -167,6 +187,7 @@ pub fn parse_jwks(jwks: &Value) -> anyhow::Result<HashMap<String, VerifyingKey>>
 #[derive(Deserialize)]
 struct Claims {
     iss: String,
+    #[serde(deserialize_with = "primary_audience")]
     aud: String,
     exp: i64,
     nbf: i64,
@@ -174,6 +195,20 @@ struct Claims {
     sub: String,
     org: String,
     reader: String,
+}
+
+/// The token's audience, or the first of its audiences (a token may also be for a key service).
+fn primary_audience<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    use serde::de::Error;
+    match Value::deserialize(d)? {
+        Value::String(aud) => Ok(aud),
+        Value::Array(list) => list
+            .first()
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| D::Error::custom("empty aud")),
+        _ => Err(D::Error::custom("aud is not a string or a list")),
+    }
 }
 
 /// The chain's slug when it supports tenant queries.
@@ -285,6 +320,306 @@ pub fn session_setup(slug: &str, tenant: &Tenant) -> Vec<String> {
     ]
 }
 
+/// Turns a tenant's tokens back into addresses, and its query's addresses into tokens, through
+/// OpenBao with the caller's own access token (`[chains.orgs.seal]`).
+pub struct TenantSeal {
+    config: crate::sync::org_seal::SealConfig,
+    prefix: String,
+    rules: crate::address_rules::AddressRules,
+    http: reqwest::Client,
+    logins: std::sync::Mutex<HashMap<[u8; 32], Login>>,
+}
+
+impl std::fmt::Debug for TenantSeal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TenantSeal")
+            .field("prefix", &self.prefix)
+            .finish_non_exhaustive()
+    }
+}
+
+const LOGINS_MAX: usize = 10_000;
+
+/// A caller's OpenBao login and when to stop reusing it.
+type Login = (
+    std::sync::Arc<crate::sync::org_seal::Transit>,
+    std::time::Instant,
+);
+
+impl TenantSeal {
+    /// The seal of a chain named `chain_name`.
+    pub fn new(
+        config: &crate::sync::org_seal::SealConfig,
+        chain_name: &str,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            prefix: config.prefix(chain_name),
+            rules: crate::address_rules::AddressRules::new(
+                &config.events,
+                &config.calls,
+                &config.keep,
+            )?,
+            http: config.http()?,
+            config: config.clone(),
+            logins: std::sync::Mutex::default(),
+        })
+    }
+
+    fn key(&self, org: i64) -> String {
+        format!("{}org-{org}", self.prefix)
+    }
+
+    /// An OpenBao client logged in with the caller's `token`, reused while its login lasts.
+    async fn reader(
+        &self,
+        token: &str,
+    ) -> anyhow::Result<std::sync::Arc<crate::sync::org_seal::Transit>> {
+        let id: [u8; 32] = alloy::primitives::keccak256(token.as_bytes()).0;
+        let now = std::time::Instant::now();
+        if let Some((client, until)) = self
+            .logins
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&id)
+            && *until > now
+        {
+            return Ok(client.clone());
+        }
+        let (client, lease) = crate::sync::org_seal::Transit::login_with(
+            self.http.clone(),
+            &self.config.transit_addr,
+            &self.config.transit_mount,
+            &self.config.reader_auth_mount,
+            &self.config.reader_auth_role,
+            token,
+        )
+        .await?;
+        let client = std::sync::Arc::new(client);
+        let mut logins = self.logins.lock().unwrap_or_else(|p| p.into_inner());
+        if logins.len() >= LOGINS_MAX {
+            logins.retain(|_, (_, until)| *until > now);
+            if logins.len() >= LOGINS_MAX {
+                logins.clear();
+            }
+        }
+        logins.insert(id, (client.clone(), now + lease * 3 / 4));
+        Ok(client)
+    }
+
+    /// `sql` with each quoted address literal (`'0x' + 40 hex`, or a 32-byte word holding one)
+    /// replaced by the org's token, so filters match the sealed rows.
+    pub async fn tokenize_sql(&self, token: &str, org: i64, sql: &str) -> anyhow::Result<String> {
+        let literals = address_literals(sql);
+        let addresses: Vec<[u8; 20]> = literals
+            .iter()
+            .map(|l| l.address)
+            .filter(|a| !self.rules.kept(a))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if addresses.is_empty() {
+            return Ok(sql.to_owned());
+        }
+        let reader = self.reader(token).await?;
+        let inputs: Vec<&[u8]> = addresses.iter().map(|a| a.as_slice()).collect();
+        let hmacs = reader.hmac(&self.key(org), &inputs).await?;
+        let tokens: HashMap<[u8; 20], [u8; 20]> = addresses
+            .iter()
+            .zip(&hmacs)
+            .map(|(a, h)| (*a, crate::sync::org_seal::token_of(h)))
+            .collect();
+        Ok(replace_literals(sql, &literals, &tokens))
+    }
+
+    /// Replaces the org's tokens in `result` with the addresses they stand for: looks them up in
+    /// the org's address book (inside the tenant's own session) and decrypts them with the
+    /// caller's login. Values that are not tokens are left as they are.
+    pub async fn open_result(
+        &self,
+        token: &str,
+        org: i64,
+        pool: &crate::db::Pool,
+        setup: &[String],
+        result: &mut crate::service::QueryResult,
+    ) -> anyhow::Result<()> {
+        let mut candidates = std::collections::BTreeSet::new();
+        for row in &result.rows {
+            for cell in row {
+                if let Some((address, _)) = cell.as_str().and_then(cell_address) {
+                    candidates.insert(address);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let tokens: Vec<Vec<u8>> = candidates.iter().map(|t| t.to_vec()).collect();
+        let rows = crate::service::query_scoped_internal(
+            pool,
+            "SELECT token, sealed FROM address_book WHERE token = ANY($1::bytea[])",
+            &tokens,
+            setup,
+        )
+        .await?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let sealed: Vec<&str> = rows.iter().map(|(_, s)| s.as_str()).collect();
+        let reader = self.reader(token).await?;
+        let opened = reader.decrypt(&self.key(org), &sealed).await?;
+        let map: HashMap<[u8; 20], [u8; 20]> = rows
+            .iter()
+            .zip(opened)
+            .filter_map(|((t, _), a)| {
+                Some((
+                    <[u8; 20]>::try_from(t.as_slice()).ok()?,
+                    <[u8; 20]>::try_from(a.as_slice()).ok()?,
+                ))
+            })
+            .collect();
+        for row in &mut result.rows {
+            for cell in row.iter_mut() {
+                let Some((tok, padded)) = cell.as_str().and_then(cell_address) else {
+                    continue;
+                };
+                if let Some(address) = map.get(&tok) {
+                    let hex = hex::encode(address);
+                    *cell = Value::String(if padded {
+                        format!("0x{}{hex}", "0".repeat(24))
+                    } else {
+                        format!("0x{hex}")
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A quoted address literal in SQL: its byte range (inside the quotes), the address, and whether
+/// it was written as a 32-byte word.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Literal {
+    start: usize,
+    end: usize,
+    address: [u8; 20],
+    word: bool,
+}
+
+fn address_literals(sql: &str) -> Vec<Literal> {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        if bytes[i] == b'\''
+            && bytes[i + 1] == b'0'
+            && (bytes[i + 2] == b'x' || bytes[i + 2] == b'X')
+        {
+            let start = i + 1;
+            let mut j = i + 3;
+            while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'\'' {
+                let hex = &sql[i + 3..j];
+                let parsed = match hex.len() {
+                    40 => hex::decode(hex).ok().map(|b| (b, false)),
+                    64 if hex[..24].bytes().all(|c| c == b'0') => {
+                        hex::decode(&hex[24..]).ok().map(|b| (b, true))
+                    }
+                    _ => None,
+                };
+                if let Some((b, word)) = parsed
+                    && let Ok(address) = <[u8; 20]>::try_from(b.as_slice())
+                {
+                    out.push(Literal {
+                        start,
+                        end: j,
+                        address,
+                        word,
+                    });
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn replace_literals(
+    sql: &str,
+    literals: &[Literal],
+    tokens: &HashMap<[u8; 20], [u8; 20]>,
+) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut at = 0;
+    for literal in literals {
+        let Some(token) = tokens.get(&literal.address) else {
+            continue;
+        };
+        out.push_str(&sql[at..literal.start]);
+        let hex = hex::encode(token);
+        out.push_str(&if literal.word {
+            format!("0x{}{hex}", "0".repeat(24))
+        } else {
+            format!("0x{hex}")
+        });
+        at = literal.end;
+    }
+    out.push_str(&sql[at..]);
+    out
+}
+
+/// A result cell that may hold a token: `0x` + 40 hex, or a 32-byte word holding 20 bytes.
+fn cell_address(cell: &str) -> Option<([u8; 20], bool)> {
+    let hex = cell.strip_prefix("0x")?;
+    let (hex, padded) = match hex.len() {
+        40 => (hex, false),
+        64 if hex[..24].bytes().all(|c| c == b'0') => (&hex[24..], true),
+        _ => return None,
+    };
+    let bytes = hex::decode(hex).ok()?;
+    Some((bytes.try_into().ok()?, padded))
+}
+
+#[cfg(test)]
+mod seal_tests {
+    use super::*;
+
+    #[test]
+    fn finds_and_replaces_address_literals() {
+        let a = "ab".repeat(20);
+        let sql = format!(
+            "SELECT * FROM txs WHERE \"from\" = '0x{a}' OR topic1 = '0x{}{a}' OR x = '0x12' OR y = 'abc'",
+            "0".repeat(24)
+        );
+        let literals = address_literals(&sql);
+        assert_eq!(literals.len(), 2);
+        assert!(!literals[0].word && literals[1].word);
+        let tokens = HashMap::from([([0xab; 20], [0xcd; 20])]);
+        let out = replace_literals(&sql, &literals, &tokens);
+        let t = "cd".repeat(20);
+        assert!(out.contains(&format!("'0x{t}'")));
+        assert!(out.contains(&format!("'0x{}{t}'", "0".repeat(24))));
+        assert!(out.contains("'0x12'") && out.contains("'abc'"));
+        assert!(!out.contains(&a));
+    }
+
+    #[test]
+    fn recognizes_token_cells() {
+        let t = "cd".repeat(20);
+        assert_eq!(cell_address(&format!("0x{t}")), Some(([0xcd; 20], false)));
+        assert_eq!(
+            cell_address(&format!("0x{}{t}", "0".repeat(24))),
+            Some(([0xcd; 20], true))
+        );
+        assert_eq!(cell_address("0x12"), None);
+        assert_eq!(cell_address(&format!("0x{}", "11".repeat(32))), None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,6 +654,21 @@ mod tests {
 
     fn header() -> Value {
         json!({ "typ": "at+jwt", "alg": "ES256", "kid": "k1" })
+    }
+
+    #[test]
+    fn accepts_a_list_audience_by_its_first_element() {
+        let mut c = claims("tidx:4217:org:7", "7");
+        c["aud"] = json!(["tidx:4217:org:7", "openbao:tidx"]);
+        assert_eq!(
+            verify_with(&token(header(), c), ISS, &keys(), 4217, NOW)
+                .unwrap()
+                .org,
+            7
+        );
+        let mut other_first = claims("tidx:4217:org:7", "7");
+        other_first["aud"] = json!(["openbao:tidx", "tidx:4217:org:7"]);
+        assert!(verify_with(&token(header(), other_first), ISS, &keys(), 4217, NOW).is_err());
     }
 
     #[test]

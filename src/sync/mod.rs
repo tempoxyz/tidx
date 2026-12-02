@@ -4,6 +4,7 @@ pub mod decoder;
 pub mod engine;
 pub mod fetcher;
 pub mod liveness;
+pub mod org_seal;
 pub mod orgs;
 pub mod pruner;
 pub mod sink;

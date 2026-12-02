@@ -550,7 +550,7 @@ async fn handle_query(
 fn tenant_for(
     headers: &HeaderMap,
     chain_id: u64,
-) -> Result<Option<(String, tenant_auth::Tenant)>, ApiError> {
+) -> Result<Option<(String, tenant_auth::Tenant, String)>, ApiError> {
     if !tenant_auth::enabled() {
         return Ok(None);
     }
@@ -564,7 +564,7 @@ fn tenant_for(
         .ok_or_else(|| ApiError::Forbidden(format!("chain {chain_id} has no org data")))?;
     let now = chrono::Utc::now().timestamp();
     let tenant = tenant_auth::verify(token, chain_id, now).map_err(ApiError::Unauthorized)?;
-    Ok(Some((slug, tenant)))
+    Ok(Some((slug, tenant, token.to_owned())))
 }
 
 async fn route_query(
@@ -573,7 +573,7 @@ async fn route_query(
     params: QueryParams,
     caller: Option<String>,
     request_id: String,
-    tenant: Option<(String, tenant_auth::Tenant)>,
+    tenant: Option<(String, tenant_auth::Tenant, String)>,
 ) -> Response {
     let signatures = extract_signatures(uri.query());
 
@@ -631,7 +631,7 @@ async fn handle_query_once(
     params: QueryParams,
     signatures: Vec<String>,
     route: crate::query::QueryRoute,
-    tenant: Option<(String, tenant_auth::Tenant)>,
+    tenant: Option<(String, tenant_auth::Tenant, String)>,
 ) -> Result<Json<QueryResponse>, ApiError> {
     let pool = state
         .get_pool(Some(params.chain_id))
@@ -700,17 +700,41 @@ async fn handle_query_once(
             .map_err(map_pg_err)?
         }
         crate::query::QueryRoute::Postgres => match &tenant {
-            Some((slug, tenant)) => {
+            Some((slug, tenant, token)) => {
                 let setup = tenant_auth::session_setup(slug, tenant);
-                crate::service::execute_query_postgres_scoped(
-                    &pool,
-                    &params.sql,
-                    &sigs,
-                    &options,
-                    &setup,
-                )
-                .await
-                .map_err(map_pg_err)?
+                match tenant_auth::seal_for(params.chain_id) {
+                    None => crate::service::execute_query_postgres_scoped(
+                        &pool,
+                        &params.sql,
+                        &sigs,
+                        &options,
+                        &setup,
+                    )
+                    .await
+                    .map_err(map_pg_err)?,
+                    // Sealed org copies: addresses in the query become the org's tokens, and
+                    // tokens in the result become addresses, both through OpenBao with the
+                    // caller's own token.
+                    Some(seal) => {
+                        let unavailable = |e: anyhow::Error| {
+                            tracing::warn!(error = %e, "tenant seal failed");
+                            ApiError::Forbidden("the org's addresses could not be opened".into())
+                        };
+                        let sql = seal
+                            .tokenize_sql(token, tenant.org, &params.sql)
+                            .await
+                            .map_err(unavailable)?;
+                        let mut result = crate::service::execute_query_postgres_scoped(
+                            &pool, &sql, &sigs, &options, &setup,
+                        )
+                        .await
+                        .map_err(map_pg_err)?;
+                        seal.open_result(token, tenant.org, &pool, &setup, &mut result)
+                            .await
+                            .map_err(unavailable)?;
+                        result
+                    }
+                }
             }
             None => crate::service::execute_query_postgres(&pool, &params.sql, &sigs, &options)
                 .await

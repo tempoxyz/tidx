@@ -51,13 +51,23 @@ pub async fn run(args: Args) -> Result<()> {
     let mut config = Config::load(&args.config)?;
     tidx::query::scope::set(config.http.query_scope)?;
     if let Some(auth) = &config.http.tenant_auth {
-        tidx::api::tenant_auth::configure(
+        let mut seals = Vec::new();
+        for chain in &config.chains {
+            if let Some(seal) = chain.orgs_enabled().and_then(|orgs| orgs.seal.as_ref()) {
+                seals.push((
+                    chain.chain_id,
+                    tidx::api::tenant_auth::TenantSeal::new(seal, &chain.name)?,
+                ));
+            }
+        }
+        tidx::api::tenant_auth::configure_sealed(
             auth.clone(),
             config
                 .chains
                 .iter()
                 .filter(|chain| chain.orgs_enabled().is_some())
                 .map(|chain| (chain.chain_id, chain.slug())),
+            seals,
         );
         tidx::api::tenant_auth::spawn_refresh(reqwest::Client::new());
     }

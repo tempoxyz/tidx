@@ -1,3 +1,4 @@
+pub mod address_rules;
 pub mod api;
 pub mod broadcast;
 pub mod clickhouse;
@@ -5,7 +6,6 @@ pub mod clickhouse_schema;
 pub mod config;
 pub mod db;
 pub mod metrics;
-pub mod pseudonym;
 pub mod query;
 pub mod service;
 pub mod sync;

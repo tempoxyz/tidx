@@ -253,6 +253,24 @@ pub async fn execute_query_postgres_scoped(
     run_pg_query(pool, query.sql(), &[], options, &setup, &[], "postgres").await
 }
 
+/// Runs one internal statement (not a caller's SQL) after `setup`, with one `bytea[]` parameter,
+/// returning its two columns as (bytes, text) rows: the address book lookup of a sealed tenant.
+pub async fn query_scoped_internal(
+    pool: &Pool,
+    sql: &str,
+    values: &[Vec<u8>],
+    setup: &[String],
+) -> Result<Vec<(Vec<u8>, String)>> {
+    let mut conn = pool.get().await?;
+    let tx = conn.transaction().await?;
+    for stmt in setup {
+        tx.batch_execute(stmt).await?;
+    }
+    let rows = tx.query(sql, &[&values]).await?;
+    tx.rollback().await.ok();
+    Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+}
+
 /// A public query rewritten and validated for PostgreSQL once, so that it can
 /// run repeatedly with different parameters, e.g. once per block for a live
 /// stream.

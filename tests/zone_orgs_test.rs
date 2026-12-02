@@ -282,6 +282,13 @@ struct OrgsDb {
 
 impl OrgsDb {
     async fn new(clickhouse: Option<ClickHouseSink>) -> Option<Self> {
+        Self::new_with(clickhouse, None).await
+    }
+
+    async fn new_with(
+        clickhouse: Option<ClickHouseSink>,
+        sealer: Option<tidx::sync::org_seal::OrgSealer>,
+    ) -> Option<Self> {
         let Ok(admin_url) = std::env::var("DATABASE_URL") else {
             common::skip("DATABASE_URL not set");
             return None;
@@ -318,11 +325,13 @@ impl OrgsDb {
             clickhouse.is_some()
         ))
         .unwrap();
-        let orgs = Arc::new(
-            OrgProjector::new(&chain, clickhouse.clone())
-                .unwrap()
-                .unwrap(),
-        );
+        let mut projector = OrgProjector::new(&chain, clickhouse.clone())
+            .unwrap()
+            .unwrap();
+        if let Some(sealer) = sealer {
+            projector = projector.with_sealer(sealer);
+        }
+        let orgs = Arc::new(projector);
         orgs.init(&pool).await.unwrap();
         let mut sinks = SinkSet::new(pool.clone());
         if let Some(ch) = clickhouse {
@@ -491,6 +500,7 @@ async fn projects_transfers_into_both_orgs_and_skips_non_members() {
                  UNION ALL \
                  (SELECT table_name, column_name, data_type, ordinal_position \
                   FROM information_schema.columns WHERE table_schema = 'org_1' \
+                    AND table_name IN ('blocks', 'txs', 'logs', 'receipts') \
                   EXCEPT SELECT table_name, column_name, data_type, ordinal_position \
                   FROM information_schema.columns WHERE table_schema = 'public' \
                     AND table_name IN ('blocks', 'txs', 'logs', 'receipts'))) d"
@@ -1211,5 +1221,115 @@ async fn projects_into_clickhouse_org_databases() {
         .query_raw(&format!("DROP DATABASE IF EXISTS {database} SYNC"))
         .await
         .unwrap();
+    db.drop().await;
+}
+
+/// With sealing (a dev OpenBao at `TIDX_TEST_BAO_ADDR` with Transit at `tidx-org-keys`): org
+/// copies hold per-org tokens, never the address; each org's book seals it under its own key;
+/// the full-zone copy is unchanged.
+#[tokio::test]
+async fn sealed_org_copies_hold_per_org_tokens() {
+    let (Ok(addr), Ok(root)) = (
+        std::env::var("TIDX_TEST_BAO_ADDR"),
+        std::env::var("TIDX_TEST_BAO_TOKEN"),
+    ) else {
+        common::skip("TIDX_TEST_BAO_ADDR not set");
+        return;
+    };
+    use tidx::sync::org_seal::{OrgSealer, Transit};
+    let prefix = format!("tidx-orgs-test-{:08x}-", rand::random::<u32>());
+    let transit = Transit::with_token(reqwest::Client::new(), &addr, "tidx-org-keys", &root);
+    let sealer = OrgSealer::with_transit(
+        tidx::address_rules::AddressRules::with_defaults(),
+        transit,
+        prefix.clone(),
+    );
+    let Some(db) = OrgsDb::new_with(None, Some(sealer)).await else {
+        return;
+    };
+    db.write(&genesis_orgs()).await;
+    db.write(&Block::new(2).tx(
+        ORG_A_MEMBER,
+        TOKEN,
+        vec![transfer(ORG_A_MEMBER, ORG_B_MEMBER)],
+    ))
+    .await;
+
+    let conn = db.pool.get().await.unwrap();
+    let a = ORG_A_MEMBER.to_vec();
+    let public_from: Vec<u8> = conn
+        .query_one("SELECT \"from\" FROM public.txs WHERE block_num = 2", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(public_from, a, "the full-zone copy keeps the address");
+    let org1_from: Vec<u8> = conn
+        .query_one("SELECT \"from\" FROM org_1.txs WHERE block_num = 2", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_ne!(org1_from, a, "org 1 stores a token");
+    // No org table holds A's address anywhere: not in txs, receipts or log topics.
+    for schema in ["org_1", "org_2"] {
+        let leaked: i64 = conn
+            .query_one(
+                &format!(
+                    "SELECT (SELECT count(*) FROM {schema}.txs WHERE \"from\" = $1 OR \"to\" = $1) \
+                          + (SELECT count(*) FROM {schema}.receipts WHERE \"from\" = $1) \
+                          + (SELECT count(*) FROM {schema}.logs WHERE substring(topic1 from 13) = $1 OR substring(topic2 from 13) = $1)"
+                ),
+                &[&a],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(leaked, 0, "{schema} holds the plaintext address");
+    }
+    // The transfer's log in org 2 names A by org 2's token, which differs from org 1's.
+    let org2_topic1: Vec<u8> = conn
+        .query_one("SELECT topic1 FROM org_2.logs WHERE block_num = 2", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_ne!(
+        org2_topic1[12..].to_vec(),
+        org1_from,
+        "orgs' tokens don't join"
+    );
+    // Org 1's book opens to A with org 1's key, and only with it.
+    let sealed: String = conn
+        .query_one(
+            "SELECT sealed FROM org_1.address_book WHERE token = $1",
+            &[&org1_from],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let reader = Transit::with_token(reqwest::Client::new(), &addr, "tidx-org-keys", &root);
+    let opened = reader
+        .decrypt(&format!("{prefix}org-1"), &[sealed.as_str()])
+        .await
+        .unwrap();
+    assert_eq!(opened[0], a);
+    assert!(
+        reader
+            .decrypt(&format!("{prefix}org-2"), &[sealed.as_str()])
+            .await
+            .is_err()
+    );
+    // The org role reads its own book.
+    let role = db.role(1);
+    let readable: i64 = {
+        let mut c = db.pool.get().await.unwrap();
+        let t = c.transaction().await.unwrap();
+        t.batch_execute(&format!("SET LOCAL ROLE \"{role}\""))
+            .await
+            .unwrap();
+        t.query_one("SELECT count(*) FROM org_1.address_book", &[])
+            .await
+            .unwrap()
+            .get(0)
+    };
+    assert!(readable >= 1);
     db.drop().await;
 }
