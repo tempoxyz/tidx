@@ -15,6 +15,12 @@
 //! them. When an account joins an org, a checkpointed job copies the history
 //! already stored for it; rows written after that are projected live.
 //!
+//! With `[chains.orgs.seal]` (see [`super::org_seal`]) rows are sealed under the zone key before
+//! they are stored anywhere, so everything here (classification, identity state, member
+//! backfills) works on zone tokens: the stored rows and events name accounts only by zone token,
+//! which match as addresses do. Rows copied into an org are opened with the zone key and sealed
+//! again under the org's key, and each org's `readers` holds its allowed readers by org token.
+//!
 //! The ZoneIdentity events tracked here (from tempoxyz/tempo
 //! `crates/contracts/src/zones/zone_identity.rs`):
 //!
@@ -149,7 +155,9 @@ END
 $fn$;
 REVOKE ALL ON FUNCTION zone_identity.assert_reader(BIGINT, TEXT) FROM PUBLIC;
 
--- tidx bookkeeping, kept out of the schemas readers can see.
+-- tidx bookkeeping, kept out of the schemas readers can see. With sealing, every address here
+-- and in zone_identity is a zone token (see org_seal), and readers are checked against
+-- org_<n>.readers instead of assert_reader.
 CREATE TABLE IF NOT EXISTS public.zone_identity_events (
     block_num BIGINT NOT NULL,
     log_idx   INT NOT NULL,
@@ -710,14 +718,49 @@ async fn load_membership<C: GenericClient + Sync>(
 
 /// The zone's own events that carry a member's address, for sealing: deposit recipients,
 /// withdrawal senders and membership changes.
-fn zone_address_events() -> Vec<([u8; 32], Vec<usize>)> {
+/// The address-carrying events sealed whatever `events` configures (topic0, address topics,
+/// address data words): every party [`log_parties`] names (transfer parties, deposit recipients,
+/// withdrawal senders) and every address ZoneIdentity names (org admins, members, readers), so
+/// identity state is kept, and orgs are classified, by zone token.
+fn zone_address_events() -> Vec<([u8; 32], Vec<usize>, Vec<usize>)> {
     vec![
-        (DepositProcessed::SIGNATURE_HASH.0, vec![3]),
-        (VirtualDepositProcessed::SIGNATURE_HASH.0, vec![1]),
-        (WithdrawalRequested::SIGNATURE_HASH.0, vec![2]),
-        (MemberAdded::SIGNATURE_HASH.0, vec![1]),
-        (MemberRemoved::SIGNATURE_HASH.0, vec![1]),
+        (Transfer::SIGNATURE_HASH.0, vec![1, 2], vec![]),
+        (TransferWithMemo::SIGNATURE_HASH.0, vec![1, 2], vec![]),
+        (DepositProcessed::SIGNATURE_HASH.0, vec![3], vec![]),
+        (VirtualDepositProcessed::SIGNATURE_HASH.0, vec![1], vec![]),
+        (WithdrawalRequested::SIGNATURE_HASH.0, vec![2], vec![]),
+        (OrgCreated::SIGNATURE_HASH.0, vec![], vec![0]),
+        (OrgAdminUpdated::SIGNATURE_HASH.0, vec![], vec![0]),
+        (MemberAdded::SIGNATURE_HASH.0, vec![1], vec![]),
+        (MemberRemoved::SIGNATURE_HASH.0, vec![1], vec![]),
+        (ReaderUpdated::SIGNATURE_HASH.0, vec![2], vec![]),
     ]
+}
+
+/// `sealer` with the zone's own address-carrying events added to its rules.
+fn with_zone_events(mut sealer: super::org_seal::OrgSealer) -> super::org_seal::OrgSealer {
+    for (topic0, topics, data_words) in zone_address_events() {
+        sealer.add_event(topic0, &topics, &data_words);
+    }
+    sealer
+}
+
+/// An org's allowed readers, as tokens under the org's key, and the check tenant queries run
+/// inside the org's own session (`[chains.orgs.seal]`).
+fn readers_ddl(schema: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {schema}.readers (token BYTEA PRIMARY KEY);
+         CREATE OR REPLACE FUNCTION {schema}.assert_reader(p_token BYTEA)
+         RETURNS VOID LANGUAGE plpgsql STABLE SET search_path = pg_catalog, pg_temp
+         AS $fn$
+         BEGIN
+             IF NOT EXISTS (SELECT 1 FROM {schema}.readers WHERE token = p_token) THEN
+                 RAISE EXCEPTION 'reader is not allowed for this org' USING ERRCODE = '42501';
+             END IF;
+         END
+         $fn$;
+"
+    )
 }
 
 fn quote_ident(name: &str) -> String {
@@ -768,7 +811,7 @@ impl OrgProjector {
                 .seal
                 .as_ref()
                 .map(|seal| {
-                    super::org_seal::OrgSealer::new(seal, &chain.name, &zone_address_events())
+                    super::org_seal::OrgSealer::new(seal, &chain.name).map(with_zone_events)
                 })
                 .transpose()?,
             // Missing or unparsable postgres settings fail elsewhere; here they mean no API role.
@@ -801,10 +844,55 @@ impl OrgProjector {
         self.clickhouse.is_some()
     }
 
-    /// Seals org copies with `sealer` instead of what `[chains.orgs.seal]` configures.
+    /// Seals the full-zone and org copies with `sealer` instead of what `[chains.orgs.seal]`
+    /// configures.
     pub fn with_sealer(mut self, sealer: super::org_seal::OrgSealer) -> Self {
-        self.sealer = Some(sealer);
+        self.sealer = Some(with_zone_events(sealer));
         self
+    }
+
+    /// Whether rows are sealed (`[chains.orgs.seal]`).
+    pub fn sealed(&self) -> bool {
+        self.sealer.is_some()
+    }
+
+    /// Forgets every token this process made, after a write that may have lost book entries.
+    pub fn forget_tokens(&self) {
+        if let Some(sealer) = &self.sealer {
+            sealer.forget();
+        }
+    }
+
+    /// The rows as the full-zone copy stores them: with `[chains.orgs.seal]`, every address in a
+    /// sealed slot replaced by its zone token, after the new tokens' sealed addresses are stored
+    /// in `public.address_vault`. None without sealing (store the rows as they are).
+    pub(crate) async fn seal_zone_rows(
+        &self,
+        pool: &Pool,
+        txs: &[TxRow],
+        logs: &[LogRow],
+        receipts: &[ReceiptRow],
+    ) -> Result<Option<(Vec<TxRow>, Vec<LogRow>, Vec<ReceiptRow>)>> {
+        let Some(sealer) = &self.sealer else {
+            return Ok(None);
+        };
+        let (mut txs, mut logs, mut receipts) = (txs.to_vec(), logs.to_vec(), receipts.to_vec());
+        let entries = sealer
+            .seal_zone(&mut txs, &mut logs, &mut receipts)
+            .await
+            .context("seal full-zone rows")?;
+        if !entries.is_empty() {
+            let written = async {
+                let conn = pool.get().await?;
+                super::org_seal::write_vault(&**conn, &entries).await
+            }
+            .await;
+            if let Err(e) = written {
+                sealer.forget();
+                return Err(e);
+            }
+        }
+        Ok(Some((txs, logs, receipts)))
     }
 
     /// PostgreSQL schema holding org `org_id`'s rows.
@@ -841,6 +929,11 @@ impl OrgProjector {
         conn.batch_execute(IDENTITY_DDL)
             .await
             .context("create zone_identity schema")?;
+        if self.sealer.is_some() {
+            conn.batch_execute(super::org_seal::VAULT_DDL)
+                .await
+                .context("create public.address_vault")?;
+        }
         conn.batch_execute(&self.identity_role_sql())
             .await
             .context("provision zone_identity reader role")?;
@@ -974,6 +1067,9 @@ impl OrgProjector {
         }
 
         sql.push_str(&super::org_seal::book_ddl(&schema));
+        if self.sealer.is_some() {
+            sql.push_str(&readers_ddl(&schema));
+        }
         sql.push_str(&create_role_sql(&role_name));
         // The serving role may switch to the org role but never inherits it, so it reads an
         // org's schema only inside a request confined to that org (PostgreSQL 16+).
@@ -1091,6 +1187,12 @@ impl OrgProjector {
                 info!(chain = %self.chain_name, org_id, "Org provisioned");
             }
         }
+        let schema_orgs: BTreeSet<i64> = existing
+            .iter()
+            .filter_map(|s| s.strip_prefix("org_")?.parse().ok())
+            .chain(state.org_ids())
+            .collect();
+        self.sync_org_readers(tx, &state, &schema_orgs).await?;
 
         // An account joining an org (or moving to it after a reorg) needs
         // the history already stored for it copied in.
@@ -1124,6 +1226,66 @@ impl OrgProjector {
         )
         .await?;
         Ok(state)
+    }
+
+    /// With sealing, rewrites each org's `readers` table: the tokens, under the org's key, of the
+    /// readers ZoneIdentity allows for it now. Identity state holds zone tokens, which are opened
+    /// with the zone key first. Runs in the transaction that changed identity state, so a revoked
+    /// reader is refused from the next query on.
+    async fn sync_org_readers(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        state: &IdentityState,
+        orgs: &BTreeSet<i64>,
+    ) -> Result<()> {
+        let Some(sealer) = &self.sealer else {
+            return Ok(());
+        };
+        let mut allowed: BTreeMap<i64, Vec<[u8; 20]>> =
+            orgs.iter().map(|org| (*org, Vec::new())).collect();
+        for ((org, reader), record) in &state.readers {
+            if record.allowed
+                && let Some(token) = parse_hex_address(reader)
+            {
+                allowed.entry(*org).or_default().push(token);
+            }
+        }
+        let zone_tokens: Vec<[u8; 20]> = allowed.values().flatten().copied().collect();
+        let opened = sealer.open_zone(tx, &zone_tokens).await?;
+        for (org_id, readers) in allowed {
+            let schema = Self::org_schema(org_id);
+            let addresses: Vec<[u8; 20]> = readers
+                .iter()
+                .filter_map(|token| {
+                    let address = opened.get(token).copied();
+                    if address.is_none() {
+                        warn!(chain = %self.chain_name, org_id, "Reader not in the address vault; it stays refused");
+                    }
+                    address
+                })
+                .collect();
+            let (tokens, entries) = sealer.tokens(&sealer.key(org_id), &addresses).await?;
+            super::org_seal::write_book(tx, &schema, &entries).await?;
+            let tokens: Vec<Vec<u8>> = addresses
+                .iter()
+                .filter_map(|a| tokens.get(a))
+                .map(|t| t.to_vec())
+                .collect();
+            tx.batch_execute(&format!(
+                "CREATE TABLE IF NOT EXISTS {schema}.readers (token BYTEA PRIMARY KEY); \
+                 DELETE FROM {schema}.readers;"
+            ))
+            .await?;
+            tx.execute(
+                &format!(
+                    "INSERT INTO {schema}.readers (token) SELECT DISTINCT unnest($1::bytea[])"
+                ),
+                &[&tokens],
+            )
+            .await
+            .with_context(|| format!("write {schema}.readers"))?;
+        }
+        Ok(())
     }
 
     /// Project a batch inside the transaction that wrote it: record its
@@ -1259,7 +1421,8 @@ impl OrgProjector {
     }
 
     /// Seals the account addresses of an org's rows in place and records new tokens in its
-    /// address book. A no-op without `[chains.orgs.seal]`.
+    /// address book. The rows come from the full-zone copy, so their zone tokens are opened
+    /// first. A no-op without `[chains.orgs.seal]`.
     async fn seal_rows<C: GenericClient + Sync>(
         &self,
         client: &C,
@@ -1269,11 +1432,20 @@ impl OrgProjector {
         let Some(sealer) = &self.sealer else {
             return Ok(());
         };
+        sealer
+            .unseal_zone(client, &mut rows.txs, &mut rows.logs, &mut rows.receipts)
+            .await
+            .with_context(|| format!("open zone tokens for org {org_id}"))?;
         let entries = sealer
             .seal(org_id, &mut rows.txs, &mut rows.logs, &mut rows.receipts)
             .await
             .with_context(|| format!("seal org {org_id}"))?;
-        super::org_seal::write_book(client, &Self::org_schema(org_id), &entries).await
+        let written =
+            super::org_seal::write_book(client, &Self::org_schema(org_id), &entries).await;
+        if written.is_err() {
+            sealer.forget();
+        }
+        written
     }
 
     /// The ClickHouse sink of org `org_id`, creating its database, tables and
@@ -1464,6 +1636,8 @@ impl OrgProjector {
                 result = self.backfill_step(&pool) => match result {
                     Ok(worked) => !worked,
                     Err(e) => {
+                        // A failed chunk may have lost the book entries of tokens it made.
+                        self.forget_tokens();
                         warn!(error = %e, chain = %self.chain_name, "Org member backfill failed, retrying");
                         tokio::time::sleep(Duration::from_secs(5)).await;
                         false
@@ -2032,6 +2206,142 @@ mod tests {
         assert!(batch.orgs[&2].whole.is_empty());
         assert_eq!(batch.orgs[&2].txs[0].input, Vec::<u8>::new());
         assert_eq!(batch.orgs[&2].txs[0].calls, None);
+    }
+
+    /// Orgs are classified by zone token, so every address ZoneIdentity events name and every
+    /// party of a log must sit in a sealed slot.
+    #[test]
+    fn sealing_covers_every_identity_address_and_party() {
+        use super::super::org_seal::{OrgSealer, Transit};
+        let transit = Transit::with_token(reqwest::Client::new(), "http://127.0.0.1:1", "m", "t");
+        let sealer = with_zone_events(OrgSealer::with_transit(
+            crate::address_rules::AddressRules::new(&[], &[], &[]).unwrap(),
+            transit,
+            "p-".into(),
+        ));
+        let token = addr(0x20);
+        let logs = vec![
+            log(
+                1,
+                0,
+                0,
+                IDENTITY,
+                vec![OrgCreated::SIGNATURE_HASH.to_vec(), word_of(1)],
+                padded(&addr(1)),
+            ),
+            log(
+                1,
+                1,
+                0,
+                IDENTITY,
+                vec![OrgAdminUpdated::SIGNATURE_HASH.to_vec(), word_of(1)],
+                padded(&addr(2)),
+            ),
+            member_added(1, 2, addr(3), 1),
+            log(
+                1,
+                3,
+                0,
+                IDENTITY,
+                vec![
+                    MemberRemoved::SIGNATURE_HASH.to_vec(),
+                    padded(&addr(4)),
+                    word_of(1),
+                ],
+                vec![],
+            ),
+            log(
+                1,
+                4,
+                0,
+                IDENTITY,
+                vec![
+                    ReaderUpdated::SIGNATURE_HASH.to_vec(),
+                    word_of(1),
+                    padded(&addr(5)),
+                ],
+                word_of(1),
+            ),
+            log(
+                1,
+                5,
+                0,
+                ZONE_INBOX.into_array(),
+                vec![
+                    DepositProcessed::SIGNATURE_HASH.to_vec(),
+                    vec![1; 32],
+                    padded(&addr(6)),
+                    padded(&addr(7)),
+                ],
+                vec![],
+            ),
+            log(
+                1,
+                6,
+                0,
+                ZONE_INBOX.into_array(),
+                vec![
+                    VirtualDepositProcessed::SIGNATURE_HASH.to_vec(),
+                    padded(&addr(8)),
+                    padded(&addr(9)),
+                    vec![2; 32],
+                ],
+                vec![],
+            ),
+            log(
+                1,
+                7,
+                0,
+                ZONE_OUTBOX.into_array(),
+                vec![
+                    WithdrawalRequested::SIGNATURE_HASH.to_vec(),
+                    word_of(1),
+                    padded(&addr(10)),
+                ],
+                vec![],
+            ),
+            log(
+                1,
+                8,
+                0,
+                token,
+                vec![
+                    Transfer::SIGNATURE_HASH.to_vec(),
+                    padded(&addr(11)),
+                    padded(&addr(12)),
+                ],
+                word_of(5),
+            ),
+            log(
+                1,
+                9,
+                0,
+                token,
+                vec![
+                    TransferWithMemo::SIGNATURE_HASH.to_vec(),
+                    padded(&addr(13)),
+                    padded(&addr(14)),
+                    vec![3; 32],
+                ],
+                word_of(5),
+            ),
+        ];
+        let sealed = sealer.rules().collect(&[], &logs, &[]);
+        let mut named = 0;
+        for log in &logs {
+            let mut addresses = log_parties(log);
+            if let Some(event) = decode_identity_event(log, &IDENTITY) {
+                addresses.push(parse_hex_address(&event.address).unwrap());
+            }
+            for address in addresses {
+                named += 1;
+                assert!(
+                    sealed.contains(&address),
+                    "{address:?} in {log:?} is not sealed"
+                );
+            }
+        }
+        assert_eq!(named, 12);
     }
 
     #[test]

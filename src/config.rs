@@ -200,8 +200,8 @@ pub struct OrgsConfig {
     #[serde(default)]
     pub clickhouse: bool,
 
-    /// Seal account addresses in each org's copy with that org's key in OpenBao Transit (see
-    /// `crate::sync::org_seal`). Off when absent.
+    /// Seal account addresses with keys in OpenBao Transit: the full-zone copy under the zone
+    /// key, each org's copy under that org's key (see `crate::sync::org_seal`). Off when absent.
     #[serde(default)]
     pub seal: Option<crate::sync::org_seal::SealConfig>,
 }

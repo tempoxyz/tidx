@@ -1,25 +1,39 @@
-//! Per-org sealing of account addresses with keys that stay in OpenBao Transit.
+//! Sealing of account addresses with keys that stay in OpenBao Transit.
 //!
-//! With `[chains.orgs.seal]`, every account address an org's copy holds (see
-//! [`crate::address_rules`]) is replaced before it is stored by a one-way token: the first 20
-//! bytes of Transit's HMAC-SHA256 of the address under that org's own key, at key version 1 so
-//! tokens never change. The address itself is kept sealed (Transit encryption under the same key)
-//! in the org's `address_book` table, keyed by its token. So:
+//! With `[chains.orgs.seal]`, no account address (see [`crate::address_rules`]) is stored in plaintext
+//! anywhere tidx writes. Each is replaced, before it is stored, by a one-way token: the first 20
+//! bytes of Transit's HMAC-SHA256 of the address under a key, at key version 1 so tokens never
+//! change. The address itself is kept sealed (Transit encryption under the same key) beside it,
+//! keyed by its token:
+//!
+//! - the full-zone copy (PostgreSQL `public` and the ClickHouse full-zone tables), and the
+//!   ZoneIdentity state tidx keeps (`zone_identity`, `public.zone_identity_events`), hold tokens
+//!   under the zone key (`zone_key`, default `<key_prefix>zone`); `public.address_vault` holds each
+//!   address sealed under it;
+//! - each org's copy (`org_<n>`) holds tokens under that org's own key (`<key_prefix>org-<n>`);
+//!   `org_<n>.address_book` holds each address sealed under it, and `org_<n>.readers` the tokens of
+//!   the readers ZoneIdentity allows for the org.
+//!
+//! So:
 //!
 //! - tokens keep an address's 20-byte shape: tables, indexes and joins are unchanged, and equal
-//!   addresses within an org still match;
-//! - the same address has a different token in every org, so orgs' copies don't join;
-//! - tidx's sync role can create an org's key, HMAC and encrypt, but never decrypt, and no key
-//!   leaves OpenBao: neither tidx, a database dump, a backup nor the archive can turn a token
-//!   back into an address;
+//!   addresses within a copy still match. Orgs are classified by zone token, so membership needs
+//!   no plaintext;
+//! - the same address has a different token in the full-zone copy and in every org, so copies
+//!   don't join;
+//! - tidx's sync role can create keys, HMAC and encrypt under every key, and decrypt under the
+//!   zone key only: it turns a zone token back into an address to copy a row into an org, which
+//!   it then seals under the org's key. No key leaves OpenBao: neither a database dump, a
+//!   replica, a backup nor the archive can turn a token back into an address;
 //! - tidx serve turns tokens back into addresses only for a request carrying that org's access
-//!   token: it trades the token at the issuer's internal key-service exchange for a one-minute
-//!   token OpenBao accepts for that org and chain, and logs in with it (see
-//!   [`key_service_token`] and [`Transit::login_with`]). Callers' own tokens never carry
-//!   OpenBao's audience, so no token a client holds logs in to OpenBao;
-//! - deleting an org's key in OpenBao makes its tokens irreversible everywhere.
-//!
-//! The full-zone copy (`public`) keeps plaintext addresses: no API role can read it.
+//!   token, and only that org's: it trades the token at the issuer's internal key-service
+//!   exchange for a one-minute token OpenBao accepts for that org and chain, and logs in with it
+//!   (see [`key_service_token`] and [`Transit::login_with`]). Callers' own tokens never carry
+//!   OpenBao's audience, so no token a client holds logs in to OpenBao. The same login makes the
+//!   token of the request's reader, which must be in `org_<n>.readers`;
+//! - opening the full-zone copy takes decrypt on the zone key, which only a break-glass operator
+//!   role configured in OpenBao (not in tidx) should hold besides the sync role;
+//! - deleting a key in OpenBao makes its tokens irreversible everywhere.
 
 use crate::{
     address_rules::{AddressRules, CallRule, EventRule, default_calls, default_events},
@@ -30,7 +44,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     sync::Mutex,
     time::{Duration, Instant},
@@ -54,9 +68,13 @@ pub struct SealConfig {
     /// The prefix of each org's key name, followed by `org-<n>` (default `tidx-<chain name>-`).
     #[serde(default)]
     pub key_prefix: Option<String>,
+    /// The key the full-zone copy is sealed under (default `<key_prefix>zone`).
+    #[serde(default)]
+    pub zone_key: Option<String>,
     /// The auth mount tidx sync logs in on with its service-account token.
     pub writer_auth_mount: String,
-    /// The auth role it logs in as (policy: create keys, HMAC, encrypt).
+    /// The auth role it logs in as (policy: create keys, HMAC and encrypt under every key;
+    /// decrypt under the zone key only).
     pub writer_auth_role: String,
     /// The projected service-account token (default `/var/run/secrets/openbao/token`).
     #[serde(default = "default_jwt_path")]
@@ -97,6 +115,13 @@ impl SealConfig {
         self.key_prefix
             .clone()
             .unwrap_or_else(|| format!("tidx-{chain_name}-"))
+    }
+
+    /// The zone key's name for chain `chain_name`.
+    pub fn zone_key(&self, chain_name: &str) -> String {
+        self.zone_key
+            .clone()
+            .unwrap_or_else(|| format!("{}zone", self.prefix(chain_name)))
     }
 
     /// An OpenBao HTTP client honoring `ca_file`.
@@ -398,42 +423,66 @@ pub fn token_of(hmac: &[u8; 32]) -> [u8; 20] {
     hmac[..20].try_into().expect("20 of 32 bytes")
 }
 
-/// A new address book entry: an org's token and its sealed address.
+/// A new address book entry: a token and its sealed address.
 pub type BookEntry = ([u8; 20], String);
 
-/// (org, address) -> token.
-type TokenCache = HashMap<(i64, [u8; 20]), [u8; 20]>;
+/// Tokens made by this process: key name -> address -> token, and the zone key's tokens back
+/// to their addresses.
+#[derive(Default)]
+struct Cache {
+    tokens: HashMap<String, HashMap<[u8; 20], [u8; 20]>>,
+    opened: HashMap<[u8; 20], [u8; 20]>,
+    len: usize,
+}
 
-/// Seals org copies as tidx sync writes them.
+impl Cache {
+    fn make_room(&mut self, more: usize) {
+        if self.len + more > CACHE_MAX {
+            *self = Self::default();
+        }
+    }
+
+    fn insert(&mut self, key: &str, address: [u8; 20], token: [u8; 20], zone: bool) {
+        if self
+            .tokens
+            .entry(key.to_owned())
+            .or_default()
+            .insert(address, token)
+            .is_none()
+        {
+            self.len += 1;
+        }
+        if zone {
+            self.opened.insert(token, address);
+        }
+    }
+}
+
+/// Seals rows as tidx sync writes them: the full-zone copy under the zone key, and each org's
+/// copy under that org's key.
 pub struct OrgSealer {
     rules: AddressRules,
     transit: Transit,
     prefix: String,
-    cache: Mutex<TokenCache>,
-    keys: Mutex<std::collections::HashSet<i64>>,
+    zone_key: String,
+    cache: Mutex<Cache>,
+    keys: Mutex<HashSet<String>>,
 }
 
 impl fmt::Debug for OrgSealer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OrgSealer")
             .field("prefix", &self.prefix)
+            .field("zone_key", &self.zone_key)
             .field("transit", &self.transit)
             .finish_non_exhaustive()
     }
 }
 
 impl OrgSealer {
-    /// The sealer for `chain_name` from `config`, with the zone's own address-carrying events
-    /// added to the rules (deposit recipients, withdrawal senders, membership changes).
-    pub fn new(
-        config: &SealConfig,
-        chain_name: &str,
-        zone_events: &[([u8; 32], Vec<usize>)],
-    ) -> Result<Self> {
-        let mut rules = AddressRules::new(&config.events, &config.calls, &config.keep)?;
-        for (topic0, topics) in zone_events {
-            rules.add_event(*topic0, topics, &[]);
-        }
+    /// The sealer for chain `chain_name` from `config`, logging in as the writer.
+    pub fn new(config: &SealConfig, chain_name: &str) -> Result<Self> {
+        let rules = AddressRules::new(&config.events, &config.calls, &config.keep)?;
         let transit = Transit::with_login(
             config.http()?,
             &config.transit_addr,
@@ -442,22 +491,38 @@ impl OrgSealer {
             &config.writer_auth_role,
             &config.writer_jwt_path,
         );
-        Ok(Self::with_transit(
-            rules,
-            transit,
-            config.prefix(chain_name),
-        ))
+        Ok(
+            Self::with_transit(rules, transit, config.prefix(chain_name))
+                .with_zone_key(config.zone_key(chain_name)),
+        )
     }
 
-    /// A sealer over an existing client (tests).
+    /// A sealer over an existing client (tests), with the zone key `<prefix>zone`.
     pub fn with_transit(rules: AddressRules, transit: Transit, prefix: String) -> Self {
         Self {
             rules,
             transit,
+            zone_key: format!("{prefix}zone"),
             prefix,
             cache: Mutex::default(),
             keys: Mutex::default(),
         }
+    }
+
+    /// Seals the full-zone copy under `key` instead.
+    pub fn with_zone_key(mut self, key: String) -> Self {
+        self.zone_key = key;
+        self
+    }
+
+    /// Also seals the address slots of an event (topic indexes 1 to 3 and data words).
+    pub fn add_event(&mut self, topic0: [u8; 32], topics: &[usize], data_words: &[usize]) {
+        self.rules.add_event(topic0, topics, data_words);
+    }
+
+    /// The address slots sealed.
+    pub fn rules(&self) -> &AddressRules {
+        &self.rules
     }
 
     /// The org's key name.
@@ -465,25 +530,35 @@ impl OrgSealer {
         format!("{}org-{org_id}", self.prefix)
     }
 
-    /// Replaces every account address in the rows with the org's token, and returns the book
-    /// entries for tokens this process had not made before.
-    pub async fn seal(
+    /// The zone key's name.
+    pub fn zone_key(&self) -> &str {
+        &self.zone_key
+    }
+
+    /// Forgets every token this process made, so that the next seal makes (and returns book
+    /// entries for) them again. Call it when writing book entries may have failed.
+    pub fn forget(&self) {
+        *self.cache.lock().unwrap_or_else(|p| p.into_inner()) = Cache::default();
+    }
+
+    /// The token of each address under `key`, and the book entries of tokens this process
+    /// had not made before.
+    pub async fn tokens(
         &self,
-        org_id: i64,
-        txs: &mut [TxRow],
-        logs: &mut [LogRow],
-        receipts: &mut [ReceiptRow],
-    ) -> Result<Vec<BookEntry>> {
-        let addresses = self.rules.collect(txs, logs, receipts);
-        if addresses.is_empty() {
-            return Ok(Vec::new());
-        }
+        key: &str,
+        addresses: &[[u8; 20]],
+    ) -> Result<(HashMap<[u8; 20], [u8; 20]>, Vec<BookEntry>)> {
         let mut map = HashMap::with_capacity(addresses.len());
         let mut missing = Vec::new();
         {
             let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            for address in &addresses {
-                match cache.get(&(org_id, *address)) {
+            let known = cache.tokens.get(key);
+            let mut seen = HashSet::with_capacity(addresses.len());
+            for address in addresses {
+                if !seen.insert(*address) {
+                    continue;
+                }
+                match known.and_then(|k| k.get(address)) {
                     Some(token) => {
                         map.insert(*address, *token);
                     }
@@ -492,32 +567,158 @@ impl OrgSealer {
             }
         }
         let mut entries = Vec::new();
-        if !missing.is_empty() {
-            let key = self.key(org_id);
-            let fresh_key = self
-                .keys
+        if missing.is_empty() {
+            return Ok((map, entries));
+        }
+        let fresh_key = self
+            .keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key.to_owned());
+        if fresh_key && let Err(e) = self.transit.ensure_key(key).await {
+            self.keys
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .insert(org_id);
-            if fresh_key {
-                self.transit.ensure_key(&key).await?;
-            }
-            let inputs: Vec<&[u8]> = missing.iter().map(|a| a.as_slice()).collect();
-            let hmacs = self.transit.hmac(&key, &inputs).await?;
-            let sealed = self.transit.encrypt(&key, &inputs).await?;
-            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            if cache.len() + missing.len() > CACHE_MAX {
-                cache.clear();
-            }
-            for ((address, hmac), sealed) in missing.iter().zip(&hmacs).zip(sealed) {
-                let token = token_of(hmac);
-                cache.insert((org_id, *address), token);
-                map.insert(*address, token);
-                entries.push((token, sealed));
-            }
+                .remove(key);
+            return Err(e);
         }
+        let inputs: Vec<&[u8]> = missing.iter().map(|a| a.as_slice()).collect();
+        let hmacs = self.transit.hmac(key, &inputs).await?;
+        let sealed = self.transit.encrypt(key, &inputs).await?;
+        let zone = key == self.zone_key;
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.make_room(missing.len());
+        for ((address, hmac), sealed) in missing.iter().zip(&hmacs).zip(sealed) {
+            let token = token_of(hmac);
+            cache.insert(key, *address, token, zone);
+            map.insert(*address, token);
+            entries.push((token, sealed));
+        }
+        Ok((map, entries))
+    }
+
+    /// Replaces every account address in the rows with its token under `key`, and returns the
+    /// book entries for tokens this process had not made before.
+    pub async fn seal_under(
+        &self,
+        key: &str,
+        txs: &mut [TxRow],
+        logs: &mut [LogRow],
+        receipts: &mut [ReceiptRow],
+    ) -> Result<Vec<BookEntry>> {
+        let addresses: Vec<[u8; 20]> = self
+            .rules
+            .collect(txs, logs, receipts)
+            .into_iter()
+            .collect();
+        if addresses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (map, entries) = self.tokens(key, &addresses).await?;
         self.rules.rewrite(txs, logs, receipts, &map);
         Ok(entries)
+    }
+
+    /// Seals an org's copy under the org's key.
+    pub async fn seal(
+        &self,
+        org_id: i64,
+        txs: &mut [TxRow],
+        logs: &mut [LogRow],
+        receipts: &mut [ReceiptRow],
+    ) -> Result<Vec<BookEntry>> {
+        self.seal_under(&self.key(org_id), txs, logs, receipts)
+            .await
+    }
+
+    /// Seals full-zone rows under the zone key. The entries belong in `public.address_vault`.
+    pub async fn seal_zone(
+        &self,
+        txs: &mut [TxRow],
+        logs: &mut [LogRow],
+        receipts: &mut [ReceiptRow],
+    ) -> Result<Vec<BookEntry>> {
+        let key = self.zone_key.clone();
+        self.seal_under(&key, txs, logs, receipts).await
+    }
+
+    /// The addresses of the given zone tokens: from this process's cache, else from
+    /// `public.address_vault`, decrypted under the zone key. Values that are not zone tokens are
+    /// left out.
+    pub async fn open_zone<C: tokio_postgres::GenericClient + Sync>(
+        &self,
+        client: &C,
+        tokens: &[[u8; 20]],
+    ) -> Result<HashMap<[u8; 20], [u8; 20]>> {
+        let mut map = HashMap::with_capacity(tokens.len());
+        let mut missing: Vec<Vec<u8>> = Vec::new();
+        {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            for token in tokens {
+                match cache.opened.get(token) {
+                    Some(address) => {
+                        map.insert(*token, *address);
+                    }
+                    None => missing.push(token.to_vec()),
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(map);
+        }
+        missing.sort_unstable();
+        missing.dedup();
+        let rows = client
+            .query(
+                "SELECT token, sealed FROM public.address_vault WHERE token = ANY($1::bytea[])",
+                &[&missing],
+            )
+            .await
+            .context("read public.address_vault")?;
+        if rows.is_empty() {
+            return Ok(map);
+        }
+        let found: Vec<(Vec<u8>, String)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+        let sealed: Vec<&str> = found.iter().map(|(_, s)| s.as_str()).collect();
+        let opened = self
+            .transit
+            .decrypt(&self.zone_key, &sealed)
+            .await
+            .context("open zone tokens")?;
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.make_room(found.len());
+        for ((token, _), address) in found.iter().zip(opened) {
+            let (Ok(token), Ok(address)) = (
+                <[u8; 20]>::try_from(token.as_slice()),
+                <[u8; 20]>::try_from(address.as_slice()),
+            ) else {
+                bail!("address_vault: malformed entry");
+            };
+            cache.insert(&self.zone_key, address, token, true);
+            map.insert(token, address);
+        }
+        Ok(map)
+    }
+
+    /// Turns the zone tokens in the rows back into addresses (see [`Self::open_zone`]).
+    pub async fn unseal_zone<C: tokio_postgres::GenericClient + Sync>(
+        &self,
+        client: &C,
+        txs: &mut [TxRow],
+        logs: &mut [LogRow],
+        receipts: &mut [ReceiptRow],
+    ) -> Result<()> {
+        let tokens: Vec<[u8; 20]> = self
+            .rules
+            .collect(txs, logs, receipts)
+            .into_iter()
+            .collect();
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let map = self.open_zone(client, &tokens).await?;
+        self.rules.rewrite(txs, logs, receipts, &map);
+        Ok(())
     }
 }
 
@@ -528,37 +729,82 @@ pub fn book_ddl(schema: &str) -> String {
     )
 }
 
+/// The zone's address vault: each zone token and its address sealed under the zone key.
+pub const VAULT_DDL: &str = "CREATE TABLE IF NOT EXISTS public.address_vault (token BYTEA PRIMARY KEY, sealed TEXT NOT NULL);";
+
 /// Inserts `entries` into `schema`'s address book, keeping entries already there.
 pub async fn write_book<C: tokio_postgres::GenericClient + Sync>(
     client: &C,
     schema: &str,
     entries: &[BookEntry],
 ) -> Result<()> {
+    write_entries(
+        client,
+        &book_ddl(schema),
+        &format!("{schema}.address_book"),
+        entries,
+    )
+    .await
+}
+
+/// Inserts `entries` into `public.address_vault`, keeping entries already there.
+pub async fn write_vault<C: tokio_postgres::GenericClient + Sync>(
+    client: &C,
+    entries: &[BookEntry],
+) -> Result<()> {
+    write_entries(client, VAULT_DDL, "public.address_vault", entries).await
+}
+
+async fn write_entries<C: tokio_postgres::GenericClient + Sync>(
+    client: &C,
+    ddl: &str,
+    table: &str,
+    entries: &[BookEntry],
+) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
     client
-        .batch_execute(&book_ddl(schema))
+        .batch_execute(ddl)
         .await
-        .with_context(|| format!("create {schema}.address_book"))?;
+        .with_context(|| format!("create {table}"))?;
     let tokens: Vec<Vec<u8>> = entries.iter().map(|(t, _)| t.to_vec()).collect();
     let sealed: Vec<&str> = entries.iter().map(|(_, s)| s.as_str()).collect();
     client
         .execute(
             &format!(
-                "INSERT INTO {schema}.address_book (token, sealed) \
+                "INSERT INTO {table} (token, sealed) \
                  SELECT * FROM unnest($1::bytea[], $2::text[]) ON CONFLICT (token) DO NOTHING"
             ),
             &[&tokens, &sealed],
         )
         .await
-        .with_context(|| format!("write {schema}.address_book"))?;
+        .with_context(|| format!("write {table}"))?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_keeps_tokens_per_key_and_opens_only_zone_tokens() {
+        let mut cache = Cache::default();
+        cache.insert("org-1", [1; 20], [2; 20], false);
+        cache.insert("zone", [1; 20], [3; 20], true);
+        cache.insert("zone", [1; 20], [3; 20], true);
+        assert_eq!(cache.len, 2);
+        assert_eq!(cache.tokens["org-1"][&[1; 20]], [2; 20]);
+        assert_eq!(cache.opened.get(&[3; 20]), Some(&[1; 20]));
+        assert_eq!(
+            cache.opened.get(&[2; 20]),
+            None,
+            "org tokens are never opened here"
+        );
+        cache.make_room(CACHE_MAX);
+        assert_eq!(cache.len, 0);
+        assert!(cache.opened.is_empty());
+    }
 
     #[test]
     fn strips_transit_prefixes_and_truncates_tokens() {
@@ -623,6 +869,10 @@ mod tests {
             "tidx-moderato-zone-internal-"
         );
         assert_eq!(config.writer_jwt_path, "/var/run/secrets/openbao/token");
+        assert_eq!(
+            config.zone_key("moderato-zone-internal"),
+            "tidx-moderato-zone-internal-zone"
+        );
         assert!(config.events.len() > 1);
     }
 

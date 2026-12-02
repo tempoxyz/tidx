@@ -7,7 +7,8 @@
 //!   a contract, such as the token a transfer moves) or is kept;
 //! - the address topics and data words of the configured events;
 //! - the address arguments of the configured calls, in a transaction's input and in each call of
-//!   a batched transaction.
+//!   a batched transaction;
+//! - each batched call's `to`, by the same rule as a transaction's `to`.
 //!
 //! Contract addresses (a log's `address`, `contract_address`, `fee_token`), the zero address
 //! (mints and burns) and the `keep` addresses are never visited.
@@ -139,11 +140,19 @@ impl AddressRules {
         Self::new(&default_events(), &default_calls(), &[]).expect("the defaults are valid")
     }
 
-    /// Adds an event by its topic0.
+    /// Adds an event by its topic0. Slots it already has are not added twice.
     pub fn add_event(&mut self, topic0: [u8; 32], topics: &[usize], data_words: &[usize]) {
         let entry = self.events.entry(topic0).or_default();
-        entry.0.extend_from_slice(topics);
-        entry.1.extend_from_slice(data_words);
+        for topic in topics {
+            if !entry.0.contains(topic) {
+                entry.0.push(*topic);
+            }
+        }
+        for word in data_words {
+            if !entry.1.contains(word) {
+                entry.1.push(*word);
+            }
+        }
     }
 
     /// Whether an address is never visited.
@@ -208,7 +217,9 @@ impl AddressRules {
             }
             self.calldata(&mut tx.input, f);
             if let Some(calls) = &mut tx.calls {
-                self.calls_json(calls, f);
+                let (block, idx) = (tx.block_num, tx.idx);
+                let emitted = |to: &[u8]| emitters.contains(&(block, idx, to.to_vec()));
+                self.calls_json(calls, &emitted, f);
             }
         }
         for log in logs.iter_mut() {
@@ -256,12 +267,29 @@ impl AddressRules {
         }
     }
 
-    /// Batched calls serialize each call's input as a 0x-hex string under `input` or `data`.
-    fn calls_json(&self, calls: &mut serde_json::Value, f: &mut dyn FnMut(&mut [u8])) {
+    /// Batched calls serialize each call's input as a 0x-hex string under `input` or `data`, and
+    /// its target under `to` (visited unless it emitted a log in the transaction).
+    fn calls_json(
+        &self,
+        calls: &mut serde_json::Value,
+        emitted: &dyn Fn(&[u8]) -> bool,
+        f: &mut dyn FnMut(&mut [u8]),
+    ) {
         let Some(calls) = calls.as_array_mut() else {
             return;
         };
         for call in calls {
+            if let Some(text) = call.get("to").and_then(|v| v.as_str())
+                && let Ok(to) = hex::decode(text.trim_start_matches("0x"))
+                && to.len() == 20
+                && !emitted(&to)
+            {
+                let mut slot = to.clone();
+                self.slot(&mut slot, f);
+                if slot != to {
+                    call["to"] = serde_json::Value::String(format!("0x{}", hex::encode(slot)));
+                }
+            }
             for field in ["input", "data"] {
                 let Some(text) = call.get(field).and_then(|v| v.as_str()) else {
                     continue;
@@ -425,6 +453,49 @@ mod tests {
             .unwrap()
             .to_owned();
         assert_eq!(json_input, format!("0x{}", hex::encode(&txs[0].input)));
+    }
+
+    #[test]
+    fn rewrites_batched_call_targets_unless_they_emitted_a_log() {
+        let rules = AddressRules::with_defaults();
+        let (account, contract) = ([0x0a; 20], [0x0c; 20]);
+        let hex_of = |a: [u8; 20]| format!("0x{}", hex::encode(a));
+        let mut txs = vec![TxRow {
+            from: vec![0x07; 20],
+            calls: Some(serde_json::json!([
+                { "to": hex_of(account), "input": "0x" },
+                { "to": hex_of(contract), "input": "0x" },
+                { "to": null, "input": "0x" },
+            ])),
+            ..TxRow::default()
+        }];
+        let mut logs = vec![LogRow {
+            address: contract.to_vec(),
+            ..LogRow::default()
+        }];
+        map_all(&rules, &mut txs, &mut logs, &mut []);
+        let calls = txs[0].calls.as_ref().unwrap();
+        assert_eq!(calls[0]["to"], hex_of(account.map(|b| b ^ 0xff)));
+        assert_eq!(calls[1]["to"], hex_of(contract), "a contract stays");
+        assert!(calls[2]["to"].is_null());
+    }
+
+    #[test]
+    fn adding_an_event_twice_visits_its_slots_once() {
+        let mut rules = AddressRules::new(&[], &[], &[]).unwrap();
+        let topic0 = [0x01; 32];
+        rules.add_event(topic0, &[1], &[0]);
+        rules.add_event(topic0, &[1, 2], &[0]);
+        assert_eq!(rules.events[&topic0], (vec![1, 2], vec![0]));
+        let mut seen = 0;
+        let mut logs = vec![log(
+            topic0,
+            [Some(word(&[0x03; 20])), Some(word(&[0x04; 20])), None],
+            word(&[0x05; 20]),
+            [0x09; 20],
+        )];
+        rules.visit(&mut [], &mut logs, &mut [], &mut |_| seen += 1);
+        assert_eq!(seen, 3);
     }
 
     #[test]

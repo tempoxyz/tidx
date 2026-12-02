@@ -608,13 +608,28 @@ async fn write_batch_inner(
     }
     pipeline(statements).await?;
     let projected = match orgs {
-        Some(orgs) => Some(
-            orgs.project_in_tx(&tx, blocks, txs, logs, receipts, replace_children)
-                .await?,
-        ),
+        Some(orgs) => {
+            let projected = orgs
+                .project_in_tx(&tx, blocks, txs, logs, receipts, replace_children)
+                .await;
+            // Book entries written in this transaction are lost when it fails: tokens made
+            // for them must be made (and written) again.
+            match projected {
+                Ok(projected) => Some(projected),
+                Err(e) => {
+                    orgs.forget_tokens();
+                    return Err(e);
+                }
+            }
+        }
         None => None,
     };
-    tx.commit().await?;
+    if let Err(e) = tx.commit().await {
+        if let Some(orgs) = orgs {
+            orgs.forget_tokens();
+        }
+        return Err(e.into());
+    }
 
     // ── metrics ───────────────────────────────────────────────────────────
     let elapsed = start.elapsed();

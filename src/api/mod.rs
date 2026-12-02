@@ -701,14 +701,13 @@ async fn handle_query_once(
         }
         crate::query::QueryRoute::Postgres => match &tenant {
             Some((slug, tenant, token)) => {
-                let setup = tenant_auth::session_setup(slug, tenant);
                 match tenant_auth::seal_for(params.chain_id) {
                     None => crate::service::execute_query_postgres_scoped(
                         &pool,
                         &params.sql,
                         &sigs,
                         &options,
-                        &setup,
+                        &tenant_auth::session_setup(slug, tenant),
                     )
                     .await
                     .map_err(map_pg_err)?,
@@ -720,6 +719,13 @@ async fn handle_query_once(
                             tracing::warn!(error = %e, "tenant seal failed");
                             ApiError::Forbidden("the org's addresses could not be opened".into())
                         };
+                        // The reader is checked by its token under the org's key, inside the
+                        // org's own session.
+                        let reader = seal
+                            .reader_token(token, tenant.org, &tenant.reader)
+                            .await
+                            .map_err(unavailable)?;
+                        let setup = tenant_auth::sealed_session_setup(slug, tenant, &reader);
                         let sql = seal
                             .tokenize_sql(token, tenant.org, &params.sql)
                             .await

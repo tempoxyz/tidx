@@ -1226,7 +1226,7 @@ async fn projects_into_clickhouse_org_databases() {
 
 /// With sealing (a dev OpenBao at `TIDX_TEST_BAO_ADDR` with Transit at `tidx-org-keys`): org
 /// copies hold per-org tokens, never the address; each org's book seals it under its own key;
-/// the full-zone copy is unchanged.
+/// the full-zone copy holds zone tokens, and the vault seals them under the zone key.
 #[tokio::test]
 async fn sealed_org_copies_hold_per_org_tokens() {
     let (Ok(addr), Ok(root)) = (
@@ -1262,13 +1262,37 @@ async fn sealed_org_copies_hold_per_org_tokens() {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(public_from, a, "the full-zone copy keeps the address");
+    assert_ne!(public_from, a, "the full-zone copy stores a zone token");
     let org1_from: Vec<u8> = conn
         .query_one("SELECT \"from\" FROM org_1.txs WHERE block_num = 2", &[])
         .await
         .unwrap()
         .get(0);
     assert_ne!(org1_from, a, "org 1 stores a token");
+    assert_ne!(org1_from, public_from, "zone and org tokens don't join");
+    // The zone token opens to A from the address vault, under the zone key only.
+    let vaulted: String = conn
+        .query_one(
+            "SELECT sealed FROM public.address_vault WHERE token = $1",
+            &[&public_from],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let zone_reader = Transit::with_token(reqwest::Client::new(), &addr, "tidx-org-keys", &root);
+    assert_eq!(
+        zone_reader
+            .decrypt(&format!("{prefix}zone"), &[vaulted.as_str()])
+            .await
+            .unwrap()[0],
+        a
+    );
+    assert!(
+        zone_reader
+            .decrypt(&format!("{prefix}org-1"), &[vaulted.as_str()])
+            .await
+            .is_err()
+    );
     // No org table holds A's address anywhere: not in txs, receipts or log topics.
     for schema in ["org_1", "org_2"] {
         let leaked: i64 = conn
@@ -1331,5 +1355,432 @@ async fn sealed_org_copies_hold_per_org_tokens() {
             .get(0)
     };
     assert!(readable >= 1);
+    db.drop().await;
+}
+
+/// 20 bytes no other value in these tests shares.
+fn canary(name: &str) -> [u8; 20] {
+    alloy::primitives::keccak256(format!("tidx canary {name}").as_bytes())[..20]
+        .try_into()
+        .unwrap()
+}
+
+/// Calldata of `transfer(to, 5)`.
+fn transfer_call(to: &[u8; 20]) -> Vec<u8> {
+    let mut input = alloy::primitives::keccak256("transfer(address,uint256)")[..4].to_vec();
+    input.extend(padded(to));
+    input.extend(word(5));
+    input
+}
+
+fn reader_revoked(org: u64, reader: [u8; 20]) -> LogSpec {
+    let (address, topics, _) = reader_updated(org, reader);
+    (address, topics, word(0))
+}
+
+/// Error code of the sealed tenant session for `org` with reader token `token`, or None when the
+/// session opens.
+async fn sealed_reader_check(
+    pool: &Pool,
+    slug: &str,
+    org: i64,
+    token: &[u8; 20],
+) -> Option<String> {
+    let mut conn = pool.get().await.unwrap();
+    let tx = conn.transaction().await.unwrap();
+    let tenant = tidx::api::tenant_auth::Tenant {
+        org,
+        subject: "canary".into(),
+        reader: String::new(),
+    };
+    let mut code = None;
+    for stmt in tidx::api::tenant_auth::sealed_session_setup(slug, &tenant, token) {
+        if let Err(e) = tx.batch_execute(&stmt).await {
+            code = Some(
+                e.code()
+                    .map_or_else(|| e.to_string(), |c| c.code().to_owned()),
+            );
+            break;
+        }
+    }
+    tx.rollback().await.ok();
+    code
+}
+
+/// Every column of every table, materialized view and partition in the database holding one of
+/// `canaries` as raw bytes, as a 32-byte word, or as hex (with or without 0x, any case).
+/// Returns where it found one and the number of columns scanned.
+async fn scan_postgres(pool: &Pool, canaries: &[(&str, [u8; 20])]) -> (Vec<String>, usize) {
+    let conn = pool.get().await.unwrap();
+    let columns = conn
+        .query(
+            "SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname), quote_ident(a.attname), \
+                    format_type(a.atttypid, a.atttypmod) \
+             FROM pg_attribute a \
+             JOIN pg_class c ON c.oid = a.attrelid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind IN ('r', 'p', 'm') AND a.attnum > 0 AND NOT a.attisdropped \
+               AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+               AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let mut found = Vec::new();
+    for row in &columns {
+        let (table, column, ty): (String, String, String) = (row.get(0), row.get(1), row.get(2));
+        for (name, address) in canaries {
+            let hex = hex::encode(address);
+            let hits: i64 = if ty == "bytea" {
+                conn.query_one(
+                    &format!(
+                        "SELECT count(*) FROM {table} WHERE position($1::bytea in {column}) > 0 \
+                         OR position($2::bytea in {column}) > 0 \
+                         OR position($3::bytea in {column}) > 0 \
+                         OR position($4::bytea in {column}) > 0"
+                    ),
+                    &[
+                        &address.to_vec(),
+                        &padded(address),
+                        &hex.as_bytes().to_vec(),
+                        &hex.to_uppercase().as_bytes().to_vec(),
+                    ],
+                )
+                .await
+                .unwrap()
+                .get(0)
+            } else {
+                conn.query_one(
+                    &format!(
+                        "SELECT count(*) FROM {table} WHERE position($1 in lower({column}::text)) > 0 \
+                         OR position($2 in lower({column}::text)) > 0"
+                    ),
+                    &[&hex, &format!("0x{hex}")],
+                )
+                .await
+                .unwrap()
+                .get(0)
+            };
+            if hits > 0 {
+                found.push(format!("{table}.{column} holds {name}"));
+            }
+        }
+    }
+    (found, columns.len())
+}
+
+/// The same scan over every table of the given ClickHouse databases.
+async fn scan_clickhouse(
+    ch: &common::clickhouse::TestClickHouse,
+    databases: &[String],
+    canaries: &[(&str, [u8; 20])],
+) -> (Vec<String>, usize) {
+    let list = databases
+        .iter()
+        .map(|d| format!("'{d}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let columns = ch
+        .query_raw(&format!(
+            "SELECT c.database, c.table, c.name, c.type FROM system.columns c \
+             JOIN system.tables t ON t.database = c.database AND t.name = c.table \
+             WHERE c.database IN ({list}) AND t.engine NOT IN ('MaterializedView', 'View') \
+             FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    let mut tables = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for line in columns.lines() {
+        let mut parts = line.split('\t');
+        let (Some(db), Some(table), Some(name), Some(ty)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let value = if ty.starts_with("AggregateFunction") {
+            format!("toString(finalizeAggregation(`{name}`))")
+        } else {
+            format!("toString(`{name}`)")
+        };
+        tables
+            .entry(format!("`{db}`.`{table}`"))
+            .or_default()
+            .push(value);
+    }
+    let scanned = tables.values().map(Vec::len).sum();
+    let mut found = Vec::new();
+    for (table, values) in &tables {
+        for (name, address) in canaries {
+            let hex = hex::encode(address);
+            let condition = values
+                .iter()
+                .map(|v| {
+                    format!("positionCaseInsensitive({v}, '{hex}') > 0 OR position({v}, unhex('{hex}')) > 0")
+                })
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            let hits = ch
+                .query_raw(&format!("SELECT count() FROM {table} WHERE {condition}"))
+                .await
+                .unwrap();
+            if hits.trim() != "0" {
+                found.push(format!("{table} holds {name}"));
+            }
+        }
+    }
+    (found, scanned)
+}
+
+/// Canary: with sealing, rows naming known addresses (as senders, fee payers, recipients, transfer
+/// parties, calldata and batched-call arguments, deposit recipients, org admins, members and
+/// readers) are synced, projected live and by member backfill, and projected again after a
+/// restart; then every column of every table in the database, and of every ClickHouse table
+/// when one is reachable, is scanned for each address as raw bytes, a 32-byte word and hex.
+/// None may be found. Membership and the reader check keep working by token throughout.
+#[tokio::test]
+async fn sealed_zone_stores_no_plaintext_address_anywhere() {
+    let (Ok(addr), Ok(root)) = (
+        std::env::var("TIDX_TEST_BAO_ADDR"),
+        std::env::var("TIDX_TEST_BAO_TOKEN"),
+    ) else {
+        common::skip("TIDX_TEST_BAO_ADDR not set");
+        return;
+    };
+    use tidx::sync::org_seal::{OrgSealer, Transit, token_of};
+    let ch_url = std::env::var("CLICKHOUSE_URL").unwrap_or_else(|_| "http://localhost:8123".into());
+    let ch_test = common::clickhouse::TestClickHouse::new("default").unwrap();
+    let ch_database = format!("tidx_orgs_{:08x}", rand::random::<u32>());
+    let ch = if ch_test.query_raw("SELECT 1").await.is_ok() {
+        let ch = ClickHouseSink::new(&ch_url, &ch_database, None, None).unwrap();
+        ch.ensure_schema_only().await.unwrap();
+        Some(ch)
+    } else {
+        common::skip("ClickHouse unreachable: the canary scan covers PostgreSQL only");
+        None
+    };
+    let prefix = format!("tidx-canary-{:08x}-", rand::random::<u32>());
+    let bao = || Transit::with_token(reqwest::Client::new(), &addr, "tidx-org-keys", &root);
+    let sealer = || {
+        OrgSealer::with_transit(
+            tidx::address_rules::AddressRules::with_defaults(),
+            bao(),
+            prefix.clone(),
+        )
+    };
+    let Some(db) = OrgsDb::new_with(ch.clone(), Some(sealer())).await else {
+        return;
+    };
+    let (member, reader, admin, outsider, late) = (
+        canary("member"),
+        canary("reader"),
+        canary("admin"),
+        canary("outsider"),
+        canary("late joiner"),
+    );
+    let canaries = [
+        ("member", member),
+        ("reader", reader),
+        ("admin", admin),
+        ("outsider", outsider),
+        ("late joiner", late),
+    ];
+
+    db.write(&Block::new(1).tx(
+        REGISTRAR,
+        IDENTITY,
+        vec![
+            org_created(1, admin),
+            org_created(2, [0xbb; 20]),
+            member_added(member, 1),
+            member_added(ORG_B_MEMBER, 2),
+            reader_updated(1, reader),
+        ],
+    ))
+    .await;
+    let mut block = Block::new(2)
+        // The member pays org 2's member, and names the outsider in its calldata and in a
+        // batched call.
+        .tx(member, TOKEN, vec![transfer(member, ORG_B_MEMBER)])
+        // Before joining, the late joiner pays the outsider: copied by backfill.
+        .tx(late, TOKEN, vec![transfer(late, outsider)])
+        .tx(SEQUENCER, ZONE_INBOX, vec![deposit(member)])
+        // A plain payment: the outsider is the transaction's (and receipt's) to.
+        .tx(member, outsider, vec![]);
+    let call = transfer_call(&outsider);
+    block.txs[0].input = call.clone();
+    block.txs[0].calls = Some(serde_json::json!([
+        { "to": format!("0x{}", hex::encode(TOKEN)), "input": format!("0x{}", hex::encode(&call)) },
+        { "to": format!("0x{}", hex::encode(outsider)), "input": "0x" },
+    ]));
+    db.write(&block).await;
+    db.write(&Block::new(3).tx(REGISTRAR, IDENTITY, vec![member_added(late, 1)]))
+        .await;
+    db.backfill().await;
+
+    // Classified by zone token: org 1 has the member's two transactions, the deposit and the
+    // late joiner's earlier one; org 2 the transfer to its member.
+    assert_eq!(db.count("SELECT count(*) FROM org_1.txs").await, 4);
+    assert_eq!(db.count("SELECT count(*) FROM org_2.txs").await, 1);
+    assert_eq!(
+        db.count("SELECT count(*) FROM zone_identity.members").await,
+        3
+    );
+
+    // A fresh sealer opens a zone token from the vault; org 1's book opens its own token.
+    let bao_root = bao();
+    let org_token = |address: [u8; 20], org: i64| {
+        let bao_root = &bao_root;
+        let key = format!("{prefix}org-{org}");
+        async move { token_of(&bao_root.hmac(&key, &[address.as_slice()]).await.unwrap()[0]) }
+    };
+    {
+        let conn = db.pool.get().await.unwrap();
+        let zone_from: Vec<u8> = conn
+            .query_one(
+                "SELECT \"from\" FROM public.txs WHERE block_num = 2 AND idx = 0",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let zone_from: [u8; 20] = zone_from.try_into().unwrap();
+        let opened = sealer().open_zone(&**conn, &[zone_from]).await.unwrap();
+        assert_eq!(opened.get(&zone_from), Some(&member));
+        let member_1 = org_token(member, 1).await;
+        assert_ne!(member_1, zone_from);
+        let own: i64 = conn
+            .query_one(
+                "SELECT count(*) FROM org_1.txs WHERE \"from\" = $1",
+                &[&member_1.to_vec()],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(own, 2, "org 1 names its member by its own token");
+    }
+
+    // The reader check, inside the org's own session, by token under the org's key.
+    let slug = db.chain.slug();
+    let reader_1 = org_token(reader, 1).await;
+    assert_eq!(
+        sealed_reader_check(&db.pool, &slug, 1, &reader_1).await,
+        None
+    );
+    for (org, token) in [
+        (1, org_token(outsider, 1).await),
+        (1, org_token(reader, 2).await),
+        (2, org_token(reader, 2).await),
+    ] {
+        assert_eq!(
+            sealed_reader_check(&db.pool, &slug, org, &token)
+                .await
+                .as_deref(),
+            Some("42501"),
+            "org {org}"
+        );
+    }
+
+    // A restart: a new projector with an empty cache classifies and seals the same way, and
+    // revoking the reader on chain refuses it from the next query on.
+    let restarted = Arc::new(
+        OrgProjector::new(&db.chain, ch.clone())
+            .unwrap()
+            .unwrap()
+            .with_sealer(sealer()),
+    );
+    restarted.init(&db.pool).await.unwrap();
+    assert_eq!(
+        sealed_reader_check(&db.pool, &slug, 1, &reader_1).await,
+        None
+    );
+    let mut sinks = SinkSet::new(db.pool.clone());
+    if let Some(ch) = &ch {
+        sinks = sinks.with_clickhouse(ch.clone());
+    }
+    let sinks = sinks.with_orgs(restarted.clone());
+    for block in [
+        Block::new(4).tx(member, TOKEN, vec![transfer(member, outsider)]),
+        Block::new(5).tx(REGISTRAR, IDENTITY, vec![reader_revoked(1, reader)]),
+    ] {
+        sinks
+            .write_all(&[block.row()], &block.txs, &block.logs, &block.receipts)
+            .await
+            .unwrap();
+    }
+    assert_eq!(db.count("SELECT count(*) FROM org_1.txs").await, 5);
+    assert_eq!(
+        sealed_reader_check(&db.pool, &slug, 1, &reader_1)
+            .await
+            .as_deref(),
+        Some("42501"),
+        "a revoked reader is refused"
+    );
+
+    // The scan finds a planted address, so a clean scan below means something.
+    {
+        let conn = db.pool.get().await.unwrap();
+        conn.batch_execute(&format!(
+            "CREATE TABLE public.canary_control (a TEXT); \
+             INSERT INTO public.canary_control VALUES ('0x{}')",
+            hex::encode(member).to_uppercase()
+        ))
+        .await
+        .unwrap();
+        let (found, _) = scan_postgres(&db.pool, &canaries).await;
+        assert_eq!(
+            found,
+            vec!["public.canary_control.a holds member".to_owned()]
+        );
+        conn.batch_execute("DROP TABLE public.canary_control")
+            .await
+            .unwrap();
+    }
+    let (found, scanned) = scan_postgres(&db.pool, &canaries).await;
+    assert!(scanned > 100, "scanned only {scanned} columns");
+    assert!(found.is_empty(), "plaintext addresses at rest: {found:#?}");
+    println!("canary scan: {scanned} PostgreSQL columns clean");
+
+    if ch.is_some() {
+        let databases = vec![
+            ch_database.clone(),
+            format!("{ch_database}_org_1"),
+            format!("{ch_database}_org_2"),
+        ];
+        let (found, scanned) = scan_clickhouse(&ch_test, &databases, &canaries).await;
+        assert!(scanned > 50, "scanned only {scanned} ClickHouse columns");
+        assert_eq!(
+            ch_test
+                .query_raw(&format!(
+                    "SELECT count() FROM {ch_database}_org_1.txs FINAL"
+                ))
+                .await
+                .unwrap()
+                .trim(),
+            "5"
+        );
+        assert!(
+            found.is_empty(),
+            "plaintext addresses in ClickHouse: {found:#?}"
+        );
+        println!("canary scan: {scanned} ClickHouse columns clean");
+        for org in [1, 2] {
+            ch_test
+                .query_raw(&format!("DROP USER IF EXISTS {}", db.role(org)))
+                .await
+                .unwrap();
+            ch_test
+                .query_raw(&format!(
+                    "DROP DATABASE IF EXISTS {ch_database}_org_{org} SYNC"
+                ))
+                .await
+                .unwrap();
+        }
+        ch_test
+            .query_raw(&format!("DROP DATABASE IF EXISTS {ch_database} SYNC"))
+            .await
+            .unwrap();
+    }
+    drop(sinks);
+    drop(restarted);
     db.drop().await;
 }

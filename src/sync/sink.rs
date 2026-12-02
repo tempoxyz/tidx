@@ -1,6 +1,6 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use std::{collections::HashSet, sync::Arc};
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
 use tracing::info;
 
 use crate::db::Pool;
@@ -75,6 +75,29 @@ impl SinkSet {
         self.orgs.as_ref()
     }
 
+    /// Rows fetched from the chain in the form every full-zone table stores them: with
+    /// `[chains.orgs.seal]`, each address in a sealed slot replaced by its zone token (see
+    /// `crate::sync::org_seal`), so neither PostgreSQL nor ClickHouse ever receives the plaintext.
+    #[allow(clippy::type_complexity)]
+    async fn stored_rows<'a>(
+        &self,
+        txs: &'a [TxRow],
+        logs: &'a [LogRow],
+        receipts: &'a [ReceiptRow],
+    ) -> Result<(Cow<'a, [TxRow]>, Cow<'a, [LogRow]>, Cow<'a, [ReceiptRow]>)> {
+        if let Some(orgs) = &self.orgs
+            && let Some((txs, logs, receipts)) =
+                orgs.seal_zone_rows(&self.pool, txs, logs, receipts).await?
+        {
+            return Ok((Cow::Owned(txs), Cow::Owned(logs), Cow::Owned(receipts)));
+        }
+        Ok((
+            Cow::Borrowed(txs),
+            Cow::Borrowed(logs),
+            Cow::Borrowed(receipts),
+        ))
+    }
+
     /// Access the underlying PG pool for read operations (sync state, gap detection, etc.)
     pub fn pool(&self) -> &Pool {
         &self.pool
@@ -128,6 +151,8 @@ impl SinkSet {
     }
 
     pub async fn write_txs(&self, txs: &[TxRow]) -> Result<()> {
+        let (txs, _, _) = self.stored_rows(txs, &[], &[]).await?;
+        let txs = &*txs;
         self.ensure_partitions(txs.iter().map(|t| t.block_timestamp))
             .await?;
         if let Some(ch) = &self.ch {
@@ -139,6 +164,8 @@ impl SinkSet {
     }
 
     pub async fn write_logs(&self, logs: &[LogRow]) -> Result<()> {
+        let (_, logs, _) = self.stored_rows(&[], logs, &[]).await?;
+        let logs = &*logs;
         self.ensure_partitions(logs.iter().map(|l| l.block_timestamp))
             .await?;
         if let Some(ch) = &self.ch {
@@ -150,6 +177,8 @@ impl SinkSet {
     }
 
     pub async fn write_receipts(&self, receipts: &[ReceiptRow]) -> Result<()> {
+        let (_, _, receipts) = self.stored_rows(&[], &[], receipts).await?;
+        let receipts = &*receipts;
         self.ensure_partitions(receipts.iter().map(|r| r.block_timestamp))
             .await?;
         if let Some(ch) = &self.ch {
@@ -203,11 +232,12 @@ impl SinkSet {
         let ch = self.ch.as_ref().ok_or_else(|| {
             anyhow::anyhow!("ClickHouse archive backfill requested without an active sink")
         })?;
+        let (txs, logs, receipts) = self.stored_rows(txs, logs, receipts).await?;
         let (mut blocks, mut txs, mut logs, mut receipts) = (
             blocks.to_vec(),
-            txs.to_vec(),
-            logs.to_vec(),
-            receipts.to_vec(),
+            txs.into_owned(),
+            logs.into_owned(),
+            receipts.into_owned(),
         );
         let repair_blocks =
             filter_clickhouse_rows(ch, &mut blocks, &mut txs, &mut logs, &mut receipts).await?;
@@ -278,7 +308,8 @@ impl SinkSet {
         application_name: Option<&str>,
         target: WriteTarget,
     ) -> Result<()> {
-        self.write_all_stored(blocks, txs, logs, receipts, application_name, target)
+        let (txs, logs, receipts) = self.stored_rows(txs, logs, receipts).await?;
+        self.write_all_stored(blocks, &txs, &logs, &receipts, application_name, target)
             .await
     }
 

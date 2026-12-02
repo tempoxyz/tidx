@@ -1286,28 +1286,30 @@ jwks_url = "https://issuer.example/.well-known/jwks.json"
 require_token = false                       # true: refuse /query without a token
 ```
 
-A request with `Authorization: Bearer <token>` (or `DPoP <token>`) must carry an RFC 9068 JWT access token (`typ: at+jwt`, ES256) from that issuer, unexpired, lifetime at most 10 minutes, with `aud = "tidx:<chain_id>:org:<org>"` matching the queried chain and its `org` claim. The token's `reader` claim (an address) must be a reader ZoneIdentity allows for the org: each query checks it first (`zone_identity.assert_reader`), so a reader revoked on chain loses access at its next query. Such a request runs on the PostgreSQL engine in a read-only transaction after `SET LOCAL ROLE` to the org's role and `search_path = org_<org>, public`, so PostgreSQL itself confines it to that org's schema. The serving role is granted each org role with `SET` but not `INHERIT` (PostgreSQL 16+), so outside such a request it reads no org schema. Org roles cannot log in.
+A request with `Authorization: Bearer <token>` (or `DPoP <token>`) must carry an RFC 9068 JWT access token (`typ: at+jwt`, ES256) from that issuer, unexpired, lifetime at most 10 minutes, with `aud = "tidx:<chain_id>:org:<org>"` matching the queried chain and its `org` claim. The token's `reader` claim (an address) must be a reader ZoneIdentity allows for the org: each query checks it first (`zone_identity.assert_reader`, or with sealed copies the reader's token in `org_<n>.readers`, see below), so a reader revoked on chain loses access at its next query. Such a request runs on the PostgreSQL engine in a read-only transaction after `SET LOCAL ROLE` to the org's role and `search_path = org_<org>, public`, so PostgreSQL itself confines it to that org's schema. The serving role is granted each org role with `SET` but not `INHERIT` (PostgreSQL 16+), so outside such a request it reads no org schema. Org roles cannot log in.
 
 
 
 
 ## Sealed org copies
 
-`[chains.orgs.seal]` replaces every account address in each org's copy with a one-way token made by OpenBao Transit under that org's own key, and keeps the address sealed (Transit encryption, same key) in the org's `address_book`. No key ever leaves OpenBao:
+`[chains.orgs.seal]` keeps every account address tidx stores sealed, so no plaintext address is at rest anywhere: not in the full-zone copy, not in an org's copy, not in ClickHouse, and not in a dump, replica, backup or archive of either. Each address is replaced by a one-way token made by OpenBao Transit, and the address itself is kept beside it encrypted by Transit under the same key. No key ever leaves OpenBao:
 
 ```toml
 [chains.orgs.seal]
 transit_addr = "https://openbao:8200"
 transit_mount = "tidx-org-keys"            # one key per org: <key_prefix>org-<n>
-writer_auth_mount = "kubernetes"           # tidx sync's login: create keys, HMAC, encrypt (no decrypt)
+# zone_key = "<key_prefix>zone"            # the full-zone copy's key (this default)
+writer_auth_mount = "kubernetes"           # tidx sync's login: create keys, HMAC and encrypt under every key; decrypt the zone key only
 writer_auth_role = "tidx-<chain>-writer"
 key_token_url = "https://<issuer>/v1/token/key-service"  # internal: caller token -> 60s OpenBao token
 reader_auth_mount = "jwt-tidx-tenant"      # key-service tokens log in here
 reader_auth_role = "tidx-<chain>"          # policy: HMAC and decrypt on the token's org key only
 ```
 
-- **Writing:** tokens are the first 20 bytes of HMAC-SHA256 at key version 1, so they keep an address's shape and never change. Equal addresses match within an org, and differ between orgs. The full-zone copy (`public`) is unchanged and has no API role.
-- **Reading:** a tenant query (`[http.tenant_auth]`) trades the caller's access token at the issuer's internal key-service exchange for a one-minute token OpenBao accepts for that org and chain, and logs in with it. Callers' own tokens never carry OpenBao's audience: OpenBao checks no DPoP proof, so a token a client holds must not log in there. Address literals in its SQL (`'0x'` + 40 hex, or a 32-byte word holding one) become the org's tokens. Tokens in the result become addresses again from the org's book, decrypted with that login.
-- **What the sync role can do:** create keys, HMAC and encrypt, never decrypt. A database dump, a backup or the archive holds only tokens. Deleting an org's key makes its tokens irreversible.
-- **Which slots are sealed:** see `src/address_rules.rs`. Contract addresses, the zero address and `keep` addresses are left as they are.
+- **Where tokens live:** the full-zone copy (`public` in PostgreSQL and the ClickHouse full-zone tables) and the ZoneIdentity state tidx keeps (`zone_identity`, `public.zone_identity_events`) hold tokens under the zone key; `public.address_vault` holds each address as Transit ciphertext under the zone key. Each org's copy (`org_<n>`) holds tokens under that org's own key; `org_<n>.address_book` holds each address as ciphertext under the org's key, and `org_<n>.readers` the tokens of the readers ZoneIdentity allows for the org.
+- **Writing:** tokens are the first 20 bytes of HMAC-SHA256 at key version 1, so they keep an address's shape and never change. Equal addresses match within a copy, and differ between the full-zone copy and every org. Rows are sealed under the zone key before PostgreSQL or ClickHouse receives them; orgs are classified by zone token, and the rows copied into an org are opened with the zone key and sealed again under the org's key. The vault and books are append-only (a reorg leaves them as they are).
+- **Reading:** a tenant query (`[http.tenant_auth]`) trades the caller's access token at the issuer's internal key-service exchange for a one-minute token OpenBao accepts for that org and chain, and logs in with it. Callers' own tokens never carry OpenBao's audience: OpenBao checks no DPoP proof, so a token a client holds must not log in there. With that login tidx makes the token of the request's reader under the org's key, and the org's session checks it against `org_<n>.readers` (rewritten whenever ZoneIdentity changes, so a revoked reader is refused at its next query). Address literals in its SQL (`'0x'` + 40 hex, or a 32-byte word holding one) become the org's tokens. Tokens in the result become addresses again from the org's book, decrypted with that login. Serve decrypts under one org's key per request, never the zone key.
+- **Who can open what:** the sync role can create keys, HMAC and encrypt under every key, and decrypt under the zone key only (to copy rows into orgs and rebuild their readers); it already reads every address from the chain's RPC. A break-glass operator role, configured in OpenBao rather than in tidx, may decrypt the zone key. Nothing else can turn a token back into an address, and deleting a key makes its tokens irreversible.
+- **Which slots are sealed:** see `src/address_rules.rs`, plus every address ZoneIdentity events and zone deposits, withdrawals and transfers name. Contract addresses, the zero address and `keep` addresses are left as they are. Turning sealing on for a database that already holds plaintext rows does not rewrite them: reindex into a fresh database.
 

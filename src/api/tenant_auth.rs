@@ -9,7 +9,11 @@
 //!
 //! The token also names the reader the tenant is bound to (`reader`, an address). Each query first
 //! checks it against ZoneIdentity (`zone_identity.assert_reader`), so a reader the org revokes on
-//! chain loses access at its next query, not when its token expires.
+//! chain loses access at its next query, not when its token expires. With sealed copies
+//! (`[chains.orgs.seal]`), identity state holds only zone tokens, so the check runs inside the
+//! org's own session instead: the reader's token under the org's key, made with the caller's own
+//! OpenBao login, must be in `org_<n>.readers`, which sync rewrites whenever ZoneIdentity changes
+//! (see [`sealed_session_setup`]).
 //!
 //! Isolation is enforced by PostgreSQL too: the query runs after `SET LOCAL ROLE` to the org's
 //! read-only role (`tidx_<chain>_org_<n>_ro`, provisioned by `[chains.orgs]`), which can read
@@ -320,6 +324,23 @@ pub fn session_setup(slug: &str, tenant: &Tenant) -> Vec<String> {
     ]
 }
 
+/// [`session_setup`] for a sealed chain: the reader is checked by `reader_token`, its token under
+/// the org's key (see [`TenantSeal::reader_token`]), against the org's own `readers`, as the org
+/// role.
+pub fn sealed_session_setup(slug: &str, tenant: &Tenant, reader_token: &[u8; 20]) -> Vec<String> {
+    let org = tenant.org;
+    let role = org_role(slug, org).replace('"', "\"\"");
+    vec![
+        "SET TRANSACTION READ ONLY".to_owned(),
+        format!("SET LOCAL ROLE \"{role}\""),
+        format!("SET LOCAL search_path = org_{org}, public"),
+        format!(
+            "SELECT org_{org}.assert_reader('\\x{}'::bytea)",
+            hex::encode(reader_token)
+        ),
+    ]
+}
+
 /// Turns a tenant's tokens back into addresses, and its query's addresses into tokens, through
 /// OpenBao with the caller's own access token (`[chains.orgs.seal]`).
 pub struct TenantSeal {
@@ -408,6 +429,22 @@ impl TenantSeal {
         }
         logins.insert(id, (client.clone(), now + lease * 3 / 4));
         Ok(client)
+    }
+
+    /// The token of the tenant's reader under the org's key, made with the caller's own login.
+    pub async fn reader_token(
+        &self,
+        token: &str,
+        org: i64,
+        reader: &str,
+    ) -> anyhow::Result<[u8; 20]> {
+        let address: [u8; 20] = hex::decode(reader.trim_start_matches("0x"))
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| anyhow::anyhow!("reader is not an address"))?;
+        let client = self.reader(token).await?;
+        let hmac = client.hmac(&self.key(org), &[address.as_slice()]).await?;
+        Ok(crate::sync::org_seal::token_of(&hmac[0]))
     }
 
     /// `sql` with each quoted address literal (`'0x' + 40 hex`, or a 32-byte word holding one)
@@ -766,6 +803,32 @@ mod tests {
         assert_eq!(token_from(&headers), Some("abc"));
         headers.insert("authorization", "Basic abc".parse().unwrap());
         assert_eq!(token_from(&headers), None);
+    }
+
+    #[test]
+    fn sealed_session_checks_the_reader_token_as_the_org() {
+        let tenant = Tenant {
+            org: 7,
+            subject: "s".into(),
+            reader: format!("0x{}", "ab".repeat(20)),
+        };
+        let setup = sealed_session_setup("zone_internal", &tenant, &[0xcd; 20]);
+        assert_eq!(
+            setup,
+            vec![
+                "SET TRANSACTION READ ONLY".to_owned(),
+                "SET LOCAL ROLE \"tidx_zone_internal_org_7_ro\"".to_owned(),
+                "SET LOCAL search_path = org_7, public".to_owned(),
+                format!(
+                    "SELECT org_7.assert_reader('\\x{}'::bytea)",
+                    "cd".repeat(20)
+                ),
+            ]
+        );
+        assert!(
+            !setup.iter().any(|s| s.contains(&"ab".repeat(20))),
+            "the reader's address is never sent to the database"
+        );
     }
 
     #[test]
