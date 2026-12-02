@@ -239,6 +239,20 @@ pub async fn execute_query_postgres(
         .await
 }
 
+/// Execute a query on PostgreSQL after `setup` (transaction-local statements, such as the
+/// tenant confinement of `crate::api::tenant_auth::session_setup`).
+pub async fn execute_query_postgres_scoped(
+    pool: &Pool,
+    sql: &str,
+    signatures: &[&str],
+    options: &QueryOptions,
+    setup: &[String],
+) -> Result<QueryResult> {
+    let query = PostgresQuery::prepare(sql, signatures, options).await?;
+    let setup: Vec<&str> = setup.iter().map(String::as_str).collect();
+    run_pg_query(pool, query.sql(), &[], options, &setup, &[], "postgres").await
+}
+
 /// A public query rewritten and validated for PostgreSQL once, so that it can
 /// run repeatedly with different parameters, e.g. once per block for a live
 /// stream.

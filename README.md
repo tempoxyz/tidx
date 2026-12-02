@@ -1190,7 +1190,7 @@ One row per canonical `Transfer(address,address,uint256)` log, decoded at insert
 curl -G "https://indexer.testnet.tempo.xyz/query" \
   --data-urlencode "chainId=42431" \
   --data-urlencode "engine=clickhouse" \
-  --data-urlencode "sql=SELECT token, \`from\`, \`to\`, toString(amount) AS amount, tx_hash
+  --data-urlencode "sql=SELECT token, `from`, `to`, toString(amount) AS amount, tx_hash
     FROM token_transfers
     WHERE token = '0x20c000000000000000000000e65cb5a40b7885ae'
     ORDER BY block_num DESC, log_idx DESC
@@ -1273,3 +1273,36 @@ make clean             Stop services and clean
 ## Acknowledgments
 
 - [golden-axe](https://github.com/indexsupply/golden-axe): Inspiration for everything.
+
+
+## Address pseudonymization
+
+tidx can store reversible tokens instead of account addresses. Set it per chain:
+
+```toml
+[chains.pseudonymize]
+key_env = "TIDX_PSEUDONYM_KEY"   # 32-byte key, 64 hex characters
+# events and calls default to token transfer, approval, mint and burn; override to add more:
+# events = [{ signature = "Transfer(address,address,uint256)", topics = [1, 2] }]
+# calls  = [{ signature = "transfer(address,uint256)", args = [0] }]
+# keep   = ["0x…"]   # addresses never replaced (the zero address always is)
+```
+
+Each account address (transaction and receipt `from` and `fee_payer`, the configured event topics and data words, and the configured call arguments, including inside batched calls) is replaced at ingest by FF1-AES-256 (NIST SP 800-38G) over its 160 bits, tweaked by the chain id. Tokens keep the address's 20 bytes, so tables, indexes and `abi_address` decoding are unchanged and equal addresses still join. Contract addresses, the zero address (so mints and burns stay visible) and any `keep` addresses stay as they are. Query with the token of an address. Only a holder of the key can turn tokens back into addresses. A chain with the setting but no usable key does not sync. Changing the key changes every token, so it needs a reindex.
+
+
+## Tenant-scoped queries
+
+With `[chains.orgs]` projecting each org into its own schema, `/query` can serve org-scoped reads authorized by short-lived access tokens instead of database credentials:
+
+```toml
+[http.tenant_auth]
+issuer = "https://issuer.example"          # the token issuer (iss)
+jwks_url = "https://issuer.example/.well-known/jwks.json"
+require_token = false                       # true: refuse /query without a token
+```
+
+A request with `Authorization: Bearer <token>` (or `DPoP <token>`) must carry an RFC 9068 JWT access token (`typ: at+jwt`, ES256) from that issuer, unexpired, lifetime at most 10 minutes, with `aud = "tidx:<chain_id>:org:<org>"` matching the queried chain and its `org` claim. Such a request runs on the PostgreSQL engine in a read-only transaction after `SET LOCAL ROLE` to the org's role and `search_path = org_<org>, public`, so PostgreSQL itself confines it to that org's schema. The serving role is granted each org role with `SET` but not `INHERIT` (PostgreSQL 16+), so outside such a request it reads no org schema. Org roles cannot log in.
+
+`[chains.pseudonymize]` and `[chains.orgs]` cannot both be enabled on one chain: run pseudonymization on a separate deployment of the chain (for example one serving `query_scope = "aggregate"`).
+

@@ -1,4 +1,5 @@
 pub mod head_poller;
+pub mod tenant_auth;
 mod views;
 
 use std::collections::HashMap;
@@ -522,7 +523,19 @@ async fn handle_query(
     let request_id = QueryTag::new("query", None, header(QueryTag::REQUEST_ID_HEADER_NAME))
         .request_id()
         .to_owned();
-    let mut response = Box::pin(route_query(state, uri, params, caller, request_id.clone())).await;
+    let tenant = match tenant_for(&headers, params.chain_id) {
+        Ok(tenant) => tenant,
+        Err(error) => return error.into_response(),
+    };
+    let mut response = Box::pin(route_query(
+        state,
+        uri,
+        params,
+        caller,
+        request_id.clone(),
+        tenant,
+    ))
+    .await;
     if let Ok(value) = HeaderValue::from_str(&request_id) {
         response.headers_mut().insert(
             HeaderName::from_static(crate::query::tag::REQUEST_ID_HEADER),
@@ -532,12 +545,35 @@ async fn handle_query(
     response
 }
 
+/// The tenant a request is confined to: `None` without tenant auth, or without a token when
+/// tokens are optional.
+fn tenant_for(
+    headers: &HeaderMap,
+    chain_id: u64,
+) -> Result<Option<(String, tenant_auth::Tenant)>, ApiError> {
+    if !tenant_auth::enabled() {
+        return Ok(None);
+    }
+    let Some(token) = tenant_auth::token_from(headers) else {
+        if tenant_auth::require_token() {
+            return Err(ApiError::Unauthorized("an access token is required".into()));
+        }
+        return Ok(None);
+    };
+    let slug = tenant_auth::chain_slug(chain_id)
+        .ok_or_else(|| ApiError::Forbidden(format!("chain {chain_id} has no org data")))?;
+    let now = chrono::Utc::now().timestamp();
+    let tenant = tenant_auth::verify(token, chain_id, now).map_err(ApiError::Unauthorized)?;
+    Ok(Some((slug, tenant)))
+}
+
 async fn route_query(
     state: AppState,
     uri: axum::http::Uri,
     params: QueryParams,
     caller: Option<String>,
     request_id: String,
+    tenant: Option<(String, tenant_auth::Tenant)>,
 ) -> Response {
     let signatures = extract_signatures(uri.query());
 
@@ -557,6 +593,13 @@ async fn route_query(
         Err(e) => return ApiError::BadRequest(e).into_response(),
     };
 
+    if tenant.is_some() && (params.live || route != crate::query::QueryRoute::Postgres) {
+        return ApiError::BadRequest(
+            "org-scoped queries run on engine=postgres and not live".into(),
+        )
+        .into_response();
+    }
+
     if params.live {
         if route != crate::query::QueryRoute::Postgres {
             return ApiError::BadRequest(format!(
@@ -574,7 +617,7 @@ async fn route_query(
         let start = std::time::Instant::now();
         let response = tag
             .scope(Box::pin(handle_query_once(
-                state, params, signatures, route,
+                state, params, signatures, route, tenant,
             )))
             .await
             .into_response();
@@ -588,6 +631,7 @@ async fn handle_query_once(
     params: QueryParams,
     signatures: Vec<String>,
     route: crate::query::QueryRoute,
+    tenant: Option<(String, tenant_auth::Tenant)>,
 ) -> Result<Json<QueryResponse>, ApiError> {
     let pool = state
         .get_pool(Some(params.chain_id))
@@ -655,11 +699,23 @@ async fn handle_query_once(
             .await
             .map_err(map_pg_err)?
         }
-        crate::query::QueryRoute::Postgres => {
-            crate::service::execute_query_postgres(&pool, &params.sql, &sigs, &options)
+        crate::query::QueryRoute::Postgres => match &tenant {
+            Some((slug, tenant)) => {
+                let setup = tenant_auth::session_setup(slug, tenant.org);
+                crate::service::execute_query_postgres_scoped(
+                    &pool,
+                    &params.sql,
+                    &sigs,
+                    &options,
+                    &setup,
+                )
                 .await
                 .map_err(map_pg_err)?
-        }
+            }
+            None => crate::service::execute_query_postgres(&pool, &params.sql, &sigs, &options)
+                .await
+                .map_err(map_pg_err)?,
+        },
     };
 
     Ok(Json(QueryResponse { result, ok: true }))
@@ -949,6 +1005,7 @@ pub enum ApiError {
     Internal(String),
     Forbidden(String),
     NotFound(String),
+    Unauthorized(String),
 }
 
 impl std::fmt::Display for ApiError {
@@ -960,6 +1017,7 @@ impl std::fmt::Display for ApiError {
             ApiError::Internal(msg) => write!(f, "{msg}"),
             ApiError::Forbidden(msg) => write!(f, "{msg}"),
             ApiError::NotFound(msg) => write!(f, "{msg}"),
+            ApiError::Unauthorized(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -973,6 +1031,7 @@ impl IntoResponse for ApiError {
             ApiError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
             ApiError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg),
             ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
+            ApiError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg),
         };
 
         let body = serde_json::json!({

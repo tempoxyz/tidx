@@ -913,8 +913,8 @@ async fn org_role_reads_only_its_own_schema() {
     let (client, conn) = tokio_postgres::connect(&db.url, NoTls).await.unwrap();
     tokio::spawn(conn);
 
-    // Role attributes: login without password, no inherited privileges,
-    // search_path pinned to the org schema.
+    // Role attributes: no login (tidx switches to it per request), no password, no inherited
+    // privileges, search_path pinned to the org schema.
     let row = client
         .query_one(
             "SELECT r.rolcanlogin, r.rolinherit, r.rolsuper, r.rolcreaterole, \
@@ -924,7 +924,7 @@ async fn org_role_reads_only_its_own_schema() {
         )
         .await
         .unwrap();
-    assert!(row.get::<_, bool>(0));
+    assert!(!row.get::<_, bool>(0), "org roles never log in");
     assert!(!row.get::<_, bool>(1));
     assert!(!row.get::<_, bool>(2));
     assert!(!row.get::<_, bool>(3));
@@ -985,38 +985,85 @@ async fn org_role_reads_only_its_own_schema() {
     }
     client.batch_execute("RESET ROLE").await.unwrap();
 
-    // A real login as the org role (works where pg_hba lets it log in
-    // without a certificate, as a trust-auth test server does).
+    // The serving path: a non-superuser login granted the org role the way provisioning
+    // grants it (SET, never INHERIT) reads nothing until a request confines its transaction
+    // with tidx's own tenant session statements, and then only that org's schema.
+    let serve = format!(
+        "tidx_serve_test_{}",
+        db.db_name.trim_start_matches("tidx_orgs_")
+    );
+    client
+        .batch_execute(&format!(
+            "CREATE ROLE \"{serve}\" LOGIN PASSWORD 'serve-test'; \
+             GRANT \"{role_1}\" TO \"{serve}\" WITH INHERIT FALSE, SET TRUE;"
+        ))
+        .await
+        .unwrap();
     let mut login = url::Url::parse(&db.url).unwrap();
-    login.set_username(&role_1).unwrap();
-    login.set_password(None).unwrap();
+    login.set_username(&serve).unwrap();
+    login.set_password(Some("serve-test")).unwrap();
     match tokio_postgres::connect(login.as_str(), NoTls).await {
-        Ok((reader, conn)) => {
+        Ok((mut reader, conn)) => {
             tokio::spawn(conn);
-            // Unqualified names resolve to the org's own tables.
-            let n: i64 = reader
+            assert_eq!(
+                sql_error(&reader, "SELECT count(*) FROM org_1.txs")
+                    .await
+                    .as_deref(),
+                Some("42501"),
+                "membership must not be inherited"
+            );
+            let slug = db.chain.slug();
+            let tx = reader.transaction().await.unwrap();
+            for stmt in tidx::api::tenant_auth::session_setup(&slug, 1) {
+                tx.batch_execute(&stmt).await.unwrap();
+            }
+            let n: i64 = tx
                 .query_one("SELECT count(*) FROM txs", &[])
                 .await
                 .unwrap()
                 .get(0);
-            assert_eq!(n, 1);
-            assert_eq!(
-                sql_error(&reader, "SELECT count(*) FROM org_2.txs")
+            assert_eq!(n, 1, "unqualified names resolve to the org's own tables");
+            tx.rollback().await.unwrap();
+            for sql in [
+                "SELECT count(*) FROM org_2.txs",
+                "SELECT count(*) FROM public.txs",
+                "DELETE FROM org_1.txs",
+            ] {
+                let tx = reader.transaction().await.unwrap();
+                for stmt in tidx::api::tenant_auth::session_setup(&slug, 1) {
+                    tx.batch_execute(&stmt).await.unwrap();
+                }
+                let code = tx
+                    .batch_execute(sql)
                     .await
-                    .as_deref(),
-                Some("42501")
+                    .err()
+                    .and_then(|e| e.code().map(|c| c.code().to_owned()));
+                assert!(
+                    matches!(code.as_deref(), Some("42501" | "25006")),
+                    "{sql}: {code:?}"
+                );
+                tx.rollback().await.ok();
+            }
+            // Another org's role is out of reach.
+            let tx = reader.transaction().await.unwrap();
+            let other = tidx::api::tenant_auth::session_setup(&slug, 2);
+            tx.batch_execute(&other[0]).await.unwrap();
+            assert!(
+                tx.batch_execute(&other[1]).await.is_err(),
+                "no SET to an org role not granted"
             );
-            assert_eq!(
-                sql_error(&reader, "SELECT count(*) FROM public.txs")
-                    .await
-                    .as_deref(),
-                Some("42501")
-            );
+            tx.rollback().await.ok();
         }
         Err(e) => {
-            println!("login as {role_1} refused by this server ({e}); checked with SET ROLE only");
+            println!("login as {serve} refused by this server ({e}); checked with SET ROLE only");
         }
     }
+    client
+        .batch_execute(&format!(
+            "DROP OWNED BY \"{serve}\"; DROP ROLE \"{serve}\";"
+        ))
+        .await
+        .ok();
 
     db.drop().await;
 }

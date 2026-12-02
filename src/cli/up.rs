@@ -104,6 +104,17 @@ pub(crate) fn shutdown_channel() -> tokio::sync::broadcast::Sender<()> {
 async fn run_with_role(args: Args, role: Role) -> Result<()> {
     let config = Config::load(&args.config)?;
     tidx::query::scope::set(config.http.query_scope)?;
+    if let Some(auth) = &config.http.tenant_auth {
+        tidx::api::tenant_auth::configure(
+            auth.clone(),
+            config
+                .chains
+                .iter()
+                .filter(|chain| chain.orgs_enabled().is_some())
+                .map(|chain| (chain.chain_id, chain.slug())),
+        );
+        tidx::api::tenant_auth::spawn_refresh(reqwest::Client::new());
+    }
 
     info!(chains = config.chains.len(), ?role, "Loaded config");
 
@@ -357,6 +368,25 @@ fn spawn_sync_engine(
     tokio::spawn(async move {
         // Build SinkSet with PG (always) + optional ClickHouse direct-write sink
         let mut sinks = SinkSet::new(throttled_pool.inner().clone());
+        // Fail closed: a chain configured for pseudonymization never indexes plaintext addresses.
+        if chain.pseudonymize.is_some() && chain.orgs_enabled().is_some() {
+            // Org projection and its member backfill match and copy plaintext addresses; run
+            // pseudonymization on a separate (analytics) deployment of the chain instead.
+            tracing::error!(chain = %chain.name, "pseudonymize and orgs cannot both be enabled on one chain; not syncing this chain");
+            return;
+        }
+        if let Some(config) = &chain.pseudonymize {
+            match tidx::pseudonym::Pseudonymizer::from_config(config, chain.chain_id) {
+                Ok(pseudonymizer) => {
+                    info!(chain = %chain.name, "Pseudonymizing account addresses at ingest");
+                    sinks = sinks.with_pseudonymizer(std::sync::Arc::new(pseudonymizer));
+                }
+                Err(error) => {
+                    tracing::error!(chain = %chain.name, %error, "Pseudonymization is configured but unusable; not syncing this chain");
+                    return;
+                }
+            }
+        }
         let mut derived_repair_sink = None;
 
         if let Some(ref ch_config) = chain.clickhouse {

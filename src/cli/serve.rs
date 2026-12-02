@@ -50,6 +50,17 @@ pub struct Args {
 pub async fn run(args: Args) -> Result<()> {
     let mut config = Config::load(&args.config)?;
     tidx::query::scope::set(config.http.query_scope)?;
+    if let Some(auth) = &config.http.tenant_auth {
+        tidx::api::tenant_auth::configure(
+            auth.clone(),
+            config
+                .chains
+                .iter()
+                .filter(|chain| chain.orgs_enabled().is_some())
+                .map(|chain| (chain.chain_id, chain.slug())),
+        );
+        tidx::api::tenant_auth::spawn_refresh(reqwest::Client::new());
+    }
     // Overrides let serve share a config file and host with tidx sync,
     // which binds the configured ports.
     if let Some(port) = args.port {

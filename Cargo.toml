@@ -74,6 +74,11 @@ clickhouse = { version = "0.14", features = ["lz4", "chrono", "rustls-tls"] }
 
 # Hex encoding
 hex = "0.4"
+
+# Address pseudonymization (FF1, NIST SP 800-38G)
+aes = "0.8"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+fpe = "0.6"
 rust_decimal = { version = "1.40.0", features = ["db-tokio-postgres"] }
 
 # Random

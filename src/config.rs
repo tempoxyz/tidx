@@ -52,6 +52,10 @@ pub struct HttpConfig {
     /// that withhold cells under `MIN_GROUP_SIZE` accounts (see `crate::query::scope`).
     #[serde(default)]
     pub query_scope: crate::query::scope::QueryScope,
+
+    /// Tenant-scoped queries with access tokens (see `crate::api::tenant_auth`). Off when absent.
+    #[serde(default)]
+    pub tenant_auth: Option<crate::api::tenant_auth::TenantAuthConfig>,
 }
 
 impl Default for HttpConfig {
@@ -64,6 +68,7 @@ impl Default for HttpConfig {
             max_concurrent_queries: default_max_concurrent_queries(),
             max_live_connections: default_max_live_connections(),
             query_scope: crate::query::scope::QueryScope::default(),
+            tenant_auth: None,
         }
     }
 }
@@ -174,6 +179,11 @@ pub struct ChainConfig {
     /// that org's role.
     #[serde(default)]
     pub orgs: Option<OrgsConfig>,
+
+    /// Replace account addresses with reversible tokens before they are stored
+    /// (see `crate::pseudonym`). Off when absent.
+    #[serde(default)]
+    pub pseudonymize: Option<crate::pseudonym::PseudonymizeConfig>,
 }
 
 /// ZoneIdentity predeploy address on every zone.
@@ -872,6 +882,7 @@ mod tests {
             clickhouse: None,
             retention: None,
             orgs: None,
+            pseudonymize: None,
         }
     }
 

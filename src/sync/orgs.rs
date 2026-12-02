@@ -706,6 +706,9 @@ pub struct OrgProjector {
     clickhouse: Option<ClickHouseSink>,
     /// Orgs whose ClickHouse database and user this process has provisioned.
     clickhouse_ready: Mutex<HashSet<i64>>,
+    /// The role tidx serves queries as (`postgres.api_url`'s user), granted SET on each org
+    /// role; `CURRENT_USER` when the chain has no separate API role.
+    serve_role: Option<String>,
 }
 
 impl OrgProjector {
@@ -731,6 +734,8 @@ impl OrgProjector {
             identity: orgs.identity_address_bytes()?,
             clickhouse: if orgs.clickhouse { clickhouse } else { None },
             clickhouse_ready: Mutex::new(HashSet::new()),
+            // Missing or unparsable postgres settings fail elsewhere; here they mean no API role.
+            serve_role: chain.api_pg_role().ok().flatten(),
         };
         anyhow::ensure!(
             projector.org_role(i64::MAX).len() <= 63,
@@ -926,6 +931,16 @@ impl OrgProjector {
         }
 
         sql.push_str(&create_role_sql(&role_name));
+        // The serving role may switch to the org role but never inherits it, so it reads an
+        // org's schema only inside a request confined to that org (PostgreSQL 16+).
+        let grantee = self
+            .serve_role
+            .as_deref()
+            .map_or_else(|| "CURRENT_USER".to_owned(), quote_ident);
+        sql.push_str(&format!(
+            "GRANT {role} TO {grantee} WITH INHERIT FALSE, SET TRUE;
+"
+        ));
         sql.push_str(&format!(
             "ALTER ROLE {role} SET search_path = {schema};
              GRANT USAGE ON SCHEMA {schema} TO {role};
@@ -1403,15 +1418,16 @@ async fn lock(tx: &tokio_postgres::Transaction<'_>) -> Result<()> {
 }
 
 fn create_role_sql(role: &str) -> String {
-    // Roles are created without a password: they log in only with a client
-    // certificate mapped to them.
+    // Org roles never log in: the serving role switches to one with SET LOCAL ROLE inside a
+    // request's read-only transaction, after verifying that request's access token.
     format!(
         "DO $$ BEGIN
              IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN
-                 CREATE ROLE {q} LOGIN NOINHERIT;
+                 CREATE ROLE {q} NOLOGIN NOINHERIT;
              END IF;
          END $$;
-         ALTER ROLE {q} WITH LOGIN NOINHERIT PASSWORD NULL;\n",
+         ALTER ROLE {q} WITH NOLOGIN NOINHERIT PASSWORD NULL;
+",
         q = quote_ident(role),
     )
 }
