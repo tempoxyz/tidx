@@ -633,6 +633,66 @@ impl ClickHouseSink {
         Ok(())
     }
 
+    /// Canonical base-table rows of the transactions `keys_sql` selects
+    /// (`block_num, tx_idx` pairs) within `[from, to]`, with their logs,
+    /// receipts and blocks.
+    pub(crate) async fn read_matching_archive_rows(
+        &self,
+        from: i64,
+        to: i64,
+        keys_sql: &str,
+    ) -> Result<ArchiveBatch> {
+        let range = format!("block_num >= {from} AND block_num <= {to}");
+        let blocks_sql = format!(
+            "SELECT num, hash, parent_hash, timestamp, timestamp_ms, gas_limit, gas_used, miner, \
+             extra_data, consensus_proposer FROM blocks FINAL \
+             WHERE num >= {from} AND num <= {to} AND num IN (SELECT block_num FROM ({keys_sql})) \
+             ORDER BY num"
+        );
+        let txs_sql = format!(
+            "SELECT block_num, block_timestamp, idx, hash, `type`, `from`, `to`, value, input, \
+             gas_limit, max_fee_per_gas, max_priority_fee_per_gas, gas_used, nonce_key, nonce, \
+             fee_token, fee_payer, calls, call_count, valid_before, valid_after, signature_type \
+             FROM txs FINAL WHERE {range} AND (block_num, idx) IN ({keys_sql}) \
+             ORDER BY block_num, idx"
+        );
+        let logs_sql = format!(
+            "SELECT block_num, block_timestamp, log_idx, tx_idx, tx_hash, address, selector, \
+             topic0, topic1, topic2, topic3, data, is_virtual_forward FROM logs FINAL \
+             WHERE {range} AND (block_num, tx_idx) IN ({keys_sql}) ORDER BY block_num, log_idx"
+        );
+        let receipts_sql = format!(
+            "SELECT block_num, block_timestamp, tx_idx, tx_hash, `from`, `to`, contract_address, \
+             gas_used, cumulative_gas_used, effective_gas_price, status, fee_payer, `type`, \
+             fee_token FROM receipts FINAL WHERE {range} AND (block_num, tx_idx) IN ({keys_sql}) \
+             ORDER BY block_num, tx_idx"
+        );
+        let (blocks, txs, logs, receipts) = tokio::try_join!(
+            self.fetch_archive_rows::<ChBlockWire>(&blocks_sql, "blocks"),
+            self.fetch_archive_rows::<ChTxWire>(&txs_sql, "txs"),
+            self.fetch_archive_rows::<ChLogWire>(&logs_sql, "logs"),
+            self.fetch_archive_rows::<ChReceiptWire>(&receipts_sql, "receipts"),
+        )?;
+        Ok(ArchiveBatch {
+            blocks: blocks
+                .into_iter()
+                .map(ChBlockWire::into_row)
+                .collect::<Result<_>>()?,
+            txs: txs
+                .into_iter()
+                .map(ChTxWire::into_row)
+                .collect::<Result<_>>()?,
+            logs: logs
+                .into_iter()
+                .map(ChLogWire::into_row)
+                .collect::<Result<_>>()?,
+            receipts: receipts
+                .into_iter()
+                .map(ChReceiptWire::into_row)
+                .collect::<Result<_>>()?,
+        })
+    }
+
     /// Every log one contract emitted, in block order.
     pub(crate) async fn logs_for_address(&self, address: &[u8]) -> Result<Vec<LogRow>> {
         let sql = format!(

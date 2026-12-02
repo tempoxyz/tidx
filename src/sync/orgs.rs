@@ -1,9 +1,9 @@
 //! TIP-1180 per-org projection for zone chains.
 //!
 //! When `[chains.orgs]` is enabled, tidx follows the ZoneIdentity predeploy's
-//! events and copies every transaction that names a member of org `n` (with its
-//! block, receipt and logs) into the schema `org_<n>` of the chain's own
-//! database. Each org gets a login role, `tidx_<slug>_org_<n>_ro`, that can read
+//! events and copies every transaction that names a member of org `n` into the
+//! schema `org_<n>` of the chain's own database: whole when a member sent it,
+//! otherwise redacted to the logs that name members of `n` (see [`classify`]). Each org gets a login role, `tidx_<slug>_org_<n>_ro`, that can read
 //! only its own schema, so a reader connecting as that role can never see
 //! another org's rows or the full chain in `public`.
 //!
@@ -437,6 +437,9 @@ pub struct OrgRows {
     pub txs: Vec<TxRow>,
     pub logs: Vec<LogRow>,
     pub receipts: Vec<ReceiptRow>,
+    /// (block_num, tx_idx) of the transactions copied whole: sent by a member.
+    /// A whole copy replaces a redacted copy already stored.
+    pub whole: BTreeSet<(i64, i32)>,
 }
 
 /// A batch split by org. Rows naming no member are in no org.
@@ -451,10 +454,105 @@ impl OrgBatch {
     }
 }
 
-/// Split a batch by org: a transaction belongs to org `n` when any of its
-/// parties is a member of `n` at its block (never removed, or removed at a
-/// later block). It is copied with its receipt, all its logs and its block; a
-/// transaction naming members of two orgs goes into both.
+/// Org of `account` at `block`: a member never removed, or removed after it.
+fn org_at(membership: &Membership, account: &[u8], block: i64) -> Option<i64> {
+    let account: [u8; 20] = account.try_into().ok()?;
+    let (org_id, removed) = membership.get(&account)?;
+    removed
+        .is_none_or(|removed| block < removed)
+        .then_some(*org_id)
+}
+
+/// A transaction row as an org that is only a counterparty sees it: who sent
+/// it to whom, and nothing that could carry other parties' data (calldata,
+/// sub-calls, nonce, fee payer, gas).
+pub fn redact_tx(tx: &TxRow, keep_value: bool) -> TxRow {
+    TxRow {
+        block_num: tx.block_num,
+        block_timestamp: tx.block_timestamp,
+        idx: tx.idx,
+        hash: tx.hash.clone(),
+        tx_type: tx.tx_type,
+        from: tx.from.clone(),
+        to: tx.to.clone(),
+        value: if keep_value {
+            tx.value.clone()
+        } else {
+            "0".to_string()
+        },
+        input: Vec::new(),
+        gas_limit: 0,
+        max_fee_per_gas: "0".to_string(),
+        max_priority_fee_per_gas: "0".to_string(),
+        gas_used: None,
+        nonce_key: vec![0; 32],
+        nonce: 0,
+        fee_token: None,
+        fee_payer: None,
+        calls: None,
+        call_count: 1,
+        valid_before: None,
+        valid_after: None,
+        signature_type: None,
+    }
+}
+
+/// A receipt row as a counterparty org sees it: only its status.
+pub fn redact_receipt(receipt: &ReceiptRow) -> ReceiptRow {
+    ReceiptRow {
+        block_num: receipt.block_num,
+        block_timestamp: receipt.block_timestamp,
+        tx_idx: receipt.tx_idx,
+        tx_hash: receipt.tx_hash.clone(),
+        from: receipt.from.clone(),
+        to: receipt.to.clone(),
+        contract_address: None,
+        gas_used: 0,
+        cumulative_gas_used: 0,
+        effective_gas_price: None,
+        status: receipt.status,
+        fee_payer: None,
+        tx_type: receipt.tx_type,
+        fee_token: None,
+    }
+}
+
+/// A member's own receipt. Cumulative gas would reveal the gas of the
+/// block's earlier transactions, so it counts only this one.
+fn own_receipt(receipt: &ReceiptRow) -> ReceiptRow {
+    ReceiptRow {
+        cumulative_gas_used: receipt.gas_used,
+        ..receipt.clone()
+    }
+}
+
+/// A block row in an org schema: number, hashes and time only, nothing about
+/// zone-wide activity (gas used, proposer, miner, extra data).
+pub fn neutral_block(block: &BlockRow) -> BlockRow {
+    BlockRow {
+        num: block.num,
+        hash: block.hash.clone(),
+        parent_hash: block.parent_hash.clone(),
+        timestamp: block.timestamp,
+        timestamp_ms: block.timestamp_ms,
+        gas_limit: 0,
+        gas_used: 0,
+        miner: vec![0; 20],
+        extra_data: None,
+        consensus_proposer: None,
+    }
+}
+
+/// Split a batch by org.
+///
+/// A transaction sent by a member of org `n` (at its block) is the org's own: it
+/// is copied into `n` whole, with its receipt and all its logs. A transaction
+/// that names a member of `n` only as its recipient or in its logs is copied
+/// redacted ([`redact_tx`], [`redact_receipt`]) with only the logs that name a
+/// member of `n`, so a transaction serving several orgs (such as a batch of
+/// deposits) shows each org only its own part. Blocks are copied neutralized
+/// ([`neutral_block`]) when they hold a projected transaction. A transaction
+/// naming no member goes nowhere.
 pub fn classify(
     blocks: &[BlockRow],
     txs: &[TxRow],
@@ -462,44 +560,94 @@ pub fn classify(
     receipts: &[ReceiptRow],
     membership: &Membership,
 ) -> OrgBatch {
-    let mut tx_orgs: HashMap<(i64, i32), BTreeSet<i64>> = HashMap::new();
-    for (key, parties) in batch_parties(txs, logs) {
-        for party in parties {
-            if let Some((org_id, removed)) = membership.get(&party)
-                && removed.is_none_or(|removed| key.0 < removed)
-            {
-                tx_orgs.entry(key).or_default().insert(*org_id);
+    let mut batch = OrgBatch::default();
+    if membership.is_empty() {
+        return batch;
+    }
+    // Orgs each log names, and the transactions' log-derived orgs.
+    let log_orgs: Vec<BTreeSet<i64>> = logs
+        .iter()
+        .map(|log| {
+            log_parties(log)
+                .iter()
+                .filter_map(|party| org_at(membership, party, log.block_num))
+                .collect()
+        })
+        .collect();
+    let mut tx_log_orgs: HashMap<(i64, i32), BTreeSet<i64>> = HashMap::new();
+    for (log, orgs) in logs.iter().zip(&log_orgs) {
+        if !orgs.is_empty() {
+            tx_log_orgs
+                .entry((log.block_num, log.tx_idx))
+                .or_default()
+                .extend(orgs);
+        }
+    }
+
+    // (org, whole) for each projected transaction.
+    let mut tx_orgs: HashMap<(i64, i32), BTreeMap<i64, bool>> = HashMap::new();
+    for tx in txs {
+        let key = (tx.block_num, tx.idx);
+        let mut orgs = BTreeMap::new();
+        for org in tx_log_orgs.get(&key).into_iter().flatten() {
+            orgs.insert(*org, false);
+        }
+        let to_org = tx
+            .to
+            .as_deref()
+            .and_then(|to| org_at(membership, to, tx.block_num));
+        if let Some(org) = to_org {
+            orgs.entry(org).or_insert(false);
+        }
+        if let Some(org) = org_at(membership, &tx.from, tx.block_num) {
+            orgs.insert(org, true);
+        }
+        for (org, whole) in &orgs {
+            let rows = batch.orgs.entry(*org).or_default();
+            if *whole {
+                rows.whole.insert(key);
+                rows.txs.push(tx.clone());
+            } else {
+                rows.txs.push(redact_tx(tx, to_org == Some(*org)));
+            }
+        }
+        if !orgs.is_empty() {
+            tx_orgs.insert(key, orgs);
+        }
+    }
+    if tx_orgs.is_empty() {
+        return OrgBatch::default();
+    }
+
+    for (log, orgs_named) in logs.iter().zip(&log_orgs) {
+        let Some(orgs) = tx_orgs.get(&(log.block_num, log.tx_idx)) else {
+            continue;
+        };
+        for (org, whole) in orgs {
+            if *whole || orgs_named.contains(org) {
+                batch.orgs.entry(*org).or_default().logs.push(log.clone());
             }
         }
     }
-    let mut batch = OrgBatch::default();
-    if tx_orgs.is_empty() {
-        return batch;
+    for receipt in receipts {
+        let Some(orgs) = tx_orgs.get(&(receipt.block_num, receipt.tx_idx)) else {
+            continue;
+        };
+        for (org, whole) in orgs {
+            let row = if *whole {
+                own_receipt(receipt)
+            } else {
+                redact_receipt(receipt)
+            };
+            batch.orgs.entry(*org).or_default().receipts.push(row);
+        }
     }
-    let orgs_of = |key: (i64, i32)| tx_orgs.get(&key).into_iter().flatten().copied();
     let mut block_orgs: HashMap<i64, BTreeSet<i64>> = HashMap::new();
     for (key, orgs) in &tx_orgs {
-        block_orgs.entry(key.0).or_default().extend(orgs);
-    }
-    for tx in txs {
-        for org in orgs_of((tx.block_num, tx.idx)) {
-            batch.orgs.entry(org).or_default().txs.push(tx.clone());
-        }
-    }
-    for log in logs {
-        for org in orgs_of((log.block_num, log.tx_idx)) {
-            batch.orgs.entry(org).or_default().logs.push(log.clone());
-        }
-    }
-    for receipt in receipts {
-        for org in orgs_of((receipt.block_num, receipt.tx_idx)) {
-            batch
-                .orgs
-                .entry(org)
-                .or_default()
-                .receipts
-                .push(receipt.clone());
-        }
+        block_orgs
+            .entry(key.0)
+            .or_default()
+            .extend(orgs.keys().copied());
     }
     for block in blocks {
         for org in block_orgs.get(&block.num).into_iter().flatten() {
@@ -508,7 +656,7 @@ pub fn classify(
                 .entry(*org)
                 .or_default()
                 .blocks
-                .push(block.clone());
+                .push(neutral_block(block));
         }
     }
     batch
@@ -1199,7 +1347,17 @@ impl OrgProjector {
         let hi = (lo + BACKFILL_CHUNK_BLOCKS - 1).min(ch_target);
         if lo <= hi.min(limit) {
             let sink = self.ensure_clickhouse_org(org_id).await?;
-            copy_member_rows_clickhouse(ch, sink.database(), &account, lo, hi.min(limit)).await?;
+            let membership = load_org_membership(&**conn, org_id).await?;
+            copy_member_rows_clickhouse(
+                ch,
+                &sink,
+                org_id,
+                &membership,
+                &account,
+                lo,
+                hi.min(limit),
+            )
+            .await?;
         }
         conn.execute(
             "UPDATE zone_org_backfill SET ch_through = GREATEST(ch_through, $3) \
@@ -1350,49 +1508,193 @@ async fn copy_member_rows_pg(
     .await
     .context("find member transactions")?;
 
-    for (table, block_col, idx_col) in [
-        ("txs", "block_num", Some("idx")),
-        ("logs", "block_num", Some("tx_idx")),
-        ("receipts", "block_num", Some("tx_idx")),
-        ("blocks", "num", None),
-    ] {
-        let columns: String = tx
-            .query_one(
-                "SELECT string_agg(quote_ident(attname), ', ' ORDER BY attnum) \
-                 FROM pg_attribute WHERE attrelid = ('public.' || $1)::regclass \
-                   AND attnum > 0 AND NOT attisdropped",
-                &[&table],
-            )
-            .await?
-            .get(0);
-        let filter = match idx_col {
-            Some(idx) => format!(
-                "{block_col} BETWEEN $1 AND $2 AND ({block_col}, {idx}) IN \
-                 (SELECT block_num, tx_idx FROM zone_org_match)"
-            ),
-            None => format!(
-                "{block_col} BETWEEN $1 AND $2 AND {block_col} IN \
-                 (SELECT block_num FROM zone_org_match)"
-            ),
-        };
-        tx.execute(
+    let matched = "(block_num, {idx}) IN (SELECT block_num, tx_idx FROM zone_org_match)";
+    let range = "block_num BETWEEN $1 AND $2";
+    let txs: Vec<TxRow> = tx
+        .query(
             &format!(
-                "INSERT INTO {schema}.{table} ({columns}) SELECT {columns} FROM public.{table} \
-                 WHERE {filter} ON CONFLICT DO NOTHING"
+                "SELECT block_num, block_timestamp, idx, hash, type, \"from\", \"to\", value, \
+                 input, gas_limit, max_fee_per_gas, max_priority_fee_per_gas, gas_used, \
+                 nonce_key, nonce, fee_token, fee_payer, calls, call_count, valid_before, \
+                 valid_after, signature_type FROM public.txs WHERE {range} AND {}",
+                matched.replace("{idx}", "idx")
             ),
             &[&lo, &hi],
         )
-        .await
-        .with_context(|| format!("copy member {table} into {schema}"))?;
+        .await?
+        .iter()
+        .map(|r| TxRow {
+            block_num: r.get(0),
+            block_timestamp: r.get(1),
+            idx: r.get(2),
+            hash: r.get(3),
+            tx_type: r.get(4),
+            from: r.get(5),
+            to: r.get(6),
+            value: r.get(7),
+            input: r.get(8),
+            gas_limit: r.get(9),
+            max_fee_per_gas: r.get(10),
+            max_priority_fee_per_gas: r.get(11),
+            gas_used: r.get(12),
+            nonce_key: r.get(13),
+            nonce: r.get(14),
+            fee_token: r.get(15),
+            fee_payer: r.get(16),
+            calls: r.get(17),
+            call_count: r.get(18),
+            valid_before: r.get(19),
+            valid_after: r.get(20),
+            signature_type: r.get(21),
+        })
+        .collect();
+    let logs: Vec<LogRow> = tx
+        .query(
+            &format!(
+                "SELECT block_num, block_timestamp, log_idx, tx_idx, tx_hash, address, selector, \
+                 topic0, topic1, topic2, topic3, data, is_virtual_forward FROM public.logs \
+                 WHERE {range} AND {}",
+                matched.replace("{idx}", "tx_idx")
+            ),
+            &[&lo, &hi],
+        )
+        .await?
+        .iter()
+        .map(|r| LogRow {
+            block_num: r.get(0),
+            block_timestamp: r.get(1),
+            log_idx: r.get(2),
+            tx_idx: r.get(3),
+            tx_hash: r.get(4),
+            address: r.get(5),
+            selector: r.get(6),
+            topic0: r.get(7),
+            topic1: r.get(8),
+            topic2: r.get(9),
+            topic3: r.get(10),
+            data: r.get(11),
+            is_virtual_forward: r.get(12),
+        })
+        .collect();
+    let receipts: Vec<ReceiptRow> = tx
+        .query(
+            &format!(
+                "SELECT block_num, block_timestamp, tx_idx, tx_hash, \"from\", \"to\", \
+                 contract_address, gas_used, cumulative_gas_used, effective_gas_price, status, \
+                 fee_payer FROM public.receipts WHERE {range} AND {}",
+                matched.replace("{idx}", "tx_idx")
+            ),
+            &[&lo, &hi],
+        )
+        .await?
+        .iter()
+        .map(|r| ReceiptRow {
+            block_num: r.get(0),
+            block_timestamp: r.get(1),
+            tx_idx: r.get(2),
+            tx_hash: r.get(3),
+            from: r.get(4),
+            to: r.get(5),
+            contract_address: r.get(6),
+            gas_used: r.get(7),
+            cumulative_gas_used: r.get(8),
+            effective_gas_price: r.get(9),
+            status: r.get(10),
+            fee_payer: r.get(11),
+            tx_type: None,
+            fee_token: None,
+        })
+        .collect();
+    let blocks: Vec<BlockRow> = tx
+        .query(
+            "SELECT num, hash, parent_hash, timestamp, timestamp_ms, gas_limit, gas_used, miner, \
+             extra_data, consensus_proposer FROM public.blocks \
+             WHERE num BETWEEN $1 AND $2 AND num IN (SELECT block_num FROM zone_org_match)",
+            &[&lo, &hi],
+        )
+        .await?
+        .iter()
+        .map(|r| BlockRow {
+            num: r.get(0),
+            hash: r.get(1),
+            parent_hash: r.get(2),
+            timestamp: r.get(3),
+            timestamp_ms: r.get(4),
+            gas_limit: r.get(5),
+            gas_used: r.get(6),
+            miner: r.get(7),
+            extra_data: r.get(8),
+            consensus_proposer: r.get(9),
+        })
+        .collect();
+
+    // Classify against the whole org, as live projection would have, so a
+    // transaction another member sent stays whole.
+    let membership = load_org_membership(tx, org_id).await?;
+    let Some(rows) = classify(&blocks, &txs, &logs, &receipts, &membership)
+        .orgs
+        .remove(&org_id)
+    else {
+        return Ok(());
+    };
+    if !rows.whole.is_empty() {
+        let (nums, idxs): (Vec<i64>, Vec<i32>) = rows.whole.iter().copied().unzip();
+        for (table, idx) in [("txs", "idx"), ("receipts", "tx_idx"), ("logs", "tx_idx")] {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {schema}.{table} WHERE (block_num, {idx}) IN \
+                     (SELECT * FROM unnest($1::int8[], $2::int4[]))"
+                ),
+                &[&nums, &idxs],
+            )
+            .await?;
+        }
     }
+    let search_path: String = tx
+        .query_one("SELECT current_setting('search_path')", &[])
+        .await?
+        .get(0);
+    tx.execute("SELECT set_config('search_path', $1, true)", &[&schema])
+        .await?;
+    writer::insert_rows_in_tx(tx, &rows.blocks, &rows.txs, &rows.logs, &rows.receipts)
+        .await
+        .with_context(|| format!("copy member rows into {schema}"))?;
+    tx.execute(
+        "SELECT set_config('search_path', $1, true)",
+        &[&search_path],
+    )
+    .await?;
     Ok(())
 }
 
+/// Current members of `org_id`.
+async fn load_org_membership<C: GenericClient + Sync>(
+    client: &C,
+    org_id: i64,
+) -> Result<Membership> {
+    let rows = client
+        .query(
+            "SELECT account, removed_block FROM zone_identity.members WHERE org_id = $1",
+            &[&org_id],
+        )
+        .await
+        .context("load org members")?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            let account: String = row.get(0);
+            Some((parse_hex_address(&account)?, (org_id, row.get(1))))
+        })
+        .collect())
+}
+
 /// Copy `account`'s transactions in `[lo, hi]` from the chain's ClickHouse
-/// archive into `org_database`, inside ClickHouse.
+/// archive into `org_sink`'s database, by the same rules as live projection.
 async fn copy_member_rows_clickhouse(
     ch: &ClickHouseSink,
-    org_database: &str,
+    org_sink: &ClickHouseSink,
+    org_id: i64,
+    membership: &Membership,
     account: &[u8; 20],
     lo: i64,
     hi: i64,
@@ -1421,27 +1723,24 @@ async fn copy_member_rows_clickhouse(
              OR (address = '{inbox}' AND topic0 = '{virtual_deposit}' AND topic1 = '{word}') \
              OR (address = '{outbox}' AND topic0 = '{withdrawal}' AND topic2 = '{word}'))"
     );
-    for (table, filter) in [
-        ("txs", format!("(block_num, idx) IN ({matches})")),
-        ("logs", format!("(block_num, tx_idx) IN ({matches})")),
-        ("receipts", format!("(block_num, tx_idx) IN ({matches})")),
-        (
-            "blocks",
-            format!("num IN (SELECT block_num FROM ({matches}))"),
-        ),
-    ] {
-        let block_col = if table == "blocks" {
-            "num"
-        } else {
-            "block_num"
-        };
-        ch.execute_unscoped(&format!(
-            "INSERT INTO {org_database}.{table} SELECT * FROM {db}.{table} \
-             WHERE {block_col} BETWEEN {lo} AND {hi} AND {filter}"
-        ))
-        .await
-        .with_context(|| format!("copy member {table} into {org_database}"))?;
-    }
+    let batch = ch.read_matching_archive_rows(lo, hi, &matches).await?;
+    let Some(rows) = classify(
+        &batch.blocks,
+        &batch.txs,
+        &batch.logs,
+        &batch.receipts,
+        membership,
+    )
+    .orgs
+    .remove(&org_id) else {
+        return Ok(());
+    };
+    // Tables are ReplacingMergeTree on the same keys: a whole copy written
+    // here replaces a redacted one at merge time (and under FINAL).
+    org_sink.write_txs(&rows.txs).await?;
+    org_sink.write_logs(&rows.logs).await?;
+    org_sink.write_receipts(&rows.receipts).await?;
+    org_sink.write_blocks(&rows.blocks).await?;
     Ok(())
 }
 
@@ -1636,6 +1935,11 @@ mod tests {
             assert_eq!(rows.blocks.len(), 1);
             assert_eq!(rows.blocks[0].num, 10);
         }
+        // Sent by org 1's member: whole there, redacted for org 2.
+        assert!(batch.orgs[&1].whole.contains(&(10, 0)));
+        assert!(batch.orgs[&2].whole.is_empty());
+        assert_eq!(batch.orgs[&2].txs[0].input, Vec::<u8>::new());
+        assert_eq!(batch.orgs[&2].txs[0].calls, None);
     }
 
     #[test]

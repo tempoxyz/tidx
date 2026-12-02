@@ -26,12 +26,25 @@ sol! {
     event MemberRemoved(address indexed account, uint64 indexed orgId);
     event ReaderUpdated(uint64 indexed orgId, address indexed reader, bool allowed);
     event Transfer(address indexed from, address indexed to, uint256 amount);
+    event DepositProcessed(
+        bytes32 indexed depositHash,
+        address indexed sender,
+        address indexed to,
+        address token,
+        uint128 amount,
+        bytes32 memo
+    );
 }
 
 const IDENTITY: [u8; 20] = [
     0x1c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03,
 ];
 const TOKEN: [u8; 20] = [0x20; 20];
+const ZONE_INBOX: [u8; 20] = [
+    0x1c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
+];
+const SEQUENCER: [u8; 20] = [0x5e; 20];
+const TEMPO_SENDER: [u8; 20] = [0x77; 20];
 const REGISTRAR: [u8; 20] = [0xee; 20];
 const ORG_A_MEMBER: [u8; 20] = [0xa1; 20];
 const ORG_B_MEMBER: [u8; 20] = [0xb1; 20];
@@ -98,15 +111,17 @@ impl Block {
             tx_type: 2,
             from: from.to_vec(),
             to: Some(to.to_vec()),
-            value: "0".into(),
-            input: vec![],
-            gas_limit: 21_000,
+            value: "5".into(),
+            input: vec![0xab; 4],
+            gas_limit: 50_000,
             max_fee_per_gas: "1".into(),
             max_priority_fee_per_gas: "1".into(),
             gas_used: Some(21_000),
-            nonce_key: vec![0; 32],
-            nonce: idx.into(),
-            call_count: 1,
+            nonce_key: vec![0x11; 32],
+            nonce: i64::from(idx) + 7,
+            fee_payer: Some(from.to_vec()),
+            calls: Some(serde_json::json!([{"to": "0x01", "input": "0xab"}])),
+            call_count: 2,
             ..TxRow::default()
         });
         self.receipts.push(ReceiptRow {
@@ -120,6 +135,7 @@ impl Block {
             cumulative_gas_used: 21_000 * (i64::from(idx) + 1),
             effective_gas_price: Some("1".into()),
             status: Some(1),
+            fee_payer: Some(from.to_vec()),
             ..ReceiptRow::default()
         });
         for (address, topics, data) in logs {
@@ -158,8 +174,8 @@ impl Block {
             timestamp_ms: ts(self.num).timestamp_millis(),
             gas_limit: 30_000_000,
             gas_used: 21_000,
-            miner: vec![0; 20],
-            extra_data: None,
+            miner: vec![0x99; 20],
+            extra_data: Some(vec![1, 2, 3]),
             consensus_proposer: None,
         }
     }
@@ -207,6 +223,24 @@ fn reader_updated(org: u64, reader: [u8; 20]) -> LogSpec {
         ],
         word(1),
     )
+}
+
+fn deposit(to: [u8; 20]) -> LogSpec {
+    (
+        ZONE_INBOX,
+        vec![
+            DepositProcessed::SIGNATURE_HASH.to_vec(),
+            vec![0x42; 32],
+            padded(&TEMPO_SENDER),
+            padded(&to),
+        ],
+        [padded(&TOKEN), word(100), vec![0; 32]].concat(),
+    )
+}
+
+/// SQL bytea literal of an account as a 32-byte topic.
+fn topic_sql(account: &[u8; 20]) -> String {
+    format!("decode('{}', 'hex')", hex::encode(padded(account)))
 }
 
 fn transfer(from: [u8; 20], to: [u8; 20]) -> LogSpec {
@@ -484,6 +518,141 @@ async fn projects_transfers_into_both_orgs_and_skips_non_members() {
 }
 
 #[tokio::test]
+async fn multi_org_txs_show_each_org_only_its_part() {
+    let Some(db) = OrgsDb::new(None).await else {
+        return;
+    };
+    db.write(&genesis_orgs()).await;
+    let zero = [0u8; 20];
+    db.write(
+        &Block::new(2)
+            // A batch of deposits sent by the sequencer (no org): org 1's and
+            // org 2's members and an outsider.
+            .tx(
+                SEQUENCER,
+                ZONE_INBOX,
+                vec![
+                    deposit(ORG_A_MEMBER),
+                    transfer(zero, ORG_A_MEMBER),
+                    deposit(ORG_B_MEMBER),
+                    transfer(zero, ORG_B_MEMBER),
+                    deposit(OUTSIDER),
+                    transfer(zero, OUTSIDER),
+                ],
+            )
+            // Org 1's member pays org 2's member and an outsider.
+            .tx(
+                ORG_A_MEMBER,
+                TOKEN,
+                vec![
+                    transfer(ORG_A_MEMBER, ORG_B_MEMBER),
+                    transfer(ORG_A_MEMBER, OUTSIDER),
+                ],
+            ),
+    )
+    .await;
+
+    let (a, b, outsider) = (
+        topic_sql(&ORG_A_MEMBER),
+        topic_sql(&ORG_B_MEMBER),
+        topic_sql(&OUTSIDER),
+    );
+    let names = |who: &str| format!("(topic1 = {who} OR topic2 = {who} OR topic3 = {who})");
+
+    // The deposit batch: each org gets it redacted, with only its own logs.
+    for (org, mine, other) in [(1, &a, &b), (2, &b, &a)] {
+        assert_eq!(
+            db.count(&format!(
+                "SELECT count(*) FROM org_{org}.txs WHERE block_num = 2 AND idx = 0                  AND octet_length(input) = 0 AND calls IS NULL AND call_count = 1                  AND nonce = 0 AND nonce_key = decode(repeat('00', 32), 'hex')                  AND fee_payer IS NULL AND fee_token IS NULL AND gas_used IS NULL                  AND gas_limit = 0 AND value = '0' AND max_fee_per_gas = '0'                  AND \"from\" = decode('{}', 'hex')",
+                hex::encode(SEQUENCER)
+            ))
+            .await,
+            1,
+            "org {org}: redacted deposit batch"
+        );
+        let tx0_logs = format!("SELECT count(*) FROM org_{org}.logs WHERE tx_idx = 0");
+        assert_eq!(
+            db.count(&tx0_logs).await,
+            2,
+            "org {org}: own deposit + mint"
+        );
+        assert_eq!(
+            db.count(&format!("{tx0_logs} AND {}", names(mine))).await,
+            2
+        );
+        for who in [other, &outsider] {
+            assert_eq!(
+                db.count(&format!("{tx0_logs} AND {}", names(who))).await,
+                0,
+                "org {org} must not see another party's deposit"
+            );
+        }
+        assert_eq!(
+            db.count(&format!(
+                "SELECT count(*) FROM org_{org}.receipts WHERE tx_idx = 0 AND gas_used = 0                  AND cumulative_gas_used = 0 AND fee_payer IS NULL                  AND effective_gas_price IS NULL AND status = 1"
+            ))
+            .await,
+            1
+        );
+    }
+
+    // Org 1's own payment: whole in org 1, calldata and every log included.
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM org_1.txs WHERE idx = 1 AND input = decode('abababab', 'hex')              AND calls IS NOT NULL AND nonce = 8 AND fee_payer IS NOT NULL AND value = '5'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM org_1.logs WHERE tx_idx = 1")
+            .await,
+        2
+    );
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM org_1.receipts WHERE tx_idx = 1              AND gas_used = 21000 AND cumulative_gas_used = 21000 AND fee_payer IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    // ... and redacted in org 2, with only the log paying org 2's member.
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM org_2.txs WHERE idx = 1 AND octet_length(input) = 0              AND calls IS NULL AND nonce = 0"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM org_2.logs WHERE tx_idx = 1")
+            .await,
+        1
+    );
+    assert_eq!(
+        db.count(&format!(
+            "SELECT count(*) FROM org_2.logs WHERE tx_idx = 1 AND {}",
+            names(&outsider)
+        ))
+        .await,
+        0
+    );
+
+    // Blocks carry nothing about zone-wide activity.
+    for org in [1, 2] {
+        assert_eq!(
+            db.count(&format!(
+                "SELECT count(*) FROM org_{org}.blocks WHERE num = 2 AND gas_used = 0                  AND gas_limit = 0 AND miner = decode(repeat('00', 20), 'hex')                  AND extra_data IS NULL AND consensus_proposer IS NULL"
+            ))
+            .await,
+            1
+        );
+    }
+
+    db.drop().await;
+}
+
+#[tokio::test]
 async fn member_added_backfills_earlier_history_then_projects_live() {
     let Some(db) = OrgsDb::new(None).await else {
         return;
@@ -526,6 +695,22 @@ async fn member_added_backfills_earlier_history_then_projects_live() {
     );
     assert_eq!(
         db.count("SELECT count(*) FROM org_1.blocks WHERE num = 2")
+            .await,
+        1
+    );
+    // Sent by the joiner: whole. Received from an outsider: redacted.
+    assert_eq!(
+        db.count("SELECT count(*) FROM org_1.txs WHERE block_num = 2 AND idx = 0 AND octet_length(input) = 4")
+            .await,
+        1
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM org_1.txs WHERE block_num = 2 AND idx = 1 AND octet_length(input) = 0 AND value = '5'")
+            .await,
+        1
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM org_1.blocks WHERE num = 2 AND gas_used = 0 AND extra_data IS NULL")
             .await,
         1
     );
@@ -897,6 +1082,27 @@ async fn projects_into_clickhouse_org_databases() {
     assert_eq!(
         count(format!(
             "SELECT count() FROM {org1}.txs FINAL WHERE idx = 1"
+        ))
+        .await,
+        "0"
+    );
+    assert_eq!(
+        count(format!(
+            "SELECT input FROM {org1}.txs FINAL WHERE block_num = 2 AND idx = 0"
+        ))
+        .await,
+        "0xabababab"
+    );
+    assert_eq!(
+        count(format!(
+            "SELECT input FROM {org2}.txs FINAL WHERE block_num = 2 AND idx = 0"
+        ))
+        .await,
+        "0x"
+    );
+    assert_eq!(
+        count(format!(
+            "SELECT gas_used FROM {org1}.blocks FINAL WHERE num = 2"
         ))
         .await,
         "0"
