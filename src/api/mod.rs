@@ -701,7 +701,7 @@ async fn handle_query_once(
         }
         crate::query::QueryRoute::Postgres => match &tenant {
             Some((slug, tenant)) => {
-                let setup = tenant_auth::session_setup(slug, tenant.org);
+                let setup = tenant_auth::session_setup(slug, tenant);
                 crate::service::execute_query_postgres_scoped(
                     &pool,
                     &params.sql,

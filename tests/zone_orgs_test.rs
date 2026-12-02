@@ -995,7 +995,9 @@ async fn org_role_reads_only_its_own_schema() {
     client
         .batch_execute(&format!(
             "CREATE ROLE \"{serve}\" LOGIN PASSWORD 'serve-test'; \
-             GRANT \"{role_1}\" TO \"{serve}\" WITH INHERIT FALSE, SET TRUE;"
+             GRANT \"{role_1}\" TO \"{serve}\" WITH INHERIT FALSE, SET TRUE; \
+             GRANT USAGE ON SCHEMA zone_identity TO \"{serve}\"; \
+             GRANT EXECUTE ON FUNCTION zone_identity.assert_reader(BIGINT, TEXT) TO \"{serve}\";"
         ))
         .await
         .unwrap();
@@ -1013,8 +1015,28 @@ async fn org_role_reads_only_its_own_schema() {
                 "membership must not be inherited"
             );
             let slug = db.chain.slug();
+            let tenant = |org: i64, reader: [u8; 20]| tidx::api::tenant_auth::Tenant {
+                org,
+                subject: "key_test".into(),
+                reader: format!("0x{}", hex::encode(reader)),
+            };
+            let tenant_1 = tenant(1, [0xab; 20]);
+            let tenant_2 = tenant(2, [0xab; 20]);
+            // A reader ZoneIdentity does not allow for the org is refused before any read.
+            for refused in [tenant(1, [0xcd; 20]), tenant_2.clone()] {
+                let tx = reader.transaction().await.unwrap();
+                let setup = tidx::api::tenant_auth::session_setup(&slug, &refused);
+                tx.batch_execute(&setup[0]).await.unwrap();
+                let code = tx
+                    .batch_execute(&setup[1])
+                    .await
+                    .err()
+                    .and_then(|e| e.code().map(|c| c.code().to_owned()));
+                assert_eq!(code.as_deref(), Some("42501"), "{refused:?}");
+                tx.rollback().await.ok();
+            }
             let tx = reader.transaction().await.unwrap();
-            for stmt in tidx::api::tenant_auth::session_setup(&slug, 1) {
+            for stmt in tidx::api::tenant_auth::session_setup(&slug, &tenant_1) {
                 tx.batch_execute(&stmt).await.unwrap();
             }
             let n: i64 = tx
@@ -1030,7 +1052,7 @@ async fn org_role_reads_only_its_own_schema() {
                 "DELETE FROM org_1.txs",
             ] {
                 let tx = reader.transaction().await.unwrap();
-                for stmt in tidx::api::tenant_auth::session_setup(&slug, 1) {
+                for stmt in tidx::api::tenant_auth::session_setup(&slug, &tenant_1) {
                     tx.batch_execute(&stmt).await.unwrap();
                 }
                 let code = tx
@@ -1046,7 +1068,7 @@ async fn org_role_reads_only_its_own_schema() {
             }
             // Another org's role is out of reach.
             let tx = reader.transaction().await.unwrap();
-            let other = tidx::api::tenant_auth::session_setup(&slug, 2);
+            let other = tidx::api::tenant_auth::session_setup(&slug, &tenant_2);
             tx.batch_execute(&other[0]).await.unwrap();
             assert!(
                 tx.batch_execute(&other[1]).await.is_err(),

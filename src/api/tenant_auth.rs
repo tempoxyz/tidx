@@ -7,6 +7,10 @@
 //! trusts the token, not whoever forwards it, so a proxy in front of it can only use tokens
 //! clients were issued, for minutes each.
 //!
+//! The token also names the reader the tenant is bound to (`reader`, an address). Each query first
+//! checks it against ZoneIdentity (`zone_identity.assert_reader`), so a reader the org revokes on
+//! chain loses access at its next query, not when its token expires.
+//!
 //! Isolation is enforced by PostgreSQL too: the query runs after `SET LOCAL ROLE` to the org's
 //! read-only role (`tidx_<chain>_org_<n>_ro`, provisioned by `[chains.orgs]`), which can read
 //! its own schema and nothing else.
@@ -57,6 +61,8 @@ pub struct Tenant {
     pub org: i64,
     /// The token's subject, for logs.
     pub subject: String,
+    /// The reader the tenant is bound to: `0x` + 40 lowercase hex.
+    pub reader: String,
 }
 
 struct State {
@@ -115,7 +121,7 @@ pub fn spawn_refresh(client: reqwest::Client) {
             match refresh(&client).await {
                 Ok(n) => tracing::debug!(keys = n, "Tenant auth keys refreshed"),
                 Err(error) => {
-                    tracing::warn!(%error, "Tenant auth key refresh failed; keeping previous keys")
+                    tracing::warn!(%error, "Tenant auth key refresh failed; keeping previous keys");
                 }
             }
             tokio::time::sleep(every).await;
@@ -167,6 +173,7 @@ struct Claims {
     iat: i64,
     sub: String,
     org: String,
+    reader: String,
 }
 
 /// The chain's slug when it supports tenant queries.
@@ -231,9 +238,15 @@ pub fn verify_with(
     if org < 0 || claims.aud != format!("tidx:{chain_id}:org:{org}") {
         return Err("access token is not for this chain and org".into());
     }
+    let reader = claims.reader.to_ascii_lowercase();
+    let hex = reader.strip_prefix("0x").unwrap_or_default();
+    if hex.len() != 40 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(INVALID.into());
+    }
     Ok(Tenant {
         org,
         subject: claims.sub,
+        reader,
     })
 }
 
@@ -254,11 +267,19 @@ pub fn org_role(slug: &str, org: i64) -> String {
     format!("tidx_{slug}_org_{org}_ro")
 }
 
-/// Statements that confine a transaction to `org`: read-only, the org's role, its schema.
-pub fn session_setup(slug: &str, org: i64) -> Vec<String> {
+/// Statements that confine a transaction to the tenant: read-only, its reader still allowed by
+/// ZoneIdentity, the org role, its schema. The reader was checked to be hex by verify.
+pub fn session_setup(slug: &str, tenant: &Tenant) -> Vec<String> {
+    let org = tenant.org;
     let role = org_role(slug, org).replace('"', "\"\"");
+    let reader: String = tenant
+        .reader
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
     vec![
         "SET TRANSACTION READ ONLY".to_owned(),
+        format!("SELECT zone_identity.assert_reader({org}, '{reader}')"),
         format!("SET LOCAL ROLE \"{role}\""),
         format!("SET LOCAL search_path = org_{org}, public"),
     ]
@@ -272,6 +293,7 @@ mod tests {
 
     const NOW: i64 = 1_800_000_000;
     const ISS: &str = "https://issuer.example";
+    const READER: &str = "0xABABABABABABABABABABABABABABABABABABABAB";
 
     fn key() -> SigningKey {
         SigningKey::from_slice(&[7u8; 32]).unwrap()
@@ -292,7 +314,7 @@ mod tests {
     }
 
     fn claims(aud: &str, org: &str) -> Value {
-        json!({ "iss": ISS, "aud": aud, "exp": NOW + 300, "nbf": NOW, "iat": NOW, "sub": "key_1", "org": org })
+        json!({ "iss": ISS, "aud": aud, "exp": NOW + 300, "nbf": NOW, "iat": NOW, "sub": "key_1", "org": org, "reader": READER })
     }
 
     fn header() -> Value {
@@ -306,9 +328,23 @@ mod tests {
             verify_with(&t, ISS, &keys(), 4217, NOW).unwrap(),
             Tenant {
                 org: 7,
-                subject: "key_1".into()
+                subject: "key_1".into(),
+                reader: READER.to_ascii_lowercase(),
             }
         );
+        for bad in [
+            "",
+            "0x12",
+            "abababababababababababababababababababab",
+            "0xzz",
+        ] {
+            let mut c = claims("tidx:4217:org:7", "7");
+            c["reader"] = json!(bad);
+            assert!(
+                verify_with(&token(header(), c), ISS, &keys(), 4217, NOW).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -380,10 +416,19 @@ mod tests {
 
     #[test]
     fn session_confines_to_the_org() {
+        let tenant = Tenant {
+            org: 7,
+            subject: "s".into(),
+            reader: format!("0x{}", "ab".repeat(20)),
+        };
         assert_eq!(
-            session_setup("zone_internal", 7),
+            session_setup("zone_internal", &tenant),
             vec![
                 "SET TRANSACTION READ ONLY".to_owned(),
+                format!(
+                    "SELECT zone_identity.assert_reader(7, '0x{}')",
+                    "ab".repeat(20)
+                ),
                 "SET LOCAL ROLE \"tidx_zone_internal_org_7_ro\"".to_owned(),
                 "SET LOCAL search_path = org_7, public".to_owned(),
             ]

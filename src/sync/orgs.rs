@@ -133,6 +133,22 @@ CREATE TABLE IF NOT EXISTS zone_identity.projection_state (
     live_through_block BIGINT
 );
 
+-- Refuses (42501) unless ZoneIdentity allows the reader for the org. Tenant-scoped queries call
+-- it before switching to the org role, so a reader revoked on chain loses access at once.
+CREATE OR REPLACE FUNCTION zone_identity.assert_reader(p_org BIGINT, p_reader TEXT)
+RETURNS VOID LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $fn$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM zone_identity.readers
+        WHERE org_id = p_org AND reader = lower(p_reader) AND allowed
+    ) THEN
+        RAISE EXCEPTION 'reader is not allowed for this org' USING ERRCODE = '42501';
+    END IF;
+END
+$fn$;
+REVOKE ALL ON FUNCTION zone_identity.assert_reader(BIGINT, TEXT) FROM PUBLIC;
+
 -- tidx bookkeeping, kept out of the schemas readers can see.
 CREATE TABLE IF NOT EXISTS public.zone_identity_events (
     block_num BIGINT NOT NULL,
@@ -939,6 +955,8 @@ impl OrgProjector {
             .map_or_else(|| "CURRENT_USER".to_owned(), quote_ident);
         sql.push_str(&format!(
             "GRANT {role} TO {grantee} WITH INHERIT FALSE, SET TRUE;
+             GRANT USAGE ON SCHEMA zone_identity TO {grantee};
+             GRANT EXECUTE ON FUNCTION zone_identity.assert_reader(BIGINT, TEXT) TO {grantee};
 "
         ));
         sql.push_str(&format!(
