@@ -9,7 +9,7 @@ mod token_supply;
 mod token_transfer_stats;
 mod token_transfers;
 
-pub use aggregates::MIN_GROUP_SIZE;
+pub use aggregates::{MIN_GROUP_SIZE, TOP1_MAX_SHARE, TOP2_MAX_SHARE};
 pub use catalog::{BackfillPolicy, BlockScopedTable, ClickHouseObject, ClickHouseObjectKind};
 
 pub fn base_objects() -> &'static [ClickHouseObject] {
