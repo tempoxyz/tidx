@@ -697,7 +697,7 @@ mod tests {
             format!("auth/{mount}/role/reader"),
             json!({
                 "role_type": "jwt",
-                "user_claim": "sub",
+                "user_claim": "tenant",
                 "bound_audiences": ["openbao:tidx"],
                 "bound_claims_type": "glob",
                 "bound_claims": { "aud": format!("tidx:{chain}:org:*") },
@@ -725,7 +725,7 @@ mod tests {
                 |v: &Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
             let now = chrono::Utc::now().timestamp();
             let header = json!({ "typ": "at+jwt", "alg": "ES256", "kid": "k1" });
-            let claims = json!({ "iss": "https://api.example", "sub": sub, "aud": aud, "org": org,
+            let claims = json!({ "iss": "https://api.example", "sub": sub, "tenant": format!("{chain}:{org}:{sub}"), "aud": aud, "org": org,
                 "iat": now, "nbf": now, "exp": now + 300 });
             let input = format!("{}.{}", b64(&header), b64(&claims));
             let sig: Signature = key.sign(input.as_bytes());
