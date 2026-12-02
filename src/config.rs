@@ -63,7 +63,7 @@ impl Default for HttpConfig {
             trusted_cidrs: default_trusted_cidrs(),
             max_concurrent_queries: default_max_concurrent_queries(),
             max_live_connections: default_max_live_connections(),
-            query_scope: Default::default(),
+            query_scope: crate::query::scope::QueryScope::default(),
         }
     }
 }
