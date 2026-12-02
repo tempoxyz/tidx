@@ -44,6 +44,25 @@ fn bench_parse_query_response(c: &mut Criterion) {
         });
     }
 
+    // JSON columns can contain nested transfer data and unquoted uint256 amounts.
+    for depth in [1, 4, 8] {
+        let mut transfer =
+            r#"{"asset":"TEMPO","amount":340282366920938463463374607431768211455}"#.to_owned();
+        for _ in 0..depth {
+            transfer = format!(r#"{{"transfers":[{transfer}]}}"#);
+        }
+        let rows = vec![format!("[{transfer}]"); 256].join(",");
+        let body = format!(r#"{{"meta":[{{"name":"v","type":"JSON"}}],"data":[{rows}]}}"#);
+        group.throughput(Throughput::Bytes(body.len() as u64));
+        group.bench_with_input(
+            BenchmarkId::new("nested_transfers", depth),
+            &body,
+            |b, body| {
+                b.iter(|| parse_query_response(body).unwrap());
+            },
+        );
+    }
+
     group.finish();
 }
 

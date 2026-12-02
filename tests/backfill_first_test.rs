@@ -320,3 +320,38 @@ async fn test_backfill_first_reaches_realtime_on_moving_head() {
 
     engine.stop().await;
 }
+
+#[tokio::test]
+#[serial(db)]
+async fn test_shutdown_during_initial_state_read() {
+    let db = TestDb::empty().await;
+    let node = MockNode::start(1).await;
+
+    // Keep the engine's first read of sync_state waiting.
+    let mut admin = db.pool.get().await.unwrap();
+    let tx = admin.transaction().await.unwrap();
+    tx.batch_execute("LOCK TABLE sync_state IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let engine = RunningEngine::start(&db, &node).await;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let waiting: bool = tx
+            .query_one(
+                "SELECT EXISTS(SELECT FROM pg_locks \
+                 WHERE relation = 'sync_state'::regclass AND NOT granted)",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if waiting {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Engine never read sync_state");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    engine.stop().await;
+    tx.rollback().await.unwrap();
+}

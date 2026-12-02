@@ -22,7 +22,7 @@ const DEFAULT_KEEPALIVE_IDLE: Duration = Duration::from_secs(2 * 60 * 60);
 /// Creation has no overall timeout: `CONNECT_TIMEOUT` already bounds each
 /// address tokio-postgres tries, and a URL with several hosts or a name with
 /// several addresses needs that budget per address.
-const POOL_RECYCLE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const POOL_RECYCLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default pool for general use (16 connections)
 pub async fn create_pool(database_url: &str) -> Result<Pool> {

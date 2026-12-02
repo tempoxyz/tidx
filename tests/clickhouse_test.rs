@@ -23,6 +23,198 @@ const TEST_DB: &str = "tidx_test";
 
 #[tokio::test]
 #[serial(clickhouse)]
+async fn wide_clickhouse_values_match_decimal_text_with_either_quoting_setting() {
+    let ch = TestClickHouse::new("default").unwrap();
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse not available");
+        return;
+    }
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: ch.url,
+            database: Some(ch.database),
+            ..Default::default()
+        },
+        1,
+    )
+    .unwrap();
+    let value = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+    for quoting in ["0", "1"] {
+        let sql = format!("SELECT toUInt256('{value}') AS n, toString(n), [n]");
+        let result = engine
+            .query_user_with_settings(
+                &sql,
+                &[],
+                5000,
+                10,
+                &[("output_format_json_quote_64bit_integers", quoting)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::json!(result.rows),
+            serde_json::json!([[value, value, [value]]])
+        );
+    }
+
+    // Dynamic metadata leaves both the float and the wide integer untyped.
+    let mixed = engine.query(
+        "SELECT CAST(toFloat64('1e20'), 'Dynamic'), CAST(toUInt256('18446744073709551617'), 'Dynamic') SETTINGS output_format_json_quote_64bit_integers = 0",
+        &[],
+    ).await.unwrap();
+    assert_eq!(
+        serde_json::json!(mixed.rows),
+        serde_json::json!([[1e20, "18446744073709551617"]])
+    );
+}
+
+#[tokio::test]
+#[serial(clickhouse)]
+async fn view_cli_creates_and_deletes_through_the_router() -> anyhow::Result<()> {
+    let chain_id = rand::random::<u64>();
+    let ch = TestClickHouse::new(&format!("analytics_{chain_id}"))?;
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse not available");
+        return Ok(());
+    }
+    // An existing namespace belongs to somebody else, even if the name collides.
+    ch.query_raw(&format!("CREATE DATABASE {}", ch.database))
+        .await?;
+    let result = exercise_view_cli(&ch, chain_id).await;
+    ch.query_raw(&format!("DROP DATABASE {} SYNC", ch.database))
+        .await?;
+    result
+}
+
+async fn exercise_view_cli(ch: &TestClickHouse, chain_id: u64) -> anyhow::Result<()> {
+    use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+    use tidx::{api, broadcast::Broadcaster};
+
+    ch.create_mock_blocks_table().await?;
+    ch.query("INSERT INTO blocks (num) VALUES (1), (2)").await?;
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: ch.url.clone(),
+            database: Some(ch.database.clone()),
+            ..Default::default()
+        },
+        chain_id,
+    )?;
+    let router = api::router_shared(
+        Arc::default(),
+        chain_id,
+        Arc::new(Broadcaster::new()),
+        Arc::default(),
+        Arc::new(tokio::sync::RwLock::new(HashMap::from([(
+            chain_id,
+            Arc::new(engine),
+        )]))),
+        Arc::new(std::sync::RwLock::new(api::parse_cidrs(&[
+            "127.0.0.1/32".to_string()
+        ])?)),
+    );
+    // A retired API URL points to a read-only endpoint.
+    let retired =
+        axum::Router::new().fallback(async || axum::response::Redirect::temporary("/health"));
+    let router = router.nest("/retired", retired);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let mut server = tokio::task::JoinSet::new();
+    server.spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+    });
+    let chain = chain_id.to_string();
+    for command in ["get", "delete"] {
+        let invalid_name = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
+            .args([
+                "views",
+                "--url",
+                &url,
+                command,
+                "--chain-id",
+                &chain,
+                "sales/q1",
+            ])
+            .output()
+            .await?;
+        anyhow::ensure!(
+            invalid_name.status.code() == Some(2)
+                && String::from_utf8_lossy(&invalid_name.stderr)
+                    .contains("view name must start with a letter"),
+            "{command} should reject an invalid view name during argument parsing"
+        );
+    }
+    for args in [
+        vec![
+            "create",
+            "--chain-id",
+            &chain,
+            "--name",
+            "cli_blocks",
+            "--sql",
+            "SELECT num FROM blocks",
+            "--order-by",
+            "num",
+            "--engine",
+            "MergeTree()",
+        ],
+        vec!["delete", "--chain-id", &chain, "cli_blocks"],
+    ] {
+        let redirected = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
+            .args(["views", "--url", &format!("{url}/retired")])
+            .args(&args)
+            .output()
+            .await?;
+        let stderr = String::from_utf8_lossy(&redirected.stderr);
+        anyhow::ensure!(
+            !redirected.status.success() && stderr.contains("View mutation received HTTP 307"),
+            "expected {} to report the redirect: {stderr}",
+            args[0]
+        );
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
+            .args(["views", "--url", &url])
+            .args(&args)
+            .output()
+            .await?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if args[0] == "create" {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            anyhow::ensure!(stdout.contains("Backfilled 2 rows"), "{stdout}");
+            let view = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
+                .args(["views", "--url", &url, "get"])
+                .args(["--chain-id", &chain, "cli_blocks"])
+                .output()
+                .await?;
+            let stdout = String::from_utf8_lossy(&view.stdout);
+            anyhow::ensure!(stdout.contains("Row Count:  2"), "{stdout}");
+        }
+        let present = ch.query("SELECT name FROM system.tables WHERE database = currentDatabase() AND name IN ('cli_blocks', 'cli_blocks_mv') ORDER BY name").await?;
+        let expected = if args[0] == "create" {
+            "cli_blocks\ncli_blocks_mv\n"
+        } else {
+            ""
+        };
+        anyhow::ensure!(
+            present == expected,
+            "unexpected tables after {}: {present:?}",
+            args[0]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[serial(clickhouse)]
 async fn test_reward_cursor_keeps_later_deposits_and_transfers() {
     let ch = TestClickHouse::new(TEST_DB).expect("Failed to create ClickHouse client");
     if ch.wait_for_ready().await.is_err() {

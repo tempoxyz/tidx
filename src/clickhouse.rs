@@ -7,6 +7,8 @@
 //! queries go to the primary instance and automatically fail over
 //! to secondary instances if the primary is unavailable.
 
+mod wide_integers;
+
 use anyhow::{Result, anyhow};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -435,7 +437,10 @@ impl ClickHouseEngine {
             });
         }
 
-        let mut result = parse_query_response(&json_response)?;
+        let mut result = crate::query::query_cpu_task("ClickHouse response decoding", move || {
+            parse_query_response(&json_response)
+        })
+        .await??;
         result.query_time_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
         Ok(result)
     }
@@ -507,8 +512,9 @@ struct ColumnMeta {
 /// order, so cells are kept as parsed instead of being looked up by name.
 #[doc(hidden)]
 pub fn parse_query_response(body: &str) -> Result<QueryResult> {
-    let response: CompactResponse = serde_json::from_str(body)
+    let mut response: CompactResponse = serde_json::from_str(body)
         .map_err(|e| anyhow!("Failed to parse ClickHouse JSON response: {e}"))?;
+    wide_integers::restore(body, &mut response)?;
     let (columns, column_types) = response
         .meta
         .into_iter()

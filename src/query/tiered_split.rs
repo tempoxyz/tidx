@@ -72,8 +72,7 @@ enum ColKind {
     /// ≤64-bit integers: JSON numbers on both arms.
     Num,
     /// Decoded uint/int event params: PG NUMERIC and CH UInt256 as decimal
-    /// strings; cold normalization nulls values past rust_decimal's range,
-    /// matching PG's formatter.
+    /// strings on both arms.
     NumText,
     /// timestamptz vs DateTime64: RFC 3339 strings after cold normalization.
     Ts,

@@ -1127,6 +1127,121 @@ fn default_options() -> QueryOptions {
 
 #[tokio::test]
 #[serial(db)]
+async fn postgres_pool_reuses_clean_sessions_and_replaces_interrupted_prepares() {
+    let db = TestDb::empty().await;
+    let pool = tidx::db::connect_pool(&std::env::var("DATABASE_URL").unwrap(), 1)
+        .await
+        .unwrap();
+    async fn backend_pid(pool: &tidx::db::Pool) -> i32 {
+        pool.get()
+            .await
+            .unwrap()
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0)
+    }
+    let pid = backend_pid(&pool).await;
+    // Local validation must finish even while the only connection is in use.
+    let checkout = pool.get().await.unwrap();
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        execute_query_postgres(&pool, "SELECT 'a\0b'", &[], &default_options()),
+    )
+    .await
+    .expect("query rejected before checkout")
+    .unwrap_err();
+    assert!(error.to_string().contains("NUL byte"), "{error}");
+    drop(checkout);
+    assert_eq!(backend_pid(&pool).await, pid);
+    execute_query_postgres(&pool, "SELECT 1", &[], &default_options())
+        .await
+        .unwrap();
+    assert_eq!(backend_pid(&pool).await, pid);
+    assert!(
+        execute_query_postgres(
+            &pool,
+            "SELECT missing_column FROM blocks",
+            &[],
+            &QueryOptions {
+                timeout_ms: 100,
+                ..default_options()
+            }
+        )
+        .await
+        .is_err()
+    );
+    // The error was delivered while the reuse check still owns the slot.
+    // Its budget extends past the original request deadline.
+    assert_eq!(pool.status().available, 0);
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    tokio::time::resume();
+    assert_eq!(backend_pid(&pool).await, pid);
+
+    for expire_drain in [false, true] {
+        let pid = backend_pid(&pool).await;
+        // Cancel an ordinary read while its preparation is waiting for a schema lock.
+        let mut admin = db.pool.get().await.unwrap();
+        let tx = admin.transaction().await.unwrap();
+        tx.batch_execute("LOCK TABLE blocks IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let reader = pool.clone();
+        let read = tokio::spawn(async move {
+            execute_query_postgres(&reader, "SELECT num FROM blocks", &[], &default_options()).await
+        });
+        let observer = db.pool.get().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let waiting: bool = observer
+                    .query_one(
+                        "SELECT EXISTS(SELECT FROM pg_locks WHERE pid = $1 AND NOT granted)",
+                        &[&pid],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reader waiting for the schema lock");
+        read.abort();
+        assert!(read.await.unwrap_err().is_cancelled());
+        let status = pool.status();
+        assert_eq!(status.size, 1, "a draining connection still owns its slot");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), pool.get())
+                .await
+                .is_err(),
+            "a replacement checkout must wait while the prior prepare is blocked"
+        );
+        if expire_drain {
+            // Advance only the client's clock. PostgreSQL's lock remains held
+            // and its real statement timeout has not elapsed.
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(70)).await;
+            tokio::time::resume();
+            let replacement =
+                tokio::time::timeout(std::time::Duration::from_secs(2), backend_pid(&pool))
+                    .await
+                    .expect("the drain deadline must release the checkout");
+            assert_ne!(replacement, pid);
+        }
+        tx.rollback().await.unwrap();
+        assert_ne!(backend_pid(&pool).await, pid);
+        execute_query_postgres(&pool, "SELECT 1", &[], &default_options())
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+#[serial(db)]
 async fn test_query_blocks_postgres() {
     let db = TestDb::new().await;
     let opts = default_options();
@@ -1237,12 +1352,18 @@ async fn test_query_postgres_cell_json_formats() {
     let db = TestDb::empty().await;
     let opts = default_options();
 
-    // NUMERIC past rust_decimal's 96-bit mantissa and non-finite floats are NULL.
+    // NUMERIC is exact decimal text at any width (2^96 + 1, uint256 max,
+    // int256 min); non-finite floats and numerics are NULL.
     let result = execute_query_postgres(
         &db.pool,
         r#"SELECT 7::int2 AS i2, -42::int4 AS i4, 9007199254740993::int8 AS i8,
             123.4500::numeric AS num, -0.5::numeric AS neg_num,
+            0::numeric AS zero, 0.0010::numeric AS small, 10000.0001::numeric AS mid,
             1234567890123456789012345678901234567890::numeric AS big_num,
+            (2::numeric ^ 96 + 1)::numeric(1000, 0) AS u96_plus_1,
+            115792089237316195423570985008687907853269984665640564039457584007913129639935::numeric AS u256_max,
+            -57896044618658097711785492504343953926634992332820282019728792003956564819968.25::numeric AS i256_min_frac,
+            'NaN'::numeric AS nan_num,
             1.5::float8 AS f8, 'NaN'::float8 AS nan,
             '\xDEADbeef'::bytea AS bytes, ''::bytea AS empty_bytes,
             'héllo "q"'::text AS txt, 'v'::varchar AS vc, 'n'::name AS nm,
@@ -1258,8 +1379,30 @@ async fn test_query_postgres_cell_json_formats() {
 
     assert_eq!(
         serde_json::to_string(&result.rows).unwrap(),
-        r#"[[7,-42,9007199254740993,"123.4500","-0.5",null,1.5,null,"0xdeadbeef","0x","héllo \"q\"","v","n","2024-01-01T21:34:05.678+00:00",true,null,null,null,null,null,null,null]]"#
+        r#"[[7,-42,9007199254740993,"123.4500","-0.5","0","0.0010","10000.0001","1234567890123456789012345678901234567890","79228162514264337593543950337","115792089237316195423570985008687907853269984665640564039457584007913129639935","-57896044618658097711785492504343953926634992332820282019728792003956564819968.25",null,1.5,null,"0xdeadbeef","0x","héllo \"q\"","v","n","2024-01-01T21:34:05.678+00:00",true,null,null,null,null,null,null,null]]"#
     );
+
+    // NUMERIC matches PostgreSQL's own text output, across digit-group
+    // boundaries, leading and trailing zero groups, scales and signs.
+    let result = execute_query_postgres(
+        &db.pool,
+        r#"SELECT n, n::text FROM (VALUES
+            (0::numeric), (0.000::numeric), (1::numeric), (-1::numeric), (9999::numeric),
+            (10000::numeric), (100000000::numeric), (123456789012::numeric),
+            (0.0001::numeric), (0.00001::numeric), (-0.000000012300::numeric),
+            (1.5e-30::numeric), (12345.6789::numeric), (10000.00010000::numeric),
+            (1e40::numeric), (1e40::numeric(60, 5)), (-98765432109876543210.012345::numeric),
+            (1e131068::numeric), (1e-16000::numeric), (12e-16380::numeric)
+        ) AS t(n)"#,
+        &[],
+        &opts,
+    )
+    .await
+    .expect("Query failed");
+    assert_eq!(result.rows.len(), 20);
+    for row in &result.rows {
+        assert_eq!(row[0], row[1]);
+    }
 
     // Oversized cells and results fail the query. Values are stored directly
     // so the query itself does not need functions that build large values.

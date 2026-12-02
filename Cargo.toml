@@ -44,7 +44,8 @@ form_urlencoded = "1"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+jiter = { version = "0.19", default-features = false }
+serde_json = { version = "1", features = ["raw_value"] }
 toml = "0.8"
 toml_edit = "0.22"
 base64 = "0.22"
@@ -74,7 +75,6 @@ clickhouse = { version = "0.14", features = ["lz4", "chrono", "rustls-tls"] }
 
 # Hex encoding
 hex = "0.4"
-rust_decimal = { version = "1.40.0", features = ["db-tokio-postgres"] }
 
 # Random
 rand = "0.9"
@@ -93,6 +93,7 @@ regex-lite = "0.1.8"
 
 [dev-dependencies]
 # Testing & Benchmarks
+tokio = { version = "1", features = ["test-util"] }
 criterion = { version = "0.5", features = ["async_tokio", "html_reports"] }
 hex-literal = "0.4"
 insta = "1.46.3"
