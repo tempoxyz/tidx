@@ -226,11 +226,37 @@ password_env = "TIDX_PG_PASSWORD"
 │   ├── fdw_url             string    = url          ClickHouse URL as reachable from PostgreSQL (pg_clickhouse FDW)
 │   ├── repair_derived_on_startup bool = true        Repair historical derived-table gaps on startup
 │   └── replicated_database bool      = false        Create the database as ENGINE = Replicated with Replicated* table engines
-└── [retention]                                      Tiered storage (PostgreSQL hot window)
-    ├── pg_keep             string    (required)     Recent data kept in PostgreSQL, e.g. "30d" or "36h"
-    ├── prune_interval      string    = "1h"         How often the pruner runs
-    └── require_clickhouse  bool      = true         Only prune rows durably archived in ClickHouse
+├── [retention]                                      Tiered storage (PostgreSQL hot window)
+│   ├── pg_keep             string    (required)     Recent data kept in PostgreSQL, e.g. "30d" or "36h"
+│   ├── prune_interval      string    = "1h"         How often the pruner runs
+│   └── require_clickhouse  bool      = true         Only prune rows durably archived in ClickHouse
+└── [orgs]                                           Per-org projection for zone chains (TIP-1180)
+    ├── enabled             bool      = false        Track ZoneIdentity orgs and project each org's rows
+    ├── identity_address    string    = "0x1c00000000000000000000000000000000000003"  ZoneIdentity contract
+    └── clickhouse          bool      = false        Also project into one ClickHouse database per org
 ```
+
+### Per-org projection (zones)
+
+On a zone chain, `[chains.orgs]` makes tidx follow the ZoneIdentity predeploy and give each org a copy of only its own rows, readable only by that org's role:
+
+```toml
+[[chains]]
+name = "moderato-zone-internal"
+# ...
+[chains.orgs]
+enabled = true
+clickhouse = false   # true also projects into ClickHouse (needs [chains.clickhouse])
+```
+
+- **Identity.** `OrgCreated`, `OrgAdminUpdated`, `MemberAdded`, `MemberRemoved` and `ReaderUpdated` from `identity_address` are decoded from the indexed logs, in the same PostgreSQL transaction as each batch, and kept in the `zone_identity` schema: `orgs`, `members` (account is lowercase 0x hex), `readers` and `projection_state` (`live_through_block`: highest block the live projection has processed). The state is rebuilt from the stored events in block order, so backfill writing old blocks late and reorgs both converge.
+- **Projection.** A transaction belongs to org *n* when any party is a member of *n* at its block: the sender, the recipient, the `from`/`to` of a TIP-20 `Transfer` or `TransferWithMemo`, a ZoneInbox deposit recipient (`DepositProcessed`, `VirtualDepositProcessed`) or a ZoneOutbox `WithdrawalRequested` sender. It is copied whole (its receipt, all its logs and its block) into schema `org_<n>`, whose `blocks`, `txs`, `logs` and `receipts` have the same columns as the public tables, so queries run unchanged with `search_path = org_<n>`. A transaction naming members of two orgs goes into both; one naming no member goes nowhere.
+- **Joining.** When an account is added, a checkpointed job (`zone_org_backfill`) copies the history already stored for it: from PostgreSQL into `org_<n>`, and from the ClickHouse archive into `<database>_org_<n>` when `clickhouse = true`. Later rows are projected live. `MemberRemoved` sets `removed_block`; rows already projected are never deleted, and later rows are not projected for that account.
+- **Reorgs.** Rolling back to a fork point deletes projected rows and identity events above it and rebuilds the identity state.
+- **Roles.** Each org gets `tidx_<slug>_org_<n>_ro` (slug: the chain name with `-` replaced by `_`): `LOGIN NOINHERIT`, no password, `USAGE` on `org_<n>` and `SELECT` on its tables (including future ones), `search_path = org_<n>`, and nothing on `public` or other orgs. `tidx_<slug>_identity_ro` reads `zone_identity` only. Map client certificates to them in `pg_ident.conf` (CN `org-<n>.<chain-name>` and `identity.<chain-name>`); the roles have no password.
+- **ClickHouse.** With `clickhouse = true`, each org also gets database `<database>_org_<n>` (base tables created `AS` the chain's own) and user `tidx_<slug>_org_<n>_ro IDENTIFIED WITH ssl_certificate CN 'org-<n>.<chain-name>'` with `SELECT` on that database only.
+
+Privileges the tidx writer needs: in PostgreSQL, `CREATEROLE` and `CREATE` on the database (it creates the schemas and roles; PostgreSQL 16+ gives it `ADMIN` on roles it creates). In ClickHouse, `CREATE DATABASE`, `CREATE TABLE`, `INSERT`, `SELECT` and `ALTER DELETE` on `<database>_org_*`, `CREATE USER`, and `SELECT ON <database>_org_*.* WITH GRANT OPTION`.
 
 ## CLI
 
