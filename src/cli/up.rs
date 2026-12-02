@@ -17,6 +17,7 @@ use tidx::config::{ChainConfig, Config, ConfigWatcher, NewChainEvent};
 use tidx::db::{self, ThrottledPool};
 use tidx::sync::ch_sink::ClickHouseSink;
 use tidx::sync::engine::SyncEngine;
+use tidx::sync::orgs::OrgProjector;
 use tidx::sync::pruner::Pruner;
 use tidx::sync::sink::{ClickHouseBackfillPlan, SinkSet};
 use tidx::sync::tiered_sync::TieredSync;
@@ -485,6 +486,31 @@ fn spawn_sync_engine(
             }
         }
 
+        // TIP-1180 per-org projection for zone chains. Sync waits until the
+        // identity schema and org roles are provisioned, so org schemas never
+        // silently miss rows.
+        match OrgProjector::from_sinks(&chain, &sinks) {
+            Ok(Some(orgs)) => {
+                let orgs = Arc::new(orgs);
+                if initialize_orgs(&orgs, &throttled_pool, &chain.name, &mut shutdown_rx)
+                    .await
+                    .is_none()
+                {
+                    return;
+                }
+                tokio::spawn(
+                    orgs.clone()
+                        .run_backfill(throttled_pool.inner().clone(), shutdown_rx.resubscribe()),
+                );
+                sinks = sinks.with_orgs(orgs);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                error!(error = %e, chain = %chain.name, "Invalid [chains.orgs] config; sync not started");
+                return;
+            }
+        }
+
         // Non-retention deployments retain the legacy PG→CH catch-up path.
         // Tiered deployments use the RPC→CH archive worker below instead, so
         // historical rows never need to pass through PostgreSQL.
@@ -657,6 +683,40 @@ async fn initialize_clickhouse_schema(
                     attempt,
                     retry_in_secs = delay_secs,
                     "Failed to initialize ClickHouse schema, retrying"
+                );
+                tokio::select! {
+                    _ = shutdown_rx.recv() => return None,
+                    () = tokio::time::sleep(std::time::Duration::from_secs(delay_secs)) => {}
+                }
+            }
+        }
+    }
+}
+
+async fn initialize_orgs(
+    orgs: &OrgProjector,
+    pool: &ThrottledPool,
+    chain_name: &str,
+    shutdown_rx: &mut tokio::sync::broadcast::Receiver<()>,
+) -> Option<()> {
+    let mut attempt: u32 = 0;
+    loop {
+        let result = tokio::select! {
+            biased;
+            _ = shutdown_rx.recv() => return None,
+            result = orgs.init(pool.inner()) => result,
+        };
+        match result {
+            Ok(()) => return Some(()),
+            Err(e) => {
+                attempt = attempt.saturating_add(1);
+                let delay_secs = retry_delay_secs(attempt, CLICKHOUSE_SCHEMA_RETRY_MAX_SECS);
+                error!(
+                    error = %e,
+                    chain = %chain_name,
+                    attempt,
+                    retry_in_secs = delay_secs,
+                    "Failed to initialize org projection, retrying"
                 );
                 tokio::select! {
                     _ = shutdown_rx.recv() => return None,

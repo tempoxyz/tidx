@@ -565,6 +565,87 @@ impl ClickHouseSink {
         Ok(plans)
     }
 
+    /// A sink for another database on the same servers with the same
+    /// credentials, such as a per-org projection database.
+    pub(crate) fn for_database(&self, database: &str) -> Result<Self> {
+        if !is_valid_identifier(database) {
+            return Err(anyhow!("Invalid ClickHouse database name '{database}'"));
+        }
+        Ok(Self {
+            client: self.base_client.clone().with_database(database),
+            base_client: self.base_client.clone(),
+            database: database.to_string(),
+            replicated_database: self.replicated_database,
+            maintenance_lock: Arc::new(Mutex::new(())),
+        })
+    }
+
+    /// Run one statement outside any database context; names in it must be
+    /// database-qualified.
+    pub(crate) async fn execute_unscoped(&self, sql: &str) -> Result<()> {
+        self.base_client
+            .query(sql)
+            .execute()
+            .await
+            .map_err(|e| anyhow!("ClickHouse statement failed: {e}"))
+    }
+
+    /// Create this sink's database with copies of the base tables of
+    /// `source` (same columns, engine, indexes and projections).
+    pub(crate) async fn ensure_base_table_copies(&self, source: &str) -> Result<()> {
+        if !is_valid_identifier(source) {
+            return Err(anyhow!("Invalid ClickHouse database name '{source}'"));
+        }
+        self.execute_unscoped(&self.create_database_ddl()).await?;
+        for table in ["blocks", "txs", "logs", "receipts"] {
+            self.execute_unscoped(&format!(
+                "CREATE TABLE IF NOT EXISTS {}.{table} AS {source}.{table}",
+                self.database
+            ))
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Delete base-table rows from `block_num` onwards in a database that
+    /// holds only base tables (reorg support for per-org copies).
+    pub(crate) async fn delete_base_from(&self, block_num: u64) -> Result<()> {
+        for (table, column) in [
+            ("txs", "block_num"),
+            ("logs", "block_num"),
+            ("receipts", "block_num"),
+            ("blocks", "num"),
+        ] {
+            self.client
+                .query(&format!(
+                    "ALTER TABLE {table} DELETE WHERE {column} >= {block_num}"
+                ))
+                .with_option("mutations_sync", "1")
+                .execute()
+                .await
+                .map_err(|e| {
+                    anyhow!(
+                        "ClickHouse delete from {}.{table} failed: {e}",
+                        self.database
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Every log one contract emitted, in block order.
+    pub(crate) async fn logs_for_address(&self, address: &[u8]) -> Result<Vec<LogRow>> {
+        let sql = format!(
+            "SELECT block_num, block_timestamp, log_idx, tx_idx, tx_hash, address, selector,              topic0, topic1, topic2, topic3, data, is_virtual_forward FROM logs FINAL              WHERE address = '{}' ORDER BY block_num, log_idx",
+            hex_encode(address)
+        );
+        self.fetch_archive_rows::<ChLogWire>(&sql, "logs")
+            .await?
+            .into_iter()
+            .map(ChLogWire::into_row)
+            .collect()
+    }
+
     pub fn name(&self) -> &'static str {
         "clickhouse"
     }
