@@ -6,6 +6,13 @@ use super::{ClickHouseObject, ClickHouseObjectKind};
 
 /// The fewest distinct accounts a published cell may describe.
 pub const MIN_GROUP_SIZE: u64 = 20;
+/// The largest share of a cell one account may hold (sent volume, or balance): one half.
+/// Withholds a cell that is mostly one account, including one padded with dust accounts to
+/// reach [`MIN_GROUP_SIZE`].
+pub const TOP1_MAX_SHARE: (u64, u64) = (1, 2);
+/// The largest share the two largest accounts may hold together: three quarters. Stops either
+/// of two big participants from reading off the other's amount.
+pub const TOP2_MAX_SHARE: (u64, u64) = (3, 4);
 
 const TOKEN_ACTIVITY_DAILY: &str = include_str!("../../db/clickhouse/token_activity_daily.sql");
 const TOKEN_BALANCE_TOTALS: &str = include_str!("../../db/clickhouse/token_balance_totals.sql");
@@ -48,6 +55,28 @@ mod tests {
                 object.name
             );
             assert!(object.is_view());
+        }
+    }
+
+    #[test]
+    fn every_aggregate_withholds_dominated_cells() {
+        // share <= n/d is written as top * d <= total * n, in integers.
+        for object in OBJECTS {
+            let ddl = object.ddl();
+            let (n1, d1) = TOP1_MAX_SHARE;
+            let (n2, d2) = TOP2_MAX_SHARE;
+            assert_eq!((n1, d1), (1, 2));
+            assert!(ddl.contains("* 2 <= "), "{}: top-1 rule", object.name);
+            assert!(
+                ddl.contains(&format!("* {d2} <= ")) && ddl.contains(&format!("* {n2}")),
+                "{}: top-2 rule",
+                object.name
+            );
+            assert!(
+                ddl.contains("row_number() OVER (PARTITION BY"),
+                "{}",
+                object.name
+            );
         }
     }
 
