@@ -126,6 +126,22 @@ services:
       timeout: 5s
       retries: 10
 
+  openbao:
+    # Dev-mode OpenBao for the org sealing tests (Transit at tidx-org-keys).
+    # In-memory, fixed root token: never use outside local tests.
+    image: ${OPENBAO_IMAGE:-ghcr.io/openbao/openbao:2.7.3}
+    command: ["server", "-dev", "-dev-root-token-id=root", "-dev-listen-address=0.0.0.0:8200"]
+    ports:
+      - "127.0.0.1:8200:8200"
+    environment:
+      BAO_ADDR: http://127.0.0.1:8200
+      BAO_TOKEN: root
+    healthcheck:
+      test: ["CMD", "bao", "status"]
+      interval: 2s
+      timeout: 5s
+      retries: 10
+
 volumes:
   postgres_data:
   clickhouse_data:
