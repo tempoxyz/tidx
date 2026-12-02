@@ -47,6 +47,11 @@ pub struct HttpConfig {
     /// Live query streams this process accepts at once (default: 20).
     #[serde(default = "default_max_live_connections")]
     pub max_live_connections: usize,
+
+    /// What `/query` may read: `full` (default) or `aggregate`, only the aggregate views
+    /// that withhold cells under `MIN_GROUP_SIZE` accounts (see `crate::query::scope`).
+    #[serde(default)]
+    pub query_scope: crate::query::scope::QueryScope,
 }
 
 impl Default for HttpConfig {
@@ -58,6 +63,7 @@ impl Default for HttpConfig {
             trusted_cidrs: default_trusted_cidrs(),
             max_concurrent_queries: default_max_concurrent_queries(),
             max_live_connections: default_max_live_connections(),
+            query_scope: crate::query::scope::QueryScope::default(),
         }
     }
 }

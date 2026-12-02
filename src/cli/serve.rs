@@ -49,6 +49,7 @@ pub struct Args {
 /// credentials (`postgres.api_url`) when they are configured.
 pub async fn run(args: Args) -> Result<()> {
     let mut config = Config::load(&args.config)?;
+    tidx::query::scope::set(config.http.query_scope)?;
     // Overrides let serve share a config file and host with tidx sync,
     // which binds the configured ports.
     if let Some(port) = args.port {
