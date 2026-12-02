@@ -13,7 +13,10 @@
 //!   leaves OpenBao: neither tidx, a database dump, a backup nor the archive can turn a token
 //!   back into an address;
 //! - tidx serve turns tokens back into addresses only for a request carrying that org's access
-//!   token, which it uses as its OpenBao login (see [`Transit::login_with`]);
+//!   token: it trades the token at the issuer's internal key-service exchange for a one-minute
+//!   token OpenBao accepts for that org and chain, and logs in with it (see
+//!   [`key_service_token`] and [`Transit::login_with`]). Callers' own tokens never carry
+//!   OpenBao's audience, so no token a client holds logs in to OpenBao;
 //! - deleting an org's key in OpenBao makes its tokens irreversible everywhere.
 //!
 //! The full-zone copy (`public`) keeps plaintext addresses: no API role can read it.
@@ -58,7 +61,11 @@ pub struct SealConfig {
     /// The projected service-account token (default `/var/run/secrets/openbao/token`).
     #[serde(default = "default_jwt_path")]
     pub writer_jwt_path: String,
-    /// The JWT auth mount that accepts callers' org access tokens.
+    /// The issuer's internal key-service exchange (`POST`, `Authorization: Bearer <caller token>`),
+    /// which answers with a one-minute token for the reader login, for the caller's org and this
+    /// chain only.
+    pub key_token_url: String,
+    /// The JWT auth mount that accepts key-service tokens.
     pub reader_auth_mount: String,
     /// The role it logs them in as (policy: HMAC and decrypt on the token's org key).
     pub reader_auth_role: String,
@@ -313,6 +320,26 @@ impl Transit {
     }
 }
 
+/// Trades a caller's org access token for a key-service token at `url`: the only token the
+/// reader login accepts.
+pub async fn key_service_token(http: &reqwest::Client, url: &str, caller: &str) -> Result<String> {
+    let response = http
+        .post(url)
+        .bearer_auth(caller)
+        .send()
+        .await
+        .context("key-service exchange")?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("key-service exchange: {status}");
+    }
+    let body: Value = response.json().await.context("key-service exchange")?;
+    body["access_token"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("key-service exchange: no access_token"))
+}
+
 async fn login(
     http: &reqwest::Client,
     addr: &str,
@@ -541,6 +568,42 @@ mod tests {
         assert_eq!(token_of(&hmac), [7u8; 20]);
     }
 
+    /// The reader trades the caller's token, as a bearer credential, for the key-service token,
+    /// and refuses anything but a successful answer that holds one.
+    #[tokio::test]
+    async fn trades_the_caller_token_at_the_key_service() {
+        use axum::{Json, Router, http::HeaderMap, http::StatusCode, routing::post};
+        let app = Router::new().route(
+            "/v1/token/key-service",
+            post(|headers: HeaderMap| async move {
+                match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                    Some("Bearer caller") => (
+                        StatusCode::OK,
+                        Json(json!({ "access_token": "for-openbao", "expires_in": 60 })),
+                    ),
+                    Some("Bearer empty") => (StatusCode::OK, Json(json!({}))),
+                    _ => (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "error": "invalid_token" })),
+                    ),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/token/key-service",
+            listener.local_addr().unwrap()
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        assert_eq!(
+            key_service_token(&http, &url, "caller").await.unwrap(),
+            "for-openbao"
+        );
+        assert!(key_service_token(&http, &url, "other").await.is_err());
+        assert!(key_service_token(&http, &url, "empty").await.is_err());
+    }
+
     #[test]
     fn parses_config_with_defaults() {
         let config: SealConfig = toml::from_str(
@@ -548,6 +611,7 @@ mod tests {
             transit_addr = "https://bao:8200"
             writer_auth_mount = "jwt-prd"
             writer_auth_role = "w"
+            key_token_url = "https://exchange.internal/v1/token/key-service"
             reader_auth_mount = "jwt-tidx-tenant"
             reader_auth_role = "r"
             "#,
@@ -623,9 +687,9 @@ mod tests {
     }
 
     /// The OpenBao side of the reader contract, against a dev OpenBao: a JWT auth mount that
-    /// accepts org access tokens (second audience `openbao:tidx`, org audience glob, `org` claim
+    /// accepts only key-service tokens (audience `openbao:tidx`, bound to this chain, `org` claim
     /// mapped), and a templated policy giving each login HMAC and decrypt on its own org's key
-    /// only.
+    /// only. A caller's own org access token never logs in.
     #[tokio::test]
     async fn an_org_token_unlocks_only_its_own_org_key() {
         use p256::{
@@ -699,8 +763,7 @@ mod tests {
                 "role_type": "jwt",
                 "user_claim": "tenant",
                 "bound_audiences": ["openbao:tidx"],
-                "bound_claims_type": "glob",
-                "bound_claims": { "aud": format!("tidx:{chain}:org:*") },
+                "bound_claims": { "chain": chain.to_string() },
                 "claim_mappings": { "org": "org" },
                 "token_policies": [format!("{mount}-reader")],
                 "token_no_default_policy": true,
@@ -720,12 +783,12 @@ mod tests {
         let sealed_one = sealer.seal(1, &mut one, &mut [], &mut []).await.unwrap();
         let sealed_two = sealer.seal(2, &mut two, &mut [], &mut []).await.unwrap();
 
-        let token = |org: &str, aud: Value, sub: &str| {
+        let token = |org: &str, aud: Value, sub: &str, chain: u64| {
             let b64 =
                 |v: &Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
             let now = chrono::Utc::now().timestamp();
             let header = json!({ "typ": "at+jwt", "alg": "ES256", "kid": "k1" });
-            let claims = json!({ "iss": "https://api.example", "sub": sub, "tenant": format!("{chain}:{org}:{sub}"), "aud": aud, "org": org,
+            let claims = json!({ "iss": "https://api.example", "sub": sub, "tenant": format!("{chain}:{org}:{sub}"), "chain": chain.to_string(), "aud": aud, "org": org,
                 "iat": now, "nbf": now, "exp": now + 300 });
             let input = format!("{}.{}", b64(&header), b64(&claims));
             let sig: Signature = key.sign(input.as_bytes());
@@ -734,14 +797,13 @@ mod tests {
                 base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig.to_bytes())
             )
         };
-        let both = |org: u64| json!([format!("tidx:{chain}:org:{org}"), "openbao:tidx"]);
         let (reader, _) = Transit::login_with(
             http.clone(),
             &addr,
             "tidx-org-keys",
             &mount,
             "reader",
-            &token("1", both(1), "key_a"),
+            &token("1", json!("openbao:tidx"), "key_a", chain),
         )
         .await
         .unwrap();
@@ -773,7 +835,8 @@ mod tests {
                 .await
                 .is_err()
         );
-        // A token without the OpenBao audience, or for another chain, cannot log in.
+        // A caller's own org token (no OpenBao audience), or a key-service token for another
+        // chain, cannot log in.
         let only_org = json!(format!("tidx:{chain}:org:1"));
         assert!(
             Transit::login_with(
@@ -782,12 +845,11 @@ mod tests {
                 "tidx-org-keys",
                 &mount,
                 "reader",
-                &token("1", only_org, "key_a")
+                &token("1", only_org, "key_a", chain)
             )
             .await
             .is_err()
         );
-        let other_chain = json!([format!("tidx:{}:org:1", chain + 1), "openbao:tidx"]);
         assert!(
             Transit::login_with(
                 http.clone(),
@@ -795,7 +857,7 @@ mod tests {
                 "tidx-org-keys",
                 &mount,
                 "reader",
-                &token("1", other_chain, "key_b")
+                &token("1", json!("openbao:tidx"), "key_b", chain + 1)
             )
             .await
             .is_err()

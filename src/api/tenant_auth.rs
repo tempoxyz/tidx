@@ -369,7 +369,8 @@ impl TenantSeal {
         format!("{}org-{org}", self.prefix)
     }
 
-    /// An OpenBao client logged in with the caller's `token`, reused while its login lasts.
+    /// An OpenBao client logged in for the caller's `token` (through a key-service token, see
+    /// [`crate::sync::org_seal::key_service_token`]), reused while its login lasts.
     async fn reader(
         &self,
         token: &str,
@@ -385,13 +386,16 @@ impl TenantSeal {
         {
             return Ok(client.clone());
         }
+        let key_token =
+            crate::sync::org_seal::key_service_token(&self.http, &self.config.key_token_url, token)
+                .await?;
         let (client, lease) = crate::sync::org_seal::Transit::login_with(
             self.http.clone(),
             &self.config.transit_addr,
             &self.config.transit_mount,
             &self.config.reader_auth_mount,
             &self.config.reader_auth_role,
-            token,
+            &key_token,
         )
         .await?;
         let client = std::sync::Arc::new(client);

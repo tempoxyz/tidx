@@ -1301,12 +1301,13 @@ transit_addr = "https://openbao:8200"
 transit_mount = "tidx-org-keys"            # one key per org: <key_prefix>org-<n>
 writer_auth_mount = "kubernetes"           # tidx sync's login: create keys, HMAC, encrypt (no decrypt)
 writer_auth_role = "tidx-<chain>-writer"
-reader_auth_mount = "jwt-tidx-tenant"      # callers' org access tokens log in here
+key_token_url = "https://<issuer>/v1/token/key-service"  # internal: caller token -> 60s OpenBao token
+reader_auth_mount = "jwt-tidx-tenant"      # key-service tokens log in here
 reader_auth_role = "tidx-<chain>"          # policy: HMAC and decrypt on the token's org key only
 ```
 
 - **Writing:** tokens are the first 20 bytes of HMAC-SHA256 at key version 1, so they keep an address's shape and never change. Equal addresses match within an org, and differ between orgs. The full-zone copy (`public`) is unchanged and has no API role.
-- **Reading:** a tenant query (`[http.tenant_auth]`) logs in to OpenBao with the caller's own access token. Address literals in its SQL (`'0x'` + 40 hex, or a 32-byte word holding one) become the org's tokens. Tokens in the result become addresses again from the org's book, decrypted with that login.
+- **Reading:** a tenant query (`[http.tenant_auth]`) trades the caller's access token at the issuer's internal key-service exchange for a one-minute token OpenBao accepts for that org and chain, and logs in with it. Callers' own tokens never carry OpenBao's audience: OpenBao checks no DPoP proof, so a token a client holds must not log in there. Address literals in its SQL (`'0x'` + 40 hex, or a 32-byte word holding one) become the org's tokens. Tokens in the result become addresses again from the org's book, decrypted with that login.
 - **What the sync role can do:** create keys, HMAC and encrypt, never decrypt. A database dump, a backup or the archive holds only tokens. Deleting an org's key makes its tokens irreversible.
 - **Which slots are sealed:** see `src/address_rules.rs`. Contract addresses, the zero address and `keep` addresses are left as they are.
 
