@@ -1,4 +1,5 @@
 mod address_balances;
+mod aggregates;
 mod base;
 mod catalog;
 mod dex;
@@ -8,6 +9,7 @@ mod token_supply;
 mod token_transfer_stats;
 mod token_transfers;
 
+pub use aggregates::MIN_GROUP_SIZE;
 pub use catalog::{BackfillPolicy, BlockScopedTable, ClickHouseObject, ClickHouseObjectKind};
 
 pub fn base_objects() -> &'static [ClickHouseObject] {
@@ -40,6 +42,12 @@ pub fn derived_objects() -> impl DoubleEndedIterator<Item = &'static ClickHouseO
         .chain(token_transfer_stats::OBJECTS.iter())
         .chain(address_balances::OBJECTS.iter())
         .chain(dex::OBJECTS.iter())
+        .chain(aggregates::OBJECTS.iter())
+}
+
+/// The aggregate-only views, the one surface of an aggregate-scope server.
+pub fn aggregate_names() -> impl Iterator<Item = &'static str> {
+    aggregates::names()
 }
 
 /// Tables and views that the public `/query` HTTP surface may reference.

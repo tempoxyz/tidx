@@ -102,6 +102,7 @@ pub(crate) fn shutdown_channel() -> tokio::sync::broadcast::Sender<()> {
 
 async fn run_with_role(args: Args, role: Role) -> Result<()> {
     let config = Config::load(&args.config)?;
+    tidx::query::scope::set(config.http.query_scope)?;
 
     info!(chains = config.chains.len(), ?role, "Loaded config");
 

@@ -302,11 +302,14 @@ fn build_router(state: AppState, mode: ApiMode) -> Router<()> {
         );
     }
 
+    // An aggregate-scope server never creates views: a view over row tables would widen it.
+    let read_only_views = mode == ApiMode::Serve
+        || crate::query::scope::current() == crate::query::scope::QueryScope::Aggregate;
     router = match mode {
-        ApiMode::Serve => router
+        _ if read_only_views => router
             .route("/views", get(views::list_views))
             .route("/views/{name}", get(views::get_view)),
-        ApiMode::Full | ApiMode::Sync => router
+        ApiMode::Full | ApiMode::Sync | ApiMode::Serve => router
             .route("/views", get(views::list_views).post(views::create_view))
             .route(
                 "/views/{name}",
