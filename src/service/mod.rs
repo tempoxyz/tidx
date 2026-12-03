@@ -464,6 +464,7 @@ pub async fn execute_query_tiered(
             Ok(crate::query::reject_clickhouse_backslash_identifiers(sql).is_ok())
         })
         .await?;
+    let request_start = Instant::now();
     let crate::db::tiered::PruneBoundary {
         boundary,
         boundary_ts,
@@ -482,6 +483,9 @@ pub async fn execute_query_tiered(
     {
         Some(result) => Ok(result),
         None => {
+            // The split attempt may have run statements before declining:
+            // the fallback gets only what is left of the request's timeout.
+            let options = &remaining_options(options, request_start.elapsed())?;
             let hot = crate::query::hot_window_confinement(sql, boundary, boundary_ts);
             let hot_on_pg = match &hot {
                 Some(hw) => clickhouse.is_none() || !hot_query_prefers_clickhouse(hw, tip),
@@ -600,7 +604,21 @@ pub async fn execute_query_tiered(
     }
 }
 
+/// `options` with only what is left of its timeout after `elapsed`, or the
+/// timeout error once nothing is left.
+fn remaining_options(options: &QueryOptions, elapsed: std::time::Duration) -> Result<QueryOptions> {
+    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    match options.timeout_ms.saturating_sub(elapsed_ms) {
+        0 => Err(PostgresQueryFailure::Timeout.into()),
+        timeout_ms => Ok(QueryOptions {
+            timeout_ms,
+            limit: options.limit,
+        }),
+    }
+}
+
 /// Attempt the tiered fast path. `Ok(None)` = ineligible, use the FDW path.
+/// It may decline after running one or both arms.
 async fn try_execute_tiered_split(
     pool: &Pool,
     clickhouse: Option<&crate::clickhouse::ClickHouseEngine>,
@@ -1959,6 +1977,25 @@ mod tests {
     // ========================================================================
     // Query Options Tests
     // ========================================================================
+
+    #[test]
+    fn test_remaining_options_leaves_only_the_unspent_timeout() {
+        use std::time::Duration;
+        let options = QueryOptions {
+            timeout_ms: 30_000,
+            limit: 7,
+        };
+        let left = remaining_options(&options, Duration::from_millis(29_250)).unwrap();
+        assert_eq!((left.timeout_ms, left.limit), (750, 7));
+        let left = remaining_options(&options, Duration::ZERO).unwrap();
+        assert_eq!(left.timeout_ms, 30_000);
+        for spent in [30, 45] {
+            let err = remaining_options(&options, Duration::from_secs(spent))
+                .err()
+                .expect("timeout spent");
+            assert_eq!(err.to_string(), "Query timeout");
+        }
+    }
 
     #[test]
     fn test_query_options_default() {
