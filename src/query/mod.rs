@@ -417,6 +417,28 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                     {
                         self.convert_to_timestamp(expr);
                     }
+                    // The function form of a cast names its target type in a
+                    // string argument.
+                    if [
+                        "cast",
+                        "accuratecast",
+                        "accuratecastornull",
+                        "accuratecastordefault",
+                    ]
+                    .contains(&name.as_str())
+                        && let FunctionArguments::List(list) = &function.args
+                        && let [
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(value)),
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(target))),
+                            ..,
+                        ] = list.args.as_slice()
+                        && let Value::SingleQuotedString(target) = &target.value
+                    {
+                        let target = target.to_ascii_lowercase();
+                        if target.contains("date") || target.contains("time") {
+                            self.convert_to_timestamp(value);
+                        }
+                    }
                     if [
                         "equals",
                         "notequals",
@@ -1263,6 +1285,14 @@ mod tests {
                 format!(
                     "SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM (SELECT concat({utc}, '') AS since) d)"
                 ),
+            ),
+            (
+                format!("SELECT accurateCast(concat({ts}, ''), 'DateTime64(3)')"),
+                format!("SELECT accurateCast(concat({utc}, ''), 'DateTime64(3)')"),
+            ),
+            (
+                format!("SELECT accurateCastOrNull(concat({ts}, ''), 'String')"),
+                format!("SELECT accurateCastOrNull(concat({ts}, ''), 'String')"),
             ),
             (
                 format!("SELECT lower({ts}) AS h FROM blocks WHERE lower(hash) = h"),
