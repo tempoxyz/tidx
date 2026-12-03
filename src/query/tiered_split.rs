@@ -1322,7 +1322,7 @@ fn hot_lower_bound(
             list,
             negated: false,
         } => {
-            if !column_parts(unwrap_nested(expr)).is_some_and(|(_, name)| name == cols.block)
+            if column_parts(unwrap_nested(expr)).is_none_or(|(_, name)| name != cols.block)
                 || list.is_empty()
             {
                 return None;
