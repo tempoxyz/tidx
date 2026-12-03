@@ -2231,6 +2231,49 @@ async fn test_sink_token_balances_handles_amount_above_int256_max() {
 
 #[tokio::test]
 #[serial(clickhouse)]
+async fn test_sink_token_supply_handles_amount_above_int256_max() {
+    let Some((sink, ch)) = setup_sink().await else {
+        return;
+    };
+
+    let zero = "0x0000000000000000000000000000000000000000";
+    let alice = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    // 2^255 + 100 minted, then 2^255 + 40 burned.
+    let mint_hex = "8000000000000000000000000000000000000000000000000000000000000064";
+    let burn_hex = "8000000000000000000000000000000000000000000000000000000000000028";
+    let supply = || async {
+        ch.query("SELECT toString(supply) FROM token_supply")
+            .await
+            .expect("token_supply query failed")
+            .trim()
+            .to_string()
+    };
+
+    sink.write_logs(&[make_transfer_log_u256(1, 0, zero, alice, mint_hex)])
+        .await
+        .expect("write_logs failed");
+    assert_eq!(
+        supply().await,
+        "57896044618658097711785492504343953926634992332820282019728792003956564820068"
+    );
+
+    sink.write_logs(&[make_transfer_log_u256(2, 0, alice, zero, burn_hex)])
+        .await
+        .expect("write_logs failed");
+    assert_eq!(supply().await, "60");
+
+    let supply_type = ch
+        .query(&format!(
+            "SELECT type FROM system.columns WHERE database = '{SINK_DB}' \
+             AND table = 'token_supply' AND name = 'supply'"
+        ))
+        .await
+        .expect("column type query failed");
+    assert_eq!(supply_type.trim(), "UInt256");
+}
+
+#[tokio::test]
+#[serial(clickhouse)]
 async fn test_post_derived_migrations_repair_legacy_signed_holder_deltas() {
     let ch = TestClickHouse::new(SINK_DB).expect("Failed to create CH client");
     if ch.wait_for_ready().await.is_err() {
