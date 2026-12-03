@@ -64,6 +64,9 @@ static TS_LITERAL_RE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+/// DateTime64 columns of the ClickHouse schema.
+const CLICKHOUSE_TIMESTAMP_COLUMNS: &[&str] = &["block_timestamp", "timestamp"];
+
 /// String functions whose literal arguments are text, never timestamps.
 const CLICKHOUSE_TEXT_FUNCTIONS: &[&str] = &[
     "length",
@@ -152,6 +155,9 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         .flat_map(|sig| sig.params)
         .filter(|param| param.ty == AbiType::String)
         .filter_map(|param| param.name.map(|name| name.to_ascii_lowercase()))
+        // A table's DateTime64 columns keep the rewrite even when a string
+        // parameter shares their name.
+        .filter(|name| !CLICKHOUSE_TIMESTAMP_COLUMNS.contains(&name.as_str()))
         .collect();
 
     fn literal_span(expr: &Expr) -> Option<Span> {
@@ -874,6 +880,15 @@ mod tests {
                 "{predicate}"
             );
         }
+    }
+
+    #[test]
+    fn timestamp_literals_on_timestamp_columns_ignore_string_params() {
+        let sql = "SELECT b.num FROM blocks b WHERE b.timestamp > '2026-07-09T05:30:42+02:00'                    AND max(timestamp) > '2026-07-09T05:30:42+02:00'";
+        assert_eq!(
+            convert_timestamp_literals_clickhouse(sql, &["Note(string timestamp)"]),
+            sql.replace("'2026-07-09T05:30:42+02:00'", "'2026-07-09 03:30:42'")
+        );
     }
 
     #[test]
