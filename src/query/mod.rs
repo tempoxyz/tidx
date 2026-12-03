@@ -191,7 +191,8 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         alias_refs: Vec<(String, String)>,
         projected: HashSet<*const SetExpr>,
         /// CTEs in scope, innermost last.
-        ctes: Vec<HashMap<String, Arc<Query>>>,
+        /// Each with the scope depth it is defined at.
+        ctes: Vec<HashMap<String, (Arc<Query>, usize)>>,
         /// Every CTE copy stays allocated, so no address in projected is
         /// reused.
         retained: Vec<Arc<Query>>,
@@ -277,11 +278,12 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         /// case-sensitively.
         fn push_ctes(&mut self, query: &Query) {
             let mut scope = HashMap::new();
+            let level = self.ctes.len();
             if let Some(with) = &query.with {
                 for cte in &with.cte_tables {
                     let body = Arc::new((*cte.query).clone());
                     self.retained.push(Arc::clone(&body));
-                    scope.insert(cte.alias.name.value.clone(), body);
+                    scope.insert(cte.alias.name.value.clone(), (body, level));
                 }
             }
             self.ctes.push(scope);
@@ -294,7 +296,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
             factor: &'q TableFactor,
             wildcard: bool,
             qualifiers: &HashSet<String>,
-        ) -> (Option<&'q Query>, Option<Arc<Query>>) {
+        ) -> (Option<&'q Query>, Option<(Arc<Query>, usize)>) {
             let selected = |qualifier: Option<&String>| {
                 wildcard || qualifier.is_some_and(|q| qualifiers.contains(q))
             };
@@ -321,7 +323,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
             }
         }
 
-        fn cte(&self, name: &str) -> Option<Arc<Query>> {
+        fn cte(&self, name: &str) -> Option<(Arc<Query>, usize)> {
             self.ctes
                 .iter()
                 .rev()
@@ -375,7 +377,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                     // CTEs it reads from.
                     if wildcard || !qualifiers.is_empty() {
                         let mut derived: Vec<&Query> = Vec::new();
-                        let mut ctes: Vec<Arc<Query>> = Vec::new();
+                        let mut ctes: Vec<(Arc<Query>, usize)> = Vec::new();
                         for table in &select.from {
                             // The sources whose columns this FROM item returns.
                             let mut sources =
@@ -405,8 +407,11 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                         for query in derived {
                             self.convert_query(query);
                         }
-                        for query in ctes {
+                        // A CTE reads the names in scope where it is defined.
+                        for (query, level) in ctes {
+                            let inner = self.ctes.split_off((level + 1).min(self.ctes.len()));
                             self.convert_query(&query);
+                            self.ctes.extend(inner);
                         }
                     }
                 }
@@ -428,6 +433,8 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                     self.converted.push(span);
                 }
                 match inner {
+                    // A scalar subquery's result is its SELECT list.
+                    Expr::Subquery(query) => self.convert_query(query),
                     Expr::Identifier(ident) => {
                         self.converted_names
                             .insert(ident.value.to_ascii_lowercase());
@@ -1549,6 +1556,22 @@ mod tests {
                 ),
                 format!(
                     "SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM (SELECT concat({utc}, '') AS since) a LEFT SEMI JOIN (SELECT concat({ts}, '') AS k) b ON lower(a.since) = lower(b.k))"
+                ),
+            ),
+            (
+                format!(
+                    "WITH c AS (SELECT concat({ts}, '') AS since) SELECT toDateTime64((SELECT * FROM c), 3)"
+                ),
+                format!(
+                    "WITH c AS (SELECT concat({utc}, '') AS since) SELECT toDateTime64((SELECT * FROM c), 3)"
+                ),
+            ),
+            (
+                format!(
+                    "WITH d AS (SELECT concat({ts}, '') AS since), c AS (SELECT * FROM d) SELECT num FROM blocks WHERE timestamp >= (WITH d AS (SELECT concat({ts}, '') AS label) SELECT * FROM c)"
+                ),
+                format!(
+                    "WITH d AS (SELECT concat({utc}, '') AS since), c AS (SELECT * FROM d) SELECT num FROM blocks WHERE timestamp >= (WITH d AS (SELECT concat({ts}, '') AS label) SELECT * FROM c)"
                 ),
             ),
             (
