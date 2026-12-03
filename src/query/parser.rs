@@ -1128,7 +1128,10 @@ fn extract_raw_predicate(expr: &Expr, predicates: &mut Vec<String>, qualifier: O
             for item in list {
                 if let Expr::Value(v) = item {
                     match &v.value {
-                        Value::SingleQuotedString(s) => values.push(format!("'{s}'")),
+                        Value::SingleQuotedString(s) => match pushdown_string_literal(s) {
+                            Some(literal) => values.push(literal),
+                            None => return,
+                        },
                         Value::Number(n, _) => values.push(n.clone()),
                         _ => return,
                     }
@@ -1201,10 +1204,22 @@ fn qualify_raw_column(column: &str, qualifier: Option<&str>) -> String {
     )
 }
 
+/// Quote a parsed string value for a pushed-down predicate. The parser has
+/// already decoded doubled quotes, so they are doubled again. Values with a
+/// backslash are not pushed down: ClickHouse reads a backslash in a string
+/// literal as an escape and PostgreSQL does not, so no single spelling means
+/// the same value on every engine. The caller's own predicate still applies.
+fn pushdown_string_literal(s: &str) -> Option<String> {
+    if s.contains('\\') {
+        return None;
+    }
+    Some(format!("'{}'", s.replace('\'', "''")))
+}
+
 fn expr_to_sql_literal(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Value(v) => match &v.value {
-            Value::SingleQuotedString(s) => Some(format!("'{s}'")),
+            Value::SingleQuotedString(s) => pushdown_string_literal(s),
             Value::Number(n, _) => Some(n.clone()),
             _ => None,
         },
@@ -1444,7 +1459,9 @@ impl AbiType {
         let col = format!("topic{}", topic_idx.saturating_sub(1));
         match self {
             AbiType::Address => format!("abi_address({col})"),
-            AbiType::Uint(_) | AbiType::Int(_) => format!("abi_uint({col})"),
+            AbiType::Uint(_) => format!("abi_uint({col})"),
+            // intN is sign-extended to the full 32-byte word
+            AbiType::Int(_) => format!("abi_int({col})"),
             AbiType::Bool => format!("abi_bool({col})"),
             // bytesN is left-aligned in its 32-byte word
             AbiType::Bytes(Some(n)) if *n < 32 => format!("substring({col} FROM 1 FOR {n})"),
@@ -1487,8 +1504,12 @@ impl AbiType {
             // Address: last 20 bytes = last 40 hex chars, add 0x prefix
             AbiType::Address => format!("concat('0x', lower(substring({col}, 27)))"),
             // Uint: unhex the full 64 chars, reverse for big-endian, reinterpret
-            AbiType::Uint(_) | AbiType::Int(_) => {
+            AbiType::Uint(_) => {
                 format!("reinterpretAsUInt256(reverse(unhex(substring({col}, 3))))")
+            }
+            // Int: same word read as two's complement
+            AbiType::Int(_) => {
+                format!("reinterpretAsInt256(reverse(unhex(substring({col}, 3))))")
             }
             // Bool: check last byte (last 2 hex chars)
             AbiType::Bool => format!("unhex(substring({col}, 67, 2)) != unhex('00')"),
@@ -1562,8 +1583,11 @@ impl AbiType {
         match self {
             // Address: last 20 bytes = last 40 hex chars, keep 0x-text form
             AbiType::Address => format!("'0x' || lower(substring({col} FROM 27))"),
-            AbiType::Uint(_) | AbiType::Int(_) => {
+            AbiType::Uint(_) => {
                 format!("abi_uint(decode(substring({col} FROM 3), 'hex'))")
+            }
+            AbiType::Int(_) => {
+                format!("abi_int(decode(substring({col} FROM 3), 'hex'))")
             }
             AbiType::Bool => format!("abi_bool(decode(substring({col} FROM 3), 'hex'))"),
             // bytesN: '0x' plus the left-aligned first N bytes (2N hex chars)
@@ -2258,6 +2282,28 @@ mod tests {
     }
 
     #[test]
+    fn test_indexed_signed_int_uses_signed_decoder() {
+        let sig = EventSignature::parse("TickSet(int24 indexed tick, int24 delta)").unwrap();
+        assert!(
+            sig.to_cte_sql_postgres()
+                .contains(r#"abi_int(topic1) AS "tick""#)
+        );
+        assert!(
+            sig.to_cte_sql_clickhouse()
+                .contains(r#"reinterpretAsInt256(reverse(unhex(substring(topic1, 3)))) AS "tick""#)
+        );
+        assert!(
+            sig.to_cte_sql_tiered()
+                .contains(r#"abi_int(decode(substring(topic1 FROM 3), 'hex')) AS "tick""#)
+        );
+        let sig = EventSignature::parse("Mint(uint24 indexed id)").unwrap();
+        assert!(
+            sig.to_cte_sql_postgres()
+                .contains(r#"abi_uint(topic1) AS "id""#)
+        );
+    }
+
+    #[test]
     fn test_static_fixed_array_advances_data_offset_by_its_words() {
         let sig = EventSignature::parse("E(uint256[2] items, uint256 amount)").unwrap();
         assert!(
@@ -2492,6 +2538,37 @@ mod tests {
             ),
             vec!["block_num <= 200"]
         );
+    }
+
+    #[test]
+    fn test_raw_pushdown_requotes_string_literals() {
+        assert_eq!(
+            extract_raw_column_predicates(
+                "SELECT * FROM Deposited WHERE address > ''' OR address > '''"
+            ),
+            vec!["address > ''' OR address > '''"]
+        );
+        assert_eq!(
+            extract_raw_column_predicates(
+                "SELECT * FROM Deposited WHERE address = 'a''b' AND tx_hash IN ('c''d', 'e')"
+            ),
+            vec!["address = 'a''b'", "tx_hash IN ('c''d', 'e')"]
+        );
+        // A backslash is an escape on ClickHouse only, so it is not pushed down.
+        for query in [
+            r"SELECT * FROM Deposited WHERE address = 'a\b'",
+            r"SELECT * FROM Deposited WHERE address IN ('a', 'b\')",
+        ] {
+            assert!(extract_raw_column_predicates(query).is_empty(), "{query}");
+        }
+
+        let rewritten = apply_event_signature_ctes_postgres(
+            "SELECT block_num FROM Memo WHERE address = 'a''b'",
+            &["Memo()"],
+        )
+        .unwrap();
+        assert!(rewritten.contains("AND address = 'a''b'"), "{rewritten}");
+        super::super::validator::validate_query(&rewritten).unwrap();
     }
 
     #[test]
