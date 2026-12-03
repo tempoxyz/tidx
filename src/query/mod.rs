@@ -254,7 +254,18 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                             | SelectItem::ExprWithAlias { expr, .. } => {
                                 self.convert_to_timestamp(expr);
                             }
-                            _ => {}
+                            // A wildcard returns the derived tables' columns.
+                            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
+                                for table in &select.from {
+                                    let factors = std::iter::once(&table.relation)
+                                        .chain(table.joins.iter().map(|join| &join.relation));
+                                    for factor in factors {
+                                        if let TableFactor::Derived { subquery, .. } = factor {
+                                            self.convert_projection(&subquery.body);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1243,6 +1254,14 @@ mod tests {
                 ),
                 format!(
                     "SELECT num FROM blocks WHERE lower(hash) BETWEEN lower({ts}) AND lower({ts})"
+                ),
+            ),
+            (
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM (SELECT concat({ts}, '') AS since) d)"
+                ),
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM (SELECT concat({utc}, '') AS since) d)"
                 ),
             ),
             (
