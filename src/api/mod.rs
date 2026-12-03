@@ -825,22 +825,22 @@ async fn handle_query_live(
                             }
                         }
                         let Some(query) = &block_query else { continue };
-                        if tokio::time::Instant::now() >= max_deadline {
-                            yield Ok(SseEvent::default()
-                                .event("error")
-                                .json_data(serde_json::json!({ "ok": false, "error": "Stream duration limit reached" }))
-                                .unwrap());
-                            return;
-                        }
-                        let block_query_run = execute_live_block_query(&permits, &pool, query, block_num as i64, &options);
-                        match tag.clone().scope(block_query_run).await {
-                            Ok(result) => {
+                        let block_query_run = tag.clone().scope(execute_live_block_query(&permits, &pool, query, block_num as i64, &options));
+                        match tokio::time::timeout_at(max_deadline, block_query_run).await {
+                            Err(_) => {
+                                yield Ok(SseEvent::default()
+                                    .event("error")
+                                    .json_data(serde_json::json!({ "ok": false, "error": "Stream duration limit reached" }))
+                                    .unwrap());
+                                return;
+                            }
+                            Ok(Ok(result)) => {
                                 yield Ok(SseEvent::default()
                                     .event("result")
                                     .json_data(QueryResponse { result, ok: true })
                                     .unwrap());
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
                                 yield Ok(SseEvent::default()
                                     .event("error")
                                     .json_data(serde_json::json!({ "ok": false, "error": e.to_string() }))
