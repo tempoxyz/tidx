@@ -72,6 +72,8 @@ pub struct ClickHouseSink {
     replicated_database: bool,
     /// Serializes destructive repairs with derived-table backfills.
     maintenance_lock: Arc<Mutex<()>>,
+    /// Chain whose in-memory watermarks this sink's writes update.
+    chain_id: u64,
 }
 
 /// Canonical base-table rows read from a completed ClickHouse archive range.
@@ -179,7 +181,14 @@ impl ClickHouseSink {
             database: database.to_string(),
             replicated_database: false,
             maintenance_lock: Arc::new(Mutex::new(())),
+            chain_id: 0,
         })
+    }
+
+    /// Set the chain whose in-memory watermarks this sink's writes update.
+    pub fn with_chain_id(mut self, chain_id: u64) -> Self {
+        self.chain_id = chain_id;
+        self
     }
 
     /// Enable replicated schema DDL for self-hosted multi-replica clusters.
@@ -600,10 +609,15 @@ impl ClickHouseSink {
             .await?;
         metrics::record_sink_write_duration(self.name(), "blocks", start.elapsed());
         metrics::record_sink_write_rows(self.name(), "blocks", blocks.len() as u64);
-        metrics::update_sink_block_rate(self.name(), blocks.len() as u64);
-        metrics::increment_sink_row_count(self.name(), "blocks", blocks.len() as u64);
+        metrics::update_sink_block_rate(self.chain_id, self.name(), blocks.len() as u64);
+        metrics::increment_sink_row_count(
+            self.chain_id,
+            self.name(),
+            "blocks",
+            blocks.len() as u64,
+        );
         if let Some(max) = blocks.iter().map(|b| b.num).max() {
-            metrics::update_sink_watermark(self.name(), "blocks", max);
+            metrics::update_sink_watermark(self.chain_id, self.name(), "blocks", max);
         }
         Ok(())
     }
@@ -630,9 +644,9 @@ impl ClickHouseSink {
             .await?;
         metrics::record_sink_write_duration(self.name(), "txs", start.elapsed());
         metrics::record_sink_write_rows(self.name(), "txs", txs.len() as u64);
-        metrics::increment_sink_row_count(self.name(), "txs", txs.len() as u64);
+        metrics::increment_sink_row_count(self.chain_id, self.name(), "txs", txs.len() as u64);
         if let Some(max) = txs.iter().map(|t| t.block_num).max() {
-            metrics::update_sink_watermark(self.name(), "txs", max);
+            metrics::update_sink_watermark(self.chain_id, self.name(), "txs", max);
         }
         Ok(())
     }
@@ -659,9 +673,9 @@ impl ClickHouseSink {
             .await?;
         metrics::record_sink_write_duration(self.name(), "logs", start.elapsed());
         metrics::record_sink_write_rows(self.name(), "logs", logs.len() as u64);
-        metrics::increment_sink_row_count(self.name(), "logs", logs.len() as u64);
+        metrics::increment_sink_row_count(self.chain_id, self.name(), "logs", logs.len() as u64);
         if let Some(max) = logs.iter().map(|l| l.block_num).max() {
-            metrics::update_sink_watermark(self.name(), "logs", max);
+            metrics::update_sink_watermark(self.chain_id, self.name(), "logs", max);
         }
         Ok(())
     }
@@ -693,9 +707,14 @@ impl ClickHouseSink {
             .await?;
         metrics::record_sink_write_duration(self.name(), "receipts", start.elapsed());
         metrics::record_sink_write_rows(self.name(), "receipts", receipts.len() as u64);
-        metrics::increment_sink_row_count(self.name(), "receipts", receipts.len() as u64);
+        metrics::increment_sink_row_count(
+            self.chain_id,
+            self.name(),
+            "receipts",
+            receipts.len() as u64,
+        );
         if let Some(max) = receipts.iter().map(|r| r.block_num).max() {
-            metrics::update_sink_watermark(self.name(), "receipts", max);
+            metrics::update_sink_watermark(self.chain_id, self.name(), "receipts", max);
         }
         Ok(())
     }
