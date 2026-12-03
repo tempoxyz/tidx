@@ -817,13 +817,20 @@ async fn handle_query_live(
                         // The block number is a parameter, so the query is
                         // rewritten and validated once for the stream.
                         if block_query.is_none() {
-                            let prepared = async {
+                            let prepared = tokio::time::timeout_at(max_deadline, async {
                                 let filtered = inject_block_filter(&sql).map_err(|e| anyhow!(e))?;
                                 PostgresQuery::prepare(&filtered, &sigs, &options).await
-                            }.await;
+                            }).await;
                             match prepared {
-                                Ok(query) => block_query = Some(query),
-                                Err(e) => {
+                                Err(_) => {
+                                    yield Ok(SseEvent::default()
+                                        .event("error")
+                                        .json_data(serde_json::json!({ "ok": false, "error": "Stream duration limit reached" }))
+                                        .unwrap());
+                                    return;
+                                }
+                                Ok(Ok(query)) => block_query = Some(query),
+                                Ok(Err(e)) => {
                                     yield Ok(SseEvent::default()
                                         .event("error")
                                         .json_data(serde_json::json!({ "ok": false, "error": e.to_string() }))
