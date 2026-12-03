@@ -493,11 +493,14 @@ fn literal_safe(kind: ColKind, expr: &Expr, range: bool) -> bool {
     match kind {
         Num | NumText => numeric_literal(expr),
         Hex => !range && canonical_hex_literal(unwrap_nested(expr)),
+        // The hot arm rewrites '0x' + 40+ hex digits to bytea escape form
+        // (`convert_hex_literals_postgres`), which a text column never equals.
         Text => {
             !range
                 && matches!(
                     unwrap_nested(expr),
                     Expr::Value(v) if matches!(v.value, Value::SingleQuotedString(_))
+                        && !super::HEX_LITERAL_RE.is_match(&v.value.to_string())
                 )
         }
         Ts | Selector | Blocked => false,
@@ -1680,6 +1683,50 @@ mod tests {
         // Text equality is exact on both engines; ranges are collation-bound.
         assert!(plan("SELECT hash FROM txs WHERE value = '1000' LIMIT 1").is_some());
         assert!(plan("SELECT hash FROM txs WHERE value > '1000' LIMIT 1").is_none());
+    }
+
+    #[test]
+    fn rejects_hex_shaped_text_literals() {
+        // The hot arm rewrites these to bytea escape form; the cold arm
+        // compares the text as written.
+        let sig = ["Memo(address indexed sender, string note)"];
+        assert!(
+            plan_ev(
+                &format!("SELECT block_num FROM memo WHERE note = '{ADDR}' LIMIT 1"),
+                &sig
+            )
+            .is_none()
+        );
+        assert!(
+            plan_ev(
+                &format!("SELECT block_num FROM memo WHERE note IN ('a', '{HASH}') LIMIT 1"),
+                &sig
+            )
+            .is_none()
+        );
+        // Embedded in a longer value, the rendered '' quoting still matches.
+        assert!(
+            plan_ev(
+                &format!("SELECT block_num FROM memo WHERE note = 'a''{ADDR}''' LIMIT 1"),
+                &sig
+            )
+            .is_none()
+        );
+        // Other text, and hex literals on hex columns, still split.
+        assert!(
+            plan_ev(
+                &format!("SELECT block_num FROM memo WHERE note = 'id {ADDR}' LIMIT 1"),
+                &sig
+            )
+            .is_some()
+        );
+        assert!(
+            plan_ev(
+                &format!("SELECT block_num FROM memo WHERE sender = '{ADDR}' LIMIT 1"),
+                &sig
+            )
+            .is_some()
+        );
     }
 
     #[test]
