@@ -217,12 +217,12 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
             if self.is_text_column(left) {
                 self.keep(right);
             } else if !Self::is_text_function(left) {
-                self.convert_to_timestamp(right);
+                self.convert_compared(right);
             }
             if self.is_text_column(right) {
                 self.keep(left);
             } else if !Self::is_text_function(right) {
-                self.convert_to_timestamp(left);
+                self.convert_compared(left);
             }
         }
 
@@ -235,6 +235,38 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         /// Every literal under an explicit timestamp conversion, or compared
         /// with something other than text, is rewritten, even one that
         /// reaches it through a string function.
+        /// A value compared with a timestamp. A subquery's result is the
+        /// value, so only its SELECT list is read as a timestamp.
+        fn convert_compared(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Subquery(query) => self.convert_projection(&query.body),
+                Expr::Nested(inner) => self.convert_compared(inner),
+                _ => self.convert_to_timestamp(expr),
+            }
+        }
+
+        fn convert_projection(&mut self, body: &SetExpr) {
+            match body {
+                SetExpr::Select(select) => {
+                    for item in &select.projection {
+                        match item {
+                            SelectItem::UnnamedExpr(expr)
+                            | SelectItem::ExprWithAlias { expr, .. } => {
+                                self.convert_to_timestamp(expr);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.convert_projection(left);
+                    self.convert_projection(right);
+                }
+                SetExpr::Query(query) => self.convert_projection(&query.body),
+                _ => {}
+            }
+        }
+
         fn convert_to_timestamp(&mut self, expr: &Expr) {
             let _ = sqlparser::ast::visit_expressions(expr, |inner| {
                 if let Some(span) = literal_span(inner) {
@@ -380,9 +412,14 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                         self.keep(low);
                         self.keep(high);
                     } else if !Self::is_text_function(expr) {
-                        self.convert_to_timestamp(low);
-                        self.convert_to_timestamp(high);
+                        self.convert_compared(low);
+                        self.convert_compared(high);
                     }
+                }
+                Expr::InSubquery { expr, subquery, .. }
+                    if !self.is_text_column(expr) && !Self::is_text_function(expr) =>
+                {
+                    self.convert_projection(&subquery.body);
                 }
                 Expr::InList { expr, list, .. } => {
                     let text_column = self.is_text_column(expr);
@@ -391,7 +428,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                         if text_column {
                             self.keep(item);
                         } else if !text_function {
-                            self.convert_to_timestamp(item);
+                            self.convert_compared(item);
                         }
                     }
                 }
@@ -1052,6 +1089,28 @@ mod tests {
             (
                 format!("SELECT num FROM blocks WHERE greater(timestamp, concat({ts}, ''))"),
                 format!("SELECT num FROM blocks WHERE greater(timestamp, concat({utc}, ''))"),
+            ),
+            (
+                format!("SELECT num FROM blocks WHERE timestamp IN (SELECT concat({ts}, ''))"),
+                format!("SELECT num FROM blocks WHERE timestamp IN (SELECT concat({utc}, ''))"),
+            ),
+            (
+                format!("SELECT num FROM blocks WHERE timestamp >= (SELECT concat({ts}, '') AS t)"),
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp >= (SELECT concat({utc}, '') AS t)"
+                ),
+            ),
+            (
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp IN (SELECT trim({ts}) UNION ALL SELECT lower({ts}))"
+                ),
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp IN (SELECT trim({utc}) UNION ALL SELECT lower({utc}))"
+                ),
+            ),
+            (
+                format!("SELECT num FROM blocks WHERE lower(hash) IN (SELECT lower({ts}))"),
+                format!("SELECT num FROM blocks WHERE lower(hash) IN (SELECT lower({ts}))"),
             ),
             (
                 format!("SELECT num FROM blocks WHERE equals(lower(hash), lower({ts}))"),
