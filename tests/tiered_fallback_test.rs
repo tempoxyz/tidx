@@ -194,6 +194,64 @@ fn malformed_abi_string_data() -> Vec<u8> {
     data
 }
 
+fn abi_string_data(s: &str) -> Vec<u8> {
+    let padded = s.len().div_ceil(32) * 32;
+    let mut data = vec![0; 64 + padded];
+    data[31] = 32; // offset to the dynamic string payload
+    data[56..64].copy_from_slice(&(s.len() as u64).to_be_bytes());
+    data[64..64 + s.len()].copy_from_slice(s.as_bytes());
+    data
+}
+
+/// A string parameter compared with a '0x…'-shaped literal must match on
+/// both tiers: the hot arm rewrites such literals to bytea escape form.
+#[tokio::test]
+#[serial(db)]
+async fn test_hex_shaped_string_filter_matches_both_tiers() {
+    let Some((ch, db, engine)) = setup_tiered_store().await else {
+        return;
+    };
+
+    let name = "0x385193793fe875cd9f2341409563932023fb4fab";
+    let signature = EventSignature::parse(STRING_EVENT).expect("event signature");
+    let logs: Vec<_> = [9, 15]
+        .into_iter()
+        .map(|n| {
+            let mut log = make_log(n, Utc::now(), Some(signature.topic0.to_vec()));
+            log.data = abi_string_data(name);
+            log
+        })
+        .collect();
+    let sink = ClickHouseSink::new(&ch.url, CH_DB, None, None).expect("CH sink");
+    sink.write_logs(&logs).await.expect("CH logs");
+    write_logs(&db.pool, &logs[1..]).await.expect("PG logs");
+
+    let sql = format!(
+        "SELECT block_num, name FROM TokenCreated WHERE name = '{name}' ORDER BY block_num DESC LIMIT 10"
+    );
+    let result = execute_query_tiered(
+        &db.pool,
+        Some(&engine),
+        CHAIN_ID,
+        &sql,
+        &[STRING_EVENT],
+        &QueryOptions {
+            timeout_ms: 10_000,
+            limit: 100,
+        },
+    )
+    .await
+    .expect("tiered query");
+
+    let nums: Vec<i64> = result
+        .rows
+        .iter()
+        .map(|r| r[0].as_i64().expect("block_num is an integer"))
+        .collect();
+    assert_eq!(nums, vec![15, 9]);
+    assert_eq!(result.rows[0][1].as_str(), Some(name));
+}
+
 /// A decoded event parameter named like a block column is not a block
 /// bound: the query must still read archived events.
 #[tokio::test]
