@@ -194,14 +194,32 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
             self.text_columns.contains(&name.value.to_ascii_lowercase())
         }
 
+        /// A call of a string function, whose result compares as text.
+        fn is_text_function(expr: &Expr) -> bool {
+            match expr {
+                Expr::Function(function) => function
+                    .name
+                    .0
+                    .last()
+                    .and_then(|part| part.as_ident())
+                    .is_some_and(|ident| {
+                        CLICKHOUSE_TEXT_FUNCTIONS
+                            .contains(&ident.value.to_ascii_lowercase().as_str())
+                    }),
+                Expr::Nested(inner) => Self::is_text_function(inner),
+                _ => false,
+            }
+        }
+
         fn keep(&mut self, expr: &Expr) {
             if let Some(span) = literal_span(expr) {
                 self.text.push(span);
             }
         }
 
-        /// Every literal under an explicit timestamp conversion is rewritten,
-        /// even one that reaches it through a string function.
+        /// Every literal under an explicit timestamp conversion, or compared
+        /// with something other than text, is rewritten, even one that
+        /// reaches it through a string function.
         fn convert_to_timestamp(&mut self, expr: &Expr) {
             let _ = sqlparser::ast::visit_expressions(expr, |inner| {
                 if let Some(span) = literal_span(inner) {
@@ -323,20 +341,35 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                 } => {
                     if self.is_text_column(left) {
                         self.keep(right);
+                    } else if !Self::is_text_function(left) {
+                        self.convert_to_timestamp(right);
                     }
                     if self.is_text_column(right) {
                         self.keep(left);
+                    } else if !Self::is_text_function(right) {
+                        self.convert_to_timestamp(left);
                     }
                 }
                 Expr::Between {
                     expr, low, high, ..
-                } if self.is_text_column(expr) => {
-                    self.keep(low);
-                    self.keep(high);
+                } => {
+                    if self.is_text_column(expr) {
+                        self.keep(low);
+                        self.keep(high);
+                    } else if !Self::is_text_function(expr) {
+                        self.convert_to_timestamp(low);
+                        self.convert_to_timestamp(high);
+                    }
                 }
-                Expr::InList { expr, list, .. } if self.is_text_column(expr) => {
+                Expr::InList { expr, list, .. } => {
+                    let text_column = self.is_text_column(expr);
+                    let text_function = Self::is_text_function(expr);
                     for item in list {
-                        self.keep(item);
+                        if text_column {
+                            self.keep(item);
+                        } else if !text_function {
+                            self.convert_to_timestamp(item);
+                        }
                     }
                 }
                 _ => {}
@@ -970,6 +1003,36 @@ mod tests {
             convert_timestamp_literals_clickhouse(&sql, &[]),
             sql.replace(ts, "'2026-07-09 03:30:42'")
         );
+    }
+
+    #[test]
+    fn timestamp_literals_in_string_expressions_compared_with_timestamps_are_rewritten() {
+        let ts = "'2026-07-09T05:30:42+02:00'";
+        let utc = "'2026-07-09 03:30:42'";
+        for (sql, expected) in [
+            (
+                format!("SELECT num FROM blocks WHERE timestamp >= concat({ts}, '')"),
+                format!("SELECT num FROM blocks WHERE timestamp >= concat({utc}, '')"),
+            ),
+            (
+                format!("SELECT num FROM blocks WHERE trim({ts}) < timestamp"),
+                format!("SELECT num FROM blocks WHERE trim({utc}) < timestamp"),
+            ),
+            (
+                format!("SELECT num FROM blocks WHERE timestamp BETWEEN lower({ts}) AND {ts}"),
+                format!("SELECT num FROM blocks WHERE timestamp BETWEEN lower({utc}) AND {utc}"),
+            ),
+            (
+                format!("SELECT num FROM blocks WHERE timestamp IN (concat({ts}, ''))"),
+                format!("SELECT num FROM blocks WHERE timestamp IN (concat({utc}, ''))"),
+            ),
+            (
+                format!("SELECT num FROM blocks WHERE lower(hash) = lower({ts})"),
+                format!("SELECT num FROM blocks WHERE lower(hash) = lower({ts})"),
+            ),
+        ] {
+            assert_eq!(convert_timestamp_literals_clickhouse(&sql, &[]), expected);
+        }
     }
 
     #[test]
