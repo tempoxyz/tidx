@@ -274,9 +274,19 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                 if let Some(span) = literal_span(inner) {
                     self.converted.push(span);
                 }
-                if let Expr::Identifier(ident) = inner {
-                    self.converted_names
-                        .insert(ident.value.to_ascii_lowercase());
+                match inner {
+                    Expr::Identifier(ident) => {
+                        self.converted_names
+                            .insert(ident.value.to_ascii_lowercase());
+                    }
+                    // A qualified reference names a subquery's output alias.
+                    Expr::CompoundIdentifier(idents) => {
+                        if let Some(ident) = idents.last() {
+                            self.converted_names
+                                .insert(ident.value.to_ascii_lowercase());
+                        }
+                    }
+                    _ => {}
                 }
                 ControlFlow::<()>::Continue(())
             });
@@ -1157,6 +1167,14 @@ mod tests {
             (
                 format!("SELECT concat({ts}, '') AS since FROM blocks WHERE timestamp >= since"),
                 format!("SELECT concat({utc}, '') AS since FROM blocks WHERE timestamp >= since"),
+            ),
+            (
+                format!(
+                    "SELECT d.timestamp FROM (SELECT timestamp, concat({ts}, '') AS since FROM blocks) d WHERE d.timestamp >= d.since"
+                ),
+                format!(
+                    "SELECT d.timestamp FROM (SELECT timestamp, concat({utc}, '') AS since FROM blocks) d WHERE d.timestamp >= d.since"
+                ),
             ),
             (
                 format!("SELECT lower({ts}) AS h FROM blocks WHERE lower(hash) = h"),
