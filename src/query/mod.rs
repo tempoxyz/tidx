@@ -174,6 +174,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         text_columns: &'a HashSet<String>,
         literals: Vec<Span>,
         text: Vec<Span>,
+        query_depth: usize,
     }
 
     impl Collector<'_> {
@@ -220,7 +221,17 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         type Break = ();
 
         fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-            self.keep_projection(&query.body);
+            // Only the outermost SELECT list is returned as text; a literal
+            // projected by a subquery or CTE can feed a timestamp comparison.
+            self.query_depth += 1;
+            if self.query_depth == 1 {
+                self.keep_projection(&query.body);
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+            self.query_depth -= 1;
             ControlFlow::Continue(())
         }
 
@@ -294,6 +305,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         text_columns: &text_columns,
         literals: Vec::new(),
         text: Vec::new(),
+        query_depth: 0,
     };
     let _ = statements.visit(&mut collector);
     let text: HashSet<Span> = collector.text.into_iter().collect();
@@ -880,6 +892,18 @@ mod tests {
                 "{predicate}"
             );
         }
+    }
+
+    #[test]
+    fn timestamp_literals_projected_by_subqueries_are_rewritten() {
+        let ts = "'2026-07-09T05:30:42+02:00'";
+        let sql = format!(
+            "WITH c AS (SELECT {ts} AS since)              SELECT num FROM blocks, c WHERE block_timestamp > c.since              AND block_timestamp < (SELECT {ts})              AND block_timestamp IN (SELECT {ts} UNION ALL SELECT {ts})"
+        );
+        assert_eq!(
+            convert_timestamp_literals_clickhouse(&sql, &[]),
+            sql.replace(ts, "'2026-07-09 03:30:42'")
+        );
     }
 
     #[test]
