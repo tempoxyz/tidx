@@ -1248,10 +1248,12 @@ fn hot_lower_bound(
     use BinaryOperator::{Eq, Gt, GtEq, Lt, LtEq};
     match expr {
         Expr::BinaryOp { left, op, right } => match op {
-            GtEq | Gt => bound_floor(left, right, boundary, boundary_ts),
-            LtEq | Lt => bound_floor(right, left, boundary, boundary_ts),
-            Eq => bound_floor(left, right, boundary, boundary_ts)
-                .or_else(|| bound_floor(right, left, boundary, boundary_ts)),
+            GtEq => bound_floor(left, right, false, boundary, boundary_ts),
+            Gt => bound_floor(left, right, true, boundary, boundary_ts),
+            LtEq => bound_floor(right, left, false, boundary, boundary_ts),
+            Lt => bound_floor(right, left, true, boundary, boundary_ts),
+            Eq => bound_floor(left, right, false, boundary, boundary_ts)
+                .or_else(|| bound_floor(right, left, false, boundary, boundary_ts)),
             _ => None,
         },
         Expr::Between {
@@ -1259,8 +1261,8 @@ fn hot_lower_bound(
             negated: false,
             low,
             ..
-        } => bound_floor(expr, low, boundary, boundary_ts),
-        // Block-list membership with every block at/above the boundary
+        } => bound_floor(expr, low, false, boundary, boundary_ts),
+        // Block-list membership with every block above the boundary
         // (page-enrichment shapes: `block_num IN (…recent blocks…)`).
         Expr::InList {
             expr,
@@ -1276,7 +1278,7 @@ fn hot_lower_bound(
             let mut min = i64::MAX;
             for e in list {
                 let v = literal_i64(e)?;
-                if v < boundary {
+                if v <= boundary {
                     return None;
                 }
                 min = min.min(v);
@@ -1287,17 +1289,26 @@ fn hot_lower_bound(
     }
 }
 
-/// `col ≥ lit` (or `col = lit`) with the literal at or above the boundary.
+/// `col ≥ lit` (or `col = lit`; `col > lit` when `strict`) admitting only
+/// hot rows. The boundary block itself is the last cold block, so a block
+/// bound must exclude it; the hot window starts at `boundary_ts` inclusive.
 fn bound_floor(
     col: &Expr,
     lit: &Expr,
+    strict: bool,
     boundary: i64,
     boundary_ts: Option<DateTime<Utc>>,
 ) -> Option<Floor> {
     let (_, name) = column_parts(unwrap_nested(col))?;
     if BLOCK_BOUND_COLUMNS.contains(&name.as_str()) {
         return literal_i64(lit)
-            .filter(|v| *v >= boundary)
+            .filter(|v| {
+                if strict {
+                    *v >= boundary
+                } else {
+                    *v > boundary
+                }
+            })
             .map(Floor::Block);
     }
     if TS_BOUND_COLUMNS.contains(&name.as_str()) {
@@ -1812,6 +1823,21 @@ mod tests {
             "SELECT 1 FROM receipts WHERE 24456940 <= block_num GROUP BY fee_payer"
         ));
         assert!(confined("SELECT 1 FROM logs WHERE block_num > 23464893"));
+        assert!(confined("SELECT 1 FROM logs WHERE 23464893 < block_num"));
+        assert!(confined("SELECT 1 FROM logs WHERE block_num >= 23464894"));
+        // The boundary block itself is cold.
+        assert!(!confined("SELECT 1 FROM logs WHERE block_num >= 23464893"));
+        assert!(!confined("SELECT 1 FROM logs WHERE 23464893 <= block_num"));
+        assert!(!confined("SELECT * FROM blocks WHERE num = 23464893"));
+        assert!(!confined(
+            "SELECT 1 FROM logs WHERE block_num BETWEEN 23464893 AND 29000000"
+        ));
+        assert!(!confined(
+            "SELECT 1 FROM logs WHERE block_num IN (23464894, 23464893)"
+        ));
+        assert!(confined(
+            "SELECT 1 FROM logs WHERE block_num IN (23464894, 23464895)"
+        ));
         // Below the boundary: spans cold history.
         assert!(!confined(
             "SELECT 1 FROM txs WHERE block_num >= 14108813 GROUP BY sender"
