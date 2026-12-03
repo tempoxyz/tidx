@@ -64,91 +64,248 @@ static TS_LITERAL_RE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
-/// DateTime64 columns of the ClickHouse schema.
-const CLICKHOUSE_TIMESTAMP_COLUMNS: &[&str] = &["block_timestamp", "timestamp"];
+/// String functions whose literal arguments are text, never timestamps.
+const CLICKHOUSE_TEXT_FUNCTIONS: &[&str] = &[
+    "length",
+    "lengthutf8",
+    "char_length",
+    "character_length",
+    "octet_length",
+    "concat",
+    "concat_ws",
+    "concatwithseparator",
+    "lower",
+    "upper",
+    "lowerutf8",
+    "upperutf8",
+    "substring",
+    "substr",
+    "substringutf8",
+    "position",
+    "positionutf8",
+    "locate",
+    "replace",
+    "replaceall",
+    "replaceone",
+    "replaceregexpall",
+    "replaceregexpone",
+    "reverse",
+    "reverseutf8",
+    "trim",
+    "ltrim",
+    "rtrim",
+    "trimboth",
+    "trimleft",
+    "trimright",
+    "left",
+    "right",
+    "leftutf8",
+    "rightutf8",
+    "startswith",
+    "endswith",
+    "like",
+    "ilike",
+    "notlike",
+    "notilike",
+    "match",
+    "extract",
+    "hex",
+    "base64encode",
+    "md5",
+    "sha256",
+    "repeat",
+    "format",
+    "splitbychar",
+    "splitbystring",
+];
 
 /// Rewrite RFC 3339 timestamp literals (offset-suffixed, e.g.
 /// '2026-07-09T03:30:42+00:00') to ClickHouse-parseable UTC form
 /// ('2026-07-09 03:30:42'). PostgreSQL accepts both; ClickHouse rejects
 /// offsets when comparing against DateTime64 columns (stored as UTC).
 ///
-/// Only literals compared with a timestamp column (=, <>, <, <=, >, >=,
-/// BETWEEN or IN) are rewritten; any other string is left as written. SQL
-/// that does not parse is returned unchanged.
-pub fn convert_timestamp_literals_clickhouse(sql: &str) -> String {
-    use sqlparser::ast::{BinaryOperator, Value, visit_expressions};
+/// Every such literal is rewritten except where the query uses it as text:
+/// a bare SELECT item, an argument of a string function, a LIKE operand, or
+/// a value compared with a `string` parameter of one of `signatures`.
+/// SQL that does not parse has every such literal rewritten.
+pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> String {
+    use sqlparser::ast::{
+        BinaryOperator, FunctionArg, FunctionArgExpr, FunctionArguments, Query, Value, Visit,
+        Visitor,
+    };
+    use sqlparser::tokenizer::Span;
 
     if !TS_LITERAL_RE.is_match(sql) {
         return sql.to_string();
     }
     let Ok(statements) = Parser::parse_sql(&ClickHouseDialect {}, sql) else {
-        return sql.to_string();
+        return TS_LITERAL_RE
+            .replace_all(sql, |c: &regex_lite::Captures<'_>| {
+                timestamp_literal_to_utc(&c[0]).unwrap_or_else(|| c[0].to_string())
+            })
+            .into_owned();
     };
 
-    fn is_timestamp_column(expr: &Expr) -> bool {
-        let name = match expr {
-            Expr::Identifier(ident) => ident,
-            Expr::CompoundIdentifier(idents) => match idents.last() {
-                Some(ident) => ident,
-                None => return false,
-            },
-            Expr::Nested(inner) => return is_timestamp_column(inner),
-            _ => return false,
-        };
-        CLICKHOUSE_TIMESTAMP_COLUMNS
-            .iter()
-            .any(|column| name.value.eq_ignore_ascii_case(column))
-    }
-    let mut literals = Vec::new();
-    let mut push_literal = |expr: &Expr| {
-        if let Expr::Value(value) = expr
-            && matches!(value.value, Value::SingleQuotedString(_))
-        {
-            literals.push(value.span);
-        }
-    };
-    let _ = visit_expressions(&statements, |expr| {
+    let text_columns: HashSet<String> = signatures
+        .iter()
+        .filter_map(|sig| EventSignature::parse(sig).ok())
+        .flat_map(|sig| sig.params)
+        .filter(|param| param.ty == AbiType::String)
+        .filter_map(|param| param.name.map(|name| name.to_ascii_lowercase()))
+        .collect();
+
+    fn literal_span(expr: &Expr) -> Option<Span> {
         match expr {
-            Expr::BinaryOp {
-                left,
-                op:
-                    BinaryOperator::Eq
-                    | BinaryOperator::NotEq
-                    | BinaryOperator::Lt
-                    | BinaryOperator::LtEq
-                    | BinaryOperator::Gt
-                    | BinaryOperator::GtEq,
-                right,
-            } => {
-                if is_timestamp_column(left) {
-                    push_literal(right);
-                }
-                if is_timestamp_column(right) {
-                    push_literal(left);
-                }
+            Expr::Value(value) if matches!(value.value, Value::SingleQuotedString(_)) => {
+                Some(value.span)
             }
-            Expr::Between {
-                expr, low, high, ..
-            } if is_timestamp_column(expr) => {
-                push_literal(low);
-                push_literal(high);
-            }
-            Expr::InList { expr, list, .. } if is_timestamp_column(expr) => {
-                list.iter().for_each(&mut push_literal);
-            }
-            _ => {}
+            Expr::Nested(inner) => literal_span(inner),
+            _ => None,
         }
-        ControlFlow::<()>::Continue(())
-    });
+    }
 
-    let mut ranges: Vec<(usize, usize)> = literals
+    struct Collector<'a> {
+        text_columns: &'a HashSet<String>,
+        literals: Vec<Span>,
+        text: Vec<Span>,
+    }
+
+    impl Collector<'_> {
+        fn is_text_column(&self, expr: &Expr) -> bool {
+            let name = match expr {
+                Expr::Identifier(ident) => ident,
+                Expr::CompoundIdentifier(idents) => match idents.last() {
+                    Some(ident) => ident,
+                    None => return false,
+                },
+                Expr::Nested(inner) => return self.is_text_column(inner),
+                _ => return false,
+            };
+            self.text_columns.contains(&name.value.to_ascii_lowercase())
+        }
+
+        fn keep(&mut self, expr: &Expr) {
+            if let Some(span) = literal_span(expr) {
+                self.text.push(span);
+            }
+        }
+
+        fn keep_projection(&mut self, body: &SetExpr) {
+            match body {
+                SetExpr::Select(select) => {
+                    for item in &select.projection {
+                        match item {
+                            SelectItem::UnnamedExpr(expr)
+                            | SelectItem::ExprWithAlias { expr, .. } => self.keep(expr),
+                            _ => {}
+                        }
+                    }
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.keep_projection(left);
+                    self.keep_projection(right);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    impl Visitor for Collector<'_> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            self.keep_projection(&query.body);
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Value(value) if matches!(value.value, Value::SingleQuotedString(_)) => {
+                    self.literals.push(value.span);
+                }
+                Expr::TypedString(typed) => {
+                    if matches!(typed.value.value, Value::SingleQuotedString(_)) {
+                        self.literals.push(typed.value.span);
+                    }
+                }
+                Expr::Function(function) => {
+                    let is_text_function = function.name.0.last().is_some_and(|part| {
+                        part.as_ident().is_some_and(|ident| {
+                            CLICKHOUSE_TEXT_FUNCTIONS
+                                .contains(&ident.value.to_ascii_lowercase().as_str())
+                        })
+                    });
+                    if is_text_function && let FunctionArguments::List(list) = &function.args {
+                        for arg in &list.args {
+                            if let FunctionArg::Unnamed(FunctionArgExpr::Expr(arg)) = arg {
+                                self.keep(arg);
+                            }
+                        }
+                    }
+                }
+                Expr::Like { expr, pattern, .. }
+                | Expr::ILike { expr, pattern, .. }
+                | Expr::SimilarTo { expr, pattern, .. } => {
+                    self.keep(expr);
+                    self.keep(pattern);
+                }
+                Expr::BinaryOp {
+                    left,
+                    op:
+                        BinaryOperator::Eq
+                        | BinaryOperator::NotEq
+                        | BinaryOperator::Lt
+                        | BinaryOperator::LtEq
+                        | BinaryOperator::Gt
+                        | BinaryOperator::GtEq,
+                    right,
+                } => {
+                    if self.is_text_column(left) {
+                        self.keep(right);
+                    }
+                    if self.is_text_column(right) {
+                        self.keep(left);
+                    }
+                }
+                Expr::Between {
+                    expr, low, high, ..
+                } if self.is_text_column(expr) => {
+                    self.keep(low);
+                    self.keep(high);
+                }
+                Expr::InList { expr, list, .. } if self.is_text_column(expr) => {
+                    for item in list {
+                        self.keep(item);
+                    }
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut collector = Collector {
+        text_columns: &text_columns,
+        literals: Vec::new(),
+        text: Vec::new(),
+    };
+    let _ = statements.visit(&mut collector);
+    let text: HashSet<Span> = collector.text.into_iter().collect();
+    let spans: Vec<Span> = collector
+        .literals
         .into_iter()
-        .filter_map(|span| {
-            Some((
-                byte_index_for_location(sql, span.start)?,
-                byte_index_for_location(sql, span.end)?,
-            ))
-        })
+        .filter(|span| !text.contains(span))
+        .collect();
+
+    let mut locations = Vec::with_capacity(spans.len() * 2);
+    for span in &spans {
+        locations.push(span.start);
+        locations.push(span.end);
+    }
+    let offsets = byte_indices_for_locations(sql, &locations);
+    let mut ranges: Vec<(usize, usize)> = offsets
+        .chunks_exact(2)
+        .filter_map(|pair| Some((pair[0]?, pair[1]?)))
         .collect();
     ranges.sort_unstable();
     ranges.dedup();
@@ -156,7 +313,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut last = 0;
     for (start, end) in ranges {
-        if start < last || end > sql.len() {
+        if start < last || end > sql.len() || start > end {
             continue;
         }
         let Some(utc) = timestamp_literal_to_utc(&sql[start..end]) else {
@@ -167,6 +324,44 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str) -> String {
         last = end;
     }
     out.push_str(&sql[last..]);
+    out
+}
+
+/// Byte offsets of parser locations (1-based line and character column), in
+/// one pass over `sql`. Locations outside the text map to None.
+fn byte_indices_for_locations(
+    sql: &str,
+    locations: &[sqlparser::tokenizer::Location],
+) -> Vec<Option<usize>> {
+    let mut order: Vec<usize> = (0..locations.len()).collect();
+    order.sort_unstable_by_key(|&i| (locations[i].line, locations[i].column));
+    let mut out = vec![None; locations.len()];
+    let mut chars = sql.char_indices().peekable();
+    let (mut line, mut column) = (1u64, 1u64);
+    for i in order {
+        let target = locations[i];
+        if target.line == 0 || target.column == 0 {
+            continue;
+        }
+        loop {
+            if (line, column) == (target.line, target.column) {
+                out[i] = Some(chars.peek().map_or(sql.len(), |&(idx, _)| idx));
+                break;
+            }
+            if (line, column) > (target.line, target.column) {
+                break;
+            }
+            let Some((_, ch)) = chars.next() else {
+                break;
+            };
+            if ch == '\n' {
+                line += 1;
+                column = 1;
+            } else {
+                column += 1;
+            }
+        }
+    }
     out
 }
 
@@ -583,9 +778,10 @@ mod tests {
     }
 
     fn ts_rewrite(predicate: &str) -> String {
-        let sql = convert_timestamp_literals_clickhouse(&format!(
-            "SELECT num FROM blocks WHERE {predicate}"
-        ));
+        let sql = convert_timestamp_literals_clickhouse(
+            &format!("SELECT num FROM blocks WHERE {predicate}"),
+            &[],
+        );
         sql.strip_prefix("SELECT num FROM blocks WHERE ")
             .unwrap()
             .to_string()
@@ -643,14 +839,61 @@ mod tests {
     fn timestamp_literals_used_as_text_are_kept() {
         let ts = "'2026-07-09T05:30:42+02:00'";
         let sql = format!(
-            "WITH Note AS (SELECT 'x' AS memo, now64(3) AS block_timestamp) \
-             SELECT {ts} AS label, length({ts}) AS n, concat(memo, {ts}) \
-             FROM Note WHERE memo = {ts} AND memo IN ({ts}) \
-             AND block_timestamp > {ts}"
+            "SELECT {ts} AS label, {ts}, length({ts}) AS n, concat(memo, {ts}) \
+             FROM Note WHERE memo = {ts} AND Note.memo IN ({ts}) AND memo LIKE {ts} \
+             AND {ts} <> memo AND block_timestamp > {ts}"
         );
-        let rewritten = convert_timestamp_literals_clickhouse(&sql);
-        assert_eq!(rewritten.matches(ts).count(), 5, "{rewritten}");
+        let rewritten = convert_timestamp_literals_clickhouse(&sql, &["Note(string memo)"]);
+        assert_eq!(rewritten.matches(ts).count(), 8, "{rewritten}");
         assert!(rewritten.ends_with("AND block_timestamp > '2026-07-09 03:30:42'"));
+    }
+
+    #[test]
+    fn timestamp_literals_rewritten_wherever_not_text() {
+        let ts = "'2026-07-09T05:30:42+02:00'";
+        let utc = "'2026-07-09 03:30:42'";
+        for predicate in [
+            "bucket >= {ts}",
+            "first_seen_timestamp < {ts}",
+            "t.last_seen_timestamp >= {ts}",
+            "toStartOfHour(block_timestamp) = {ts}",
+            "(block_timestamp, num) < ({ts}, 7)",
+            "block_timestamp > CAST({ts} AS DateTime64(3))",
+            "block_timestamp > {ts}::DateTime64(3)",
+            "block_timestamp > TIMESTAMP {ts}",
+            "block_timestamp > toDateTime64({ts}, 3)",
+            "block_timestamp > ({ts})",
+            "{ts} BETWEEN block_timestamp AND now()",
+            "greater(block_timestamp, {ts})",
+            "memo > {ts}",
+        ] {
+            let predicate = predicate.replace("{ts}", ts);
+            assert_eq!(
+                ts_rewrite(&predicate),
+                predicate.replace(ts, utc),
+                "{predicate}"
+            );
+        }
+    }
+
+    #[test]
+    fn timestamp_literals_rewritten_through_aliases() {
+        let ts = "'2026-07-09T05:30:42+02:00'";
+        let sql = format!(
+            "WITH w AS (SELECT block_timestamp AS at FROM blocks) \
+             SELECT d.at FROM (SELECT at FROM w WHERE at > {ts}) AS d \
+             GROUP BY d.at HAVING max(d.at) < {ts}"
+        );
+        let rewritten = convert_timestamp_literals_clickhouse(&sql, &[]);
+        assert_eq!(rewritten, sql.replace(ts, "'2026-07-09 03:30:42'"));
+    }
+
+    #[test]
+    fn timestamp_literals_in_long_in_lists() {
+        let list = vec!["'2026-07-09T05:30:42+02:00'"; 20_000].join(",\n");
+        let sql = format!("SELECT num FROM blocks WHERE block_timestamp IN ({list})");
+        let rewritten = convert_timestamp_literals_clickhouse(&sql, &[]);
+        assert_eq!(rewritten.matches("'2026-07-09 03:30:42'").count(), 20_000);
     }
 
     #[test]
@@ -877,9 +1120,12 @@ mod tests {
         ] {
             assert_eq!(ts_rewrite(predicate), predicate);
         }
-        // SQL that does not parse is left as written.
+        // SQL that does not parse has every offset literal rewritten.
         let sql = "SELECT FROM WHERE timestamp > '2026-07-09T03:30:42Z'";
-        assert_eq!(convert_timestamp_literals_clickhouse(sql), sql);
+        assert_eq!(
+            convert_timestamp_literals_clickhouse(sql, &[]),
+            "SELECT FROM WHERE timestamp > '2026-07-09 03:30:42'"
+        );
     }
 
     #[test]

@@ -1126,8 +1126,8 @@ async fn test_indexed_signed_int_cte_decodes_as_signed() {
     }
 }
 
-/// Only literals compared with a timestamp column are rewritten to UTC; the
-/// same text used as a string reaches ClickHouse as written.
+/// Timestamp literals are rewritten to UTC; the same text used as a string
+/// reaches ClickHouse as written.
 #[tokio::test]
 #[serial(clickhouse)]
 async fn test_timestamp_literal_rewrite_keeps_string_literals() {
