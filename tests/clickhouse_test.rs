@@ -1059,6 +1059,73 @@ async fn test_fixed_bytes_cte_returns_declared_width() {
     }
 }
 
+/// Indexed signed integers are sign-extended to a full topic word and must
+/// decode as signed, like the same type in the data section.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_indexed_signed_int_cte_decodes_as_signed() {
+    let ch =
+        TestClickHouse::new("tidx_test_signed_topic").expect("Failed to create ClickHouse client");
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse not available");
+        return;
+    }
+    ch.reset_database().await.expect("Failed to reset database");
+    ch.create_mock_logs_table()
+        .await
+        .expect("Failed to create logs table");
+
+    let signature = "TickSet(int24 indexed tick, int24 delta)";
+    let selector = format!(
+        "0x{}",
+        EventSignature::parse(signature).unwrap().topic0_hex()
+    );
+    let zero = format!("0x{}", "00".repeat(32));
+    // tick = -5 in topic1, delta = -7 in the data word
+    let tick = format!("0x{}fb", "ff".repeat(31));
+    let delta = format!("0x{}f9", "ff".repeat(31));
+    ch.insert_mock_log(
+        1,
+        0,
+        0,
+        &zero,
+        "0x1111111111111111111111111111111111111111",
+        &selector,
+        &tick,
+        &zero,
+        &zero,
+        &delta,
+    )
+    .await
+    .expect("Failed to insert log");
+
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: ch.url.clone(),
+            database: Some(ch.database.clone()),
+            ..Default::default()
+        },
+        4217,
+    )
+    .expect("Failed to create engine");
+    for sql in [
+        "SELECT tick, delta FROM TickSet",
+        "SELECT tick, delta FROM TickSet WHERE tick < 0",
+        "SELECT tick, delta FROM TickSet WHERE tick = -5",
+    ] {
+        let result = engine
+            .query_user(sql, &[signature], 5_000, 100)
+            .await
+            .expect("signed indexed query");
+        assert_eq!(
+            serde_json::json!(result.rows),
+            serde_json::json!([["-5", "-7"]]),
+            "{sql}"
+        );
+    }
+}
+
 /// Native ClickHouse timestamps must match PostgreSQL's RFC 3339
 /// `timestamptz` formatting, not ClickHouse's zone-less default
 /// (`2026-09-11 22:38:08.000`, which JavaScript parses as local time).

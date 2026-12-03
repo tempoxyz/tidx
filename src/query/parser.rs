@@ -1402,7 +1402,9 @@ impl AbiType {
         let col = format!("topic{}", topic_idx.saturating_sub(1));
         match self {
             AbiType::Address => format!("abi_address({col})"),
-            AbiType::Uint(_) | AbiType::Int(_) => format!("abi_uint({col})"),
+            AbiType::Uint(_) => format!("abi_uint({col})"),
+            // intN is sign-extended to the full 32-byte word
+            AbiType::Int(_) => format!("abi_int({col})"),
             AbiType::Bool => format!("abi_bool({col})"),
             // bytesN is left-aligned in its 32-byte word
             AbiType::Bytes(Some(n)) if *n < 32 => format!("substring({col} FROM 1 FOR {n})"),
@@ -1445,8 +1447,12 @@ impl AbiType {
             // Address: last 20 bytes = last 40 hex chars, add 0x prefix
             AbiType::Address => format!("concat('0x', lower(substring({col}, 27)))"),
             // Uint: unhex the full 64 chars, reverse for big-endian, reinterpret
-            AbiType::Uint(_) | AbiType::Int(_) => {
+            AbiType::Uint(_) => {
                 format!("reinterpretAsUInt256(reverse(unhex(substring({col}, 3))))")
+            }
+            // Int: same word read as two's complement
+            AbiType::Int(_) => {
+                format!("reinterpretAsInt256(reverse(unhex(substring({col}, 3))))")
             }
             // Bool: check last byte (last 2 hex chars)
             AbiType::Bool => format!("unhex(substring({col}, 67, 2)) != unhex('00')"),
@@ -1520,8 +1526,11 @@ impl AbiType {
         match self {
             // Address: last 20 bytes = last 40 hex chars, keep 0x-text form
             AbiType::Address => format!("'0x' || lower(substring({col} FROM 27))"),
-            AbiType::Uint(_) | AbiType::Int(_) => {
+            AbiType::Uint(_) => {
                 format!("abi_uint(decode(substring({col} FROM 3), 'hex'))")
+            }
+            AbiType::Int(_) => {
+                format!("abi_int(decode(substring({col} FROM 3), 'hex'))")
             }
             AbiType::Bool => format!("abi_bool(decode(substring({col} FROM 3), 'hex'))"),
             // bytesN: '0x' plus the left-aligned first N bytes (2N hex chars)
@@ -2213,6 +2222,28 @@ mod tests {
         );
         assert_eq!(filters.get("from"), Some(&"0xABC".to_string()));
         assert_eq!(filters.get("to"), Some(&"0xDEF".to_string()));
+    }
+
+    #[test]
+    fn test_indexed_signed_int_uses_signed_decoder() {
+        let sig = EventSignature::parse("TickSet(int24 indexed tick, int24 delta)").unwrap();
+        assert!(
+            sig.to_cte_sql_postgres()
+                .contains(r#"abi_int(topic1) AS "tick""#)
+        );
+        assert!(
+            sig.to_cte_sql_clickhouse()
+                .contains(r#"reinterpretAsInt256(reverse(unhex(substring(topic1, 3)))) AS "tick""#)
+        );
+        assert!(
+            sig.to_cte_sql_tiered()
+                .contains(r#"abi_int(decode(substring(topic1 FROM 3), 'hex')) AS "tick""#)
+        );
+        let sig = EventSignature::parse("Mint(uint24 indexed id)").unwrap();
+        assert!(
+            sig.to_cte_sql_postgres()
+                .contains(r#"abi_uint(topic1) AS "id""#)
+        );
     }
 
     #[test]
