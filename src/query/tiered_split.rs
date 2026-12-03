@@ -225,6 +225,8 @@ struct SplitRelation {
     alias_lc: Option<String>,
     /// Block-number column partitioning this relation across tiers.
     boundary_col: &'static str,
+    /// Resolved to an event table (which shadows a same-named core table).
+    event: bool,
     /// Lowercased column name → representation kind.
     columns: HashMap<String, ColKind>,
 }
@@ -737,6 +739,7 @@ fn extract_relations(
         // Only qualify when aliased (an alias makes the bare name invalid).
         return Some(vec![SplitRelation {
             qualifier: alias.clone(),
+            event: event_map.contains_key(&name_lc),
             name_lc,
             alias_lc: alias.as_ref().map(|a| a.value.to_lowercase()),
             boundary_col: boundary,
@@ -775,6 +778,7 @@ fn extract_relations(
         name_lc,
         alias_lc: alias.as_ref().map(|a| a.value.to_lowercase()),
         boundary_col: boundary,
+        event: false,
         columns,
     };
     let rel2 = SplitRelation {
@@ -782,6 +786,7 @@ fn extract_relations(
         name_lc: name2_lc,
         alias_lc: alias2.as_ref().map(|a| a.value.to_lowercase()),
         boundary_col: boundary2,
+        event: false,
         columns: columns2,
     };
     // Ambiguous qualifiers would misdirect the injected predicates.
@@ -945,6 +950,10 @@ fn match_relation(qualifier: &str, rel1: &SplitRelation, rel2: &SplitRelation) -
 /// ClickHouse. Other columns (bytea/text/nullable) differ in collation or
 /// NULL placement across engines, so they can't be stitch-order keys.
 fn sortable_columns(rel: &SplitRelation) -> &'static [&'static str] {
+    const EVENT_KEYS: &[&str] = &["block_num", "block_timestamp", "log_idx", "tx_idx"];
+    if rel.event {
+        return EVENT_KEYS;
+    }
     match rel.name_lc.as_str() {
         "blocks" => &["num", "timestamp", "timestamp_ms", "gas_limit", "gas_used"],
         "txs" => &["block_num", "block_timestamp", "idx"],
@@ -957,7 +966,7 @@ fn sortable_columns(rel: &SplitRelation) -> &'static [&'static str] {
             "cumulative_gas_used",
         ],
         // Event CTE passthrough keys sourced from logs.
-        _ => &["block_num", "block_timestamp", "log_idx", "tx_idx"],
+        _ => EVENT_KEYS,
     }
 }
 
@@ -1623,6 +1632,36 @@ mod tests {
         assert!(
             plan("SELECT is_virtual_forward FROM logs ORDER BY block_num DESC LIMIT 1").is_none()
         );
+    }
+
+    #[test]
+    fn event_named_like_core_table_uses_event_sort_keys() {
+        // The event shadows `receipts`; its decoded `gas_used` is text.
+        let sig = ["receipts(address indexed who, string gas_used)"];
+        assert!(
+            plan_ev(
+                "SELECT block_num, gas_used FROM receipts ORDER BY block_num DESC, gas_used DESC LIMIT 5",
+                &sig
+            )
+            .is_none()
+        );
+        let sig = ["Blocks(address indexed who, uint256 num)"];
+        assert!(
+            plan_ev(
+                "SELECT block_num FROM blocks ORDER BY block_num DESC, num DESC LIMIT 5",
+                &sig
+            )
+            .is_none()
+        );
+        assert!(
+            plan_ev(
+                "SELECT block_num FROM blocks ORDER BY block_num DESC, log_idx DESC LIMIT 5",
+                &sig
+            )
+            .is_some()
+        );
+        // The core table keeps its own keys.
+        assert!(plan("SELECT num FROM blocks ORDER BY num DESC, gas_used DESC LIMIT 5").is_some());
     }
 
     #[test]
