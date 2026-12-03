@@ -1708,6 +1708,39 @@ async fn test_query_statement_timeout_maps_to_query_timeout() {
 
 #[tokio::test]
 #[serial(db)]
+async fn test_query_timeout_covers_waiting_for_a_pooled_connection() {
+    let db = TestDb::empty().await;
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    let pool = tidx::db::connect_pool(&url, 1).await.expect("pool");
+    // Hold the pool's only connection so the query has to wait for one.
+    let held = pool.get().await.expect("connection");
+
+    let opts = QueryOptions {
+        timeout_ms: 200,
+        limit: 1000,
+    };
+    let started = std::time::Instant::now();
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        execute_query_postgres(&pool, "SELECT 1", &[], &opts),
+    )
+    .await
+    .expect("the query must give up within its own timeout")
+    .expect_err("no connection was free");
+    assert_eq!(err.to_string(), "Query timeout");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+    // Once a connection is free the same query runs.
+    drop(held);
+    let result = execute_query_postgres(&pool, "SELECT 1", &[], &opts)
+        .await
+        .expect("query with a free connection");
+    assert_eq!(result.row_count, 1);
+    drop(db);
+}
+
+#[tokio::test]
+#[serial(db)]
 async fn test_query_float4_timestamp_bpchar_cells() {
     let db = TestDb::empty().await;
     let opts = default_options();
