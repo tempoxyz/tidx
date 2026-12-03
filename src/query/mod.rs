@@ -133,8 +133,8 @@ const CLICKHOUSE_TEXT_FUNCTIONS: &[&str] = &[
 /// SQL that does not parse has every such literal rewritten.
 pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> String {
     use sqlparser::ast::{
-        BinaryOperator, FunctionArg, FunctionArgExpr, FunctionArguments, Query, Value, Visit,
-        Visitor,
+        BinaryOperator, FunctionArg, FunctionArgExpr, FunctionArguments, Query,
+        SelectItemQualifiedWildcardKind, Value, Visit, Visitor,
     };
     use sqlparser::tokenizer::Span;
 
@@ -182,6 +182,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         alias_literals: Vec<(String, Span)>,
         alias_refs: Vec<(String, String)>,
         projected: HashSet<*const SetExpr>,
+        ctes: HashMap<String, Arc<SetExpr>>,
     }
 
     impl Collector<'_> {
@@ -253,28 +254,79 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
             }
             match body {
                 SetExpr::Select(select) => {
+                    // None: a bare wildcard, which returns every source's columns.
                     let mut wildcard = false;
+                    let mut qualifiers: HashSet<String> = HashSet::new();
                     for item in &select.projection {
                         match item {
                             SelectItem::UnnamedExpr(expr)
                             | SelectItem::ExprWithAlias { expr, .. } => {
                                 self.convert_to_timestamp(expr);
                             }
-                            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
-                                wildcard = true;
+                            SelectItem::Wildcard(_) => wildcard = true,
+                            SelectItem::QualifiedWildcard(
+                                SelectItemQualifiedWildcardKind::ObjectName(name),
+                                _,
+                            ) => {
+                                if let Some(ident) = name.0.last().and_then(|part| part.as_ident())
+                                {
+                                    qualifiers.insert(ident.value.to_ascii_lowercase());
+                                }
                             }
+                            SelectItem::QualifiedWildcard(..) => {}
                         }
                     }
-                    // A wildcard returns the derived tables' columns.
-                    if wildcard {
+                    // A wildcard returns the columns of the subqueries and
+                    // CTEs it reads from.
+                    if wildcard || !qualifiers.is_empty() {
+                        let mut derived: Vec<&SetExpr> = Vec::new();
+                        let mut ctes: Vec<Arc<SetExpr>> = Vec::new();
                         for table in &select.from {
                             let factors = std::iter::once(&table.relation)
                                 .chain(table.joins.iter().map(|join| &join.relation));
                             for factor in factors {
-                                if let TableFactor::Derived { subquery, .. } = factor {
-                                    self.convert_projection(&subquery.body);
+                                let (qualifier, subquery, cte) = match factor {
+                                    TableFactor::Derived {
+                                        subquery, alias, ..
+                                    } => (
+                                        alias
+                                            .as_ref()
+                                            .map(|alias| alias.name.value.to_ascii_lowercase()),
+                                        Some(&*subquery.body),
+                                        None,
+                                    ),
+                                    TableFactor::Table { name, alias, .. } => {
+                                        let table = name
+                                            .0
+                                            .last()
+                                            .and_then(|part| part.as_ident())
+                                            .map(|ident| ident.value.to_ascii_lowercase());
+                                        let cte =
+                                            table.as_ref().and_then(|t| self.ctes.get(t)).cloned();
+                                        (
+                                            alias
+                                                .as_ref()
+                                                .map(|alias| alias.name.value.to_ascii_lowercase())
+                                                .or(table),
+                                            None,
+                                            cte,
+                                        )
+                                    }
+                                    _ => (None, None, None),
+                                };
+                                let selected =
+                                    wildcard || qualifier.is_some_and(|q| qualifiers.contains(&q));
+                                if selected {
+                                    derived.extend(subquery);
+                                    ctes.extend(cte);
                                 }
                             }
+                        }
+                        for body in derived {
+                            self.convert_projection(body);
+                        }
+                        for body in ctes {
+                            self.convert_projection(&body);
                         }
                     }
                 }
@@ -383,6 +435,14 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
             // Only the outermost SELECT list is returned as text; a literal
             // projected by a subquery or CTE can feed a timestamp comparison.
             self.query_depth += 1;
+            if let Some(with) = &query.with {
+                for cte in &with.cte_tables {
+                    self.ctes.insert(
+                        cte.alias.name.value.to_ascii_lowercase(),
+                        Arc::new((*cte.query.body).clone()),
+                    );
+                }
+            }
             self.collect_aliases(&query.body);
             if self.query_depth == 1 {
                 self.keep_projection(&query.body);
@@ -551,6 +611,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         alias_literals: Vec::new(),
         alias_refs: Vec::new(),
         projected: HashSet::new(),
+        ctes: HashMap::new(),
     };
     let _ = statements.visit(&mut collector);
     let mut text: HashSet<Span> = collector.text.into_iter().collect();
@@ -1316,6 +1377,30 @@ mod tests {
             (
                 format!("SELECT accurateCastOrNull(concat({ts}, ''), 'String')"),
                 format!("SELECT accurateCastOrNull(concat({ts}, ''), 'String')"),
+            ),
+            (
+                format!(
+                    "WITH c AS (SELECT concat({ts}, '') AS since) SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM c)"
+                ),
+                format!(
+                    "WITH c AS (SELECT concat({utc}, '') AS since) SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM c)"
+                ),
+            ),
+            (
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp >= (SELECT q.* FROM (SELECT concat({ts}, '') AS since) q, (SELECT concat({ts}, '') AS label) r)"
+                ),
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp >= (SELECT q.* FROM (SELECT concat({utc}, '') AS since) q, (SELECT concat({ts}, '') AS label) r)"
+                ),
+            ),
+            (
+                format!(
+                    "WITH c AS (SELECT concat({ts}, '') AS since), d AS (SELECT concat({ts}, '') AS label) SELECT num FROM blocks WHERE timestamp >= (SELECT c.* FROM c, d)"
+                ),
+                format!(
+                    "WITH c AS (SELECT concat({utc}, '') AS since), d AS (SELECT concat({ts}, '') AS label) SELECT num FROM blocks WHERE timestamp >= (SELECT c.* FROM c, d)"
+                ),
             ),
             (
                 format!("SELECT lower({ts}) AS h FROM blocks WHERE lower(hash) = h"),
