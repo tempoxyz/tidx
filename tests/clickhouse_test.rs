@@ -3411,6 +3411,46 @@ async fn test_backfill_replays_blocks_with_extra_block_versions() {
     );
 }
 
+/// PostgreSQL's `(timestamp, num)` key admits two rows at one height. The
+/// catch-up copies only the newest, which parent-hash checks treat as
+/// canonical, instead of replacing a matching ClickHouse row with both.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_backfill_copies_newest_block_row_per_height() {
+    let Some((pool, sinks, ch_sink, ch)) = setup_backfill().await else {
+        return;
+    };
+
+    let canonical = make_block(1);
+    let mut older = canonical.clone();
+    older.hash = vec![0xee; 32];
+    older.timestamp -= chrono::Duration::seconds(1);
+    older.timestamp_ms = older.timestamp.timestamp_millis();
+    // Store the canonical row first, so a copy of every row in storage order
+    // would let the older row replace it.
+    writer::write_blocks(&pool, &[canonical.clone(), make_block(2)])
+        .await
+        .unwrap();
+    writer::write_blocks(&pool, &[older]).await.unwrap();
+    ch_sink
+        .write_blocks(std::slice::from_ref(&canonical))
+        .await
+        .unwrap();
+
+    sinks.backfill_clickhouse(TEST_CHAIN_ID).await.unwrap();
+
+    let result = ch
+        .query_json("SELECT num, hash FROM blocks ORDER BY num")
+        .await
+        .unwrap();
+    let rows = result["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "one row per height: {rows:?}");
+    assert_eq!(
+        rows[0]["hash"].as_str(),
+        Some(format!("0x{}", hex::encode(&canonical.hash)).as_str())
+    );
+}
+
 /// Replay must recover both completed deletion and cleanup interrupted after
 /// the block marker was removed, without reusing remembered insert tokens.
 #[tokio::test]

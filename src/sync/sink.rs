@@ -699,6 +699,8 @@ async fn save_ch_backfill_cursor(pool: &Pool, chain_id: u64, block: i64) -> Resu
 
 // ── PG fetch functions (one query per batch, no cursors) ──────────────────
 
+/// One row per height: the `(timestamp, num)` key admits several, and the
+/// newest is the one parent-hash checks read (`writer::get_block_hash`).
 async fn fetch_blocks(
     conn: &deadpool_postgres::Object,
     from: i64,
@@ -706,8 +708,8 @@ async fn fetch_blocks(
 ) -> Result<Vec<BlockRow>> {
     let rows = conn
         .query(
-            "SELECT num, hash, parent_hash, timestamp, timestamp_ms, gas_limit, gas_used, miner, extra_data, consensus_proposer \
-             FROM blocks WHERE num >= $1 AND num <= $2 ORDER BY num",
+            "SELECT DISTINCT ON (num) num, hash, parent_hash, timestamp, timestamp_ms, gas_limit, gas_used, miner, extra_data, consensus_proposer \
+             FROM blocks WHERE num >= $1 AND num <= $2 ORDER BY num, timestamp DESC",
             &[&from, &to],
         )
         .await?;
