@@ -180,6 +180,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         converted: Vec<Span>,
         converted_names: HashSet<String>,
         alias_literals: Vec<(String, Span)>,
+        alias_refs: Vec<(String, String)>,
     }
 
     impl Collector<'_> {
@@ -302,6 +303,15 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                             let _ = sqlparser::ast::visit_expressions(expr, |inner| {
                                 if let Some(span) = literal_span(inner) {
                                     self.alias_literals.push((alias.clone(), span));
+                                }
+                                let name = match inner {
+                                    Expr::Identifier(ident) => Some(ident),
+                                    Expr::CompoundIdentifier(idents) => idents.last(),
+                                    _ => None,
+                                };
+                                if let Some(ident) = name {
+                                    self.alias_refs
+                                        .push((alias.clone(), ident.value.to_ascii_lowercase()));
                                 }
                                 ControlFlow::<()>::Continue(())
                             });
@@ -490,6 +500,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         converted: Vec::new(),
         converted_names: HashSet::new(),
         alias_literals: Vec::new(),
+        alias_refs: Vec::new(),
     };
     let _ = statements.visit(&mut collector);
     let mut text: HashSet<Span> = collector.text.into_iter().collect();
@@ -500,7 +511,19 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
             .filter(|(_, alias)| !collector.identifiers.contains(alias))
             .map(|(span, _)| span),
     );
-    // An alias compared with a timestamp converts what it is defined from.
+    // An alias compared with a timestamp converts what it is defined from,
+    // including the aliases it is defined from in turn.
+    loop {
+        let before = collector.converted_names.len();
+        for (alias, name) in &collector.alias_refs {
+            if collector.converted_names.contains(alias) {
+                collector.converted_names.insert(name.clone());
+            }
+        }
+        if collector.converted_names.len() == before {
+            break;
+        }
+    }
     collector.converted.extend(
         collector
             .alias_literals
@@ -1175,6 +1198,14 @@ mod tests {
                 format!(
                     "SELECT d.timestamp FROM (SELECT timestamp, concat({utc}, '') AS since FROM blocks) d WHERE d.timestamp >= d.since"
                 ),
+            ),
+            (
+                format!("SELECT concat({ts}, '') AS a, a AS b, toDateTime64(b, 3) FROM blocks"),
+                format!("SELECT concat({utc}, '') AS a, a AS b, toDateTime64(b, 3) FROM blocks"),
+            ),
+            (
+                format!("SELECT concat({ts}, '') AS a, a AS b FROM blocks WHERE timestamp >= b"),
+                format!("SELECT concat({utc}, '') AS a, a AS b FROM blocks WHERE timestamp >= b"),
             ),
             (
                 format!("SELECT lower({ts}) AS h FROM blocks WHERE lower(hash) = h"),
