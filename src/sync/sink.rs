@@ -8,7 +8,7 @@ use crate::db::partitions::PartitionCoverage;
 use crate::metrics;
 use crate::types::{BlockRow, LogRow, ReceiptRow, TxRow};
 
-use super::ch_sink::{ClickHouseSink, batch_deduplication_seed, replay_deduplication_seed};
+use super::ch_sink::{ClickHouseSink, replay_deduplication_seed};
 use super::writer;
 
 /// Storage target for a decoded sync batch.
@@ -280,7 +280,7 @@ impl SinkSet {
 
         match (target, &self.ch) {
             (WriteTarget::All, Some(ch)) => {
-                let seed = batch_deduplication_seed(blocks);
+                let seed = ch.batch_deduplication_seed(blocks);
                 tokio::try_join!(
                     write_postgres(),
                     write_clickhouse_batch(ch, blocks, txs, logs, receipts, seed.as_deref())
@@ -290,7 +290,7 @@ impl SinkSet {
                 write_postgres().await?;
             }
             (WriteTarget::ClickHouse, Some(ch)) => {
-                let seed = batch_deduplication_seed(blocks);
+                let seed = ch.batch_deduplication_seed(blocks);
                 write_clickhouse_batch(ch, blocks, txs, logs, receipts, seed.as_deref()).await?;
             }
             (WriteTarget::ClickHouse, None) => {

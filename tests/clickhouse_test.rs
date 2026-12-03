@@ -2605,6 +2605,40 @@ async fn test_sink_reorg_replays_identical_child_rows() {
     }
 }
 
+/// A reorg can delete a batch that the chain then restores unchanged. The
+/// rewrite repeats the earlier insert exactly and must still land.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_sink_rewrites_identical_batch_after_reorg_delete() {
+    let Some((_pool, sinks, _ch_sink, ch)) = setup_backfill().await else {
+        return;
+    };
+
+    let block = make_block(8);
+    let tx = make_tx(8, 0);
+    let log = make_log(8, 0);
+    let receipt = make_receipt(8, 0);
+    let write = || {
+        sinks.write_all(
+            std::slice::from_ref(&block),
+            std::slice::from_ref(&tx),
+            std::slice::from_ref(&log),
+            std::slice::from_ref(&receipt),
+        )
+    };
+    write().await.expect("initial batch failed");
+    sinks.delete_from(8).await.expect("reorg delete failed");
+    write().await.expect("rewrite failed");
+
+    for table in ["blocks", "txs", "logs", "receipts"] {
+        assert_eq!(
+            ch.table_count(table).await.unwrap(),
+            1,
+            "{table} should hold the rewritten batch"
+        );
+    }
+}
+
 #[tokio::test]
 #[serial(clickhouse)]
 async fn test_sink_hex_encoding() {

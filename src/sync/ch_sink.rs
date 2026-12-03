@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, MutexGuard};
 use tracing::{debug, error, info, warn};
@@ -72,6 +73,10 @@ pub struct ClickHouseSink {
     replicated_database: bool,
     /// Serializes destructive repairs with derived-table backfills.
     maintenance_lock: Arc<Mutex<()>>,
+    /// Bumped by every row delete. ClickHouse remembers the tokens of recent
+    /// inserts, so a batch rewritten unchanged after a delete needs tokens
+    /// it has not seen yet.
+    delete_epoch: Arc<AtomicU64>,
 }
 
 /// Canonical base-table rows read from a completed ClickHouse archive range.
@@ -106,13 +111,14 @@ fn exact_block_delete_tables() -> Vec<BlockScopedTable> {
     tables
 }
 
-/// Stable seed for one logical realtime base-table write.
-pub(crate) fn batch_deduplication_seed(blocks: &[BlockRow]) -> Option<String> {
+/// Stable seed for one logical realtime base-table write between deletes.
+fn batch_deduplication_seed(blocks: &[BlockRow], delete_epoch: u64) -> Option<String> {
     if blocks.is_empty() {
         return None;
     }
 
     let mut hasher = Keccak256::new();
+    hasher.update(delete_epoch.to_le_bytes());
     for block in blocks {
         hasher.update(block.num.to_le_bytes());
         hasher.update(&block.hash);
@@ -179,6 +185,7 @@ impl ClickHouseSink {
             database: database.to_string(),
             replicated_database: false,
             maintenance_lock: Arc::new(Mutex::new(())),
+            delete_epoch: Arc::default(),
         })
     }
 
@@ -501,6 +508,12 @@ impl ClickHouseSink {
 
     pub(crate) async fn maintenance_guard(&self) -> MutexGuard<'_, ()> {
         self.maintenance_lock.lock().await
+    }
+
+    /// Deduplication seed for one logical write of `blocks`: retries of the
+    /// write reuse it, and any delete since an earlier write replaces it.
+    pub(crate) fn batch_deduplication_seed(&self, blocks: &[BlockRow]) -> Option<String> {
+        batch_deduplication_seed(blocks, self.delete_epoch.load(Ordering::Acquire))
     }
 
     async fn plan_derived_backfills(&self) -> Result<Vec<DerivedBackfillPlan>> {
@@ -1266,6 +1279,7 @@ impl ClickHouseSink {
         if block_nums.is_empty() {
             return Ok(());
         }
+        self.delete_epoch.fetch_add(1, Ordering::AcqRel);
 
         // Remove the completion marker before dependent data. A retry can then
         // recognize interrupted cleanup and replay the entire canonical block.
@@ -1333,6 +1347,7 @@ impl ClickHouseSink {
     /// assertion, replay would happily start atop ghost rows.
     pub async fn delete_from(&self, block_num: u64) -> Result<()> {
         let _guard = self.maintenance_lock.lock().await;
+        self.delete_epoch.fetch_add(1, Ordering::AcqRel);
         for table in reorg_tables() {
             let sql = format!(
                 "ALTER TABLE {} DELETE WHERE {} >= {}",
@@ -2114,17 +2129,20 @@ mod tests {
             extra_data: None,
             consensus_proposer: None,
         };
-        let ordinary = batch_deduplication_seed(std::slice::from_ref(&block))
+        let ordinary = batch_deduplication_seed(std::slice::from_ref(&block), 0)
             .expect("non-empty writes need a seed");
-        let repeated = batch_deduplication_seed(std::slice::from_ref(&block)).unwrap();
+        let repeated = batch_deduplication_seed(std::slice::from_ref(&block), 0).unwrap();
         assert_eq!(ordinary, repeated);
 
-        assert_eq!(batch_deduplication_seed(&[]), None);
+        assert_eq!(batch_deduplication_seed(&[], 0), None);
 
         let mut changed_block = block.clone();
         changed_block.hash[0] ^= 0xff;
-        let changed = batch_deduplication_seed(&[changed_block]).unwrap();
+        let changed = batch_deduplication_seed(&[changed_block], 0).unwrap();
         assert_ne!(ordinary, changed);
+
+        let after_delete = batch_deduplication_seed(std::slice::from_ref(&block), 1).unwrap();
+        assert_ne!(ordinary, after_delete);
     }
 
     #[test]
