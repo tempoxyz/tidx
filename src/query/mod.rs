@@ -241,9 +241,26 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         /// value, so only its SELECT list is read as a timestamp.
         fn convert_compared(&mut self, expr: &Expr) {
             match expr {
-                Expr::Subquery(query) => self.convert_projection(&query.body),
+                Expr::Subquery(query) => self.convert_query(query),
                 Expr::Nested(inner) => self.convert_compared(inner),
                 _ => self.convert_to_timestamp(expr),
+            }
+        }
+
+        /// A query's result, with the CTEs it defines in scope.
+        fn convert_query(&mut self, query: &Query) {
+            self.register_ctes(query);
+            self.convert_projection(&query.body);
+        }
+
+        fn register_ctes(&mut self, query: &Query) {
+            if let Some(with) = &query.with {
+                for cte in &with.cte_tables {
+                    self.ctes.insert(
+                        cte.alias.name.value.to_ascii_lowercase(),
+                        Arc::new((*cte.query.body).clone()),
+                    );
+                }
             }
         }
 
@@ -279,7 +296,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                     // A wildcard returns the columns of the subqueries and
                     // CTEs it reads from.
                     if wildcard || !qualifiers.is_empty() {
-                        let mut derived: Vec<&SetExpr> = Vec::new();
+                        let mut derived: Vec<&Query> = Vec::new();
                         let mut ctes: Vec<Arc<SetExpr>> = Vec::new();
                         for table in &select.from {
                             let factors = std::iter::once(&table.relation)
@@ -292,7 +309,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                                         alias
                                             .as_ref()
                                             .map(|alias| alias.name.value.to_ascii_lowercase()),
-                                        Some(&*subquery.body),
+                                        Some(&**subquery),
                                         None,
                                     ),
                                     TableFactor::Table { name, alias, .. } => {
@@ -322,8 +339,8 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                                 }
                             }
                         }
-                        for body in derived {
-                            self.convert_projection(body);
+                        for query in derived {
+                            self.convert_query(query);
                         }
                         for body in ctes {
                             self.convert_projection(&body);
@@ -334,7 +351,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                     self.convert_projection(left);
                     self.convert_projection(right);
                 }
-                SetExpr::Query(query) => self.convert_projection(&query.body),
+                SetExpr::Query(query) => self.convert_query(query),
                 _ => {}
             }
         }
@@ -435,14 +452,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
             // Only the outermost SELECT list is returned as text; a literal
             // projected by a subquery or CTE can feed a timestamp comparison.
             self.query_depth += 1;
-            if let Some(with) = &query.with {
-                for cte in &with.cte_tables {
-                    self.ctes.insert(
-                        cte.alias.name.value.to_ascii_lowercase(),
-                        Arc::new((*cte.query.body).clone()),
-                    );
-                }
-            }
+            self.register_ctes(query);
             self.collect_aliases(&query.body);
             if self.query_depth == 1 {
                 self.keep_projection(&query.body);
@@ -580,7 +590,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                 Expr::InSubquery { expr, subquery, .. }
                     if !self.is_text_column(expr) && !Self::is_text_function(expr) =>
                 {
-                    self.convert_projection(&subquery.body);
+                    self.convert_query(subquery);
                 }
                 Expr::InList { expr, list, .. } => {
                     let text_column = self.is_text_column(expr);
@@ -1400,6 +1410,22 @@ mod tests {
                 ),
                 format!(
                     "WITH c AS (SELECT concat({utc}, '') AS since), d AS (SELECT concat({ts}, '') AS label) SELECT num FROM blocks WHERE timestamp >= (SELECT c.* FROM c, d)"
+                ),
+            ),
+            (
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp >= (WITH c AS (SELECT concat({ts}, '') AS since) SELECT * FROM c)"
+                ),
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp >= (WITH c AS (SELECT concat({utc}, '') AS since) SELECT * FROM c)"
+                ),
+            ),
+            (
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp IN (WITH c AS (SELECT concat({ts}, '') AS since) SELECT * FROM c)"
+                ),
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp IN (WITH c AS (SELECT concat({utc}, '') AS since) SELECT * FROM c)"
                 ),
             ),
             (
