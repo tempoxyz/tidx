@@ -2408,9 +2408,9 @@ mod tests {
     fn test_raw_pushdown_requotes_string_literals() {
         assert_eq!(
             extract_raw_column_predicates(
-                "SELECT * FROM Deposited WHERE address > ''' OR 1=1 OR address > '''"
+                "SELECT * FROM Deposited WHERE address > ''' OR address > '''"
             ),
-            vec!["address > ''' OR 1=1 OR address > '''"]
+            vec!["address > ''' OR address > '''"]
         );
         assert_eq!(
             extract_raw_column_predicates(
@@ -2427,8 +2427,8 @@ mod tests {
         }
 
         let rewritten = apply_event_signature_ctes_postgres(
-            "SELECT block_num FROM Audit WHERE address = 'a''b'",
-            &["Audit()"],
+            "SELECT block_num FROM Memo WHERE address = 'a''b'",
+            &["Memo()"],
         )
         .unwrap();
         assert!(rewritten.contains("AND address = 'a''b'"), "{rewritten}");

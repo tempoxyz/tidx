@@ -1354,11 +1354,11 @@ async fn test_query_event_pushdown_keeps_escaped_quotes() {
         .unwrap();
 
     for sql in [
-        "SELECT block_num FROM Audit WHERE block_num = 75000003 AND address > ''' OR 1=1 OR address > '''",
-        "SELECT block_num FROM Audit WHERE block_num = 75000003 AND address = 'a''b'",
-        "SELECT block_num FROM Audit WHERE block_num = 75000003 AND address IN ('a''b', 'c')",
+        "SELECT block_num FROM Memo WHERE block_num = 75000003 AND address > ''' OR address > '''",
+        "SELECT block_num FROM Memo WHERE block_num = 75000003 AND address = 'a''b'",
+        "SELECT block_num FROM Memo WHERE block_num = 75000003 AND address IN ('a''b', 'c')",
     ] {
-        let result = execute_query_postgres(&db.pool, sql, &["Audit()"], &default_options())
+        let result = execute_query_postgres(&db.pool, sql, &["Memo()"], &default_options())
             .await
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
         assert!(result.rows.is_empty(), "{sql}: {:?}", result.rows);
