@@ -60,6 +60,7 @@ use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 
 use super::parser::{AbiType, EventSignature};
+use super::validator::postgres_relation_key;
 
 /// Core tables with a physical block-number column in both stores.
 const CORE_TABLES: [&str; 4] = ["blocks", "txs", "logs", "receipts"];
@@ -1150,7 +1151,7 @@ fn confined_query(
         }
         for cte in &with.cte_tables {
             let floor = confined_query(&cte.query, &ctes, boundary, boundary_ts);
-            ctes.insert(cte.alias.name.value.to_lowercase(), floor);
+            ctes.insert(postgres_relation_key(&cte.alias.name), floor);
         }
     }
     confined_body(&query.body, &ctes, boundary, boundary_ts)
@@ -1199,7 +1200,9 @@ fn confined_select(
             let (name, _) = plain_table(factor)?;
             // CTE outputs may aggregate or rename block columns, so an outer
             // bound proves nothing; only the CTE's own bound counts.
-            if let Some(&cte_floor) = ctes.get(&name.value.to_lowercase()) {
+            // Keyed as PostgreSQL resolves names: a quoted or non-ASCII case
+            // variant of a table name is a different relation.
+            if let Some(&cte_floor) = ctes.get(&postgres_relation_key(&name)) {
                 return cte_floor;
             }
             // Base table or event reference: needs a hot lower bound among
@@ -1978,6 +1981,32 @@ mod tests {
         // The IN-subquery scans logs unbounded.
         assert!(!confined(
             "SELECT 1 FROM txs WHERE block_num >= 29000000 AND hash IN (SELECT tx_hash FROM logs)"
+        ));
+    }
+
+    #[test]
+    fn hot_confined_cte_names_fold_like_postgres() {
+        // A quoted or non-ASCII case variant does not shadow the table.
+        assert!(!confined(
+            "WITH \"LOGS\" AS (SELECT block_num FROM logs WHERE block_num >= 29000000) \
+             SELECT * FROM logs"
+        ));
+        assert!(!confined(
+            "WITH bloc\u{212A}s AS (SELECT num FROM blocks WHERE num >= 29000000) \
+             SELECT * FROM blocks"
+        ));
+        // Unquoted names fold to lowercase; quoted lowercase names match.
+        assert!(confined(
+            "WITH T AS (SELECT block_num FROM logs WHERE block_num >= 29000000) \
+             SELECT count(*) FROM t"
+        ));
+        assert!(confined(
+            "WITH \"t\" AS (SELECT block_num FROM logs WHERE block_num >= 29000000) \
+             SELECT count(*) FROM t"
+        ));
+        assert!(confined(
+            "WITH \"T\" AS (SELECT block_num FROM logs WHERE block_num >= 29000000) \
+             SELECT count(*) FROM \"T\""
         ));
     }
 

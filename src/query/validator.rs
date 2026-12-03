@@ -1455,7 +1455,7 @@ fn validate_table_name(name: &ObjectName, cte_names: &HashSet<String>) -> Result
 
 /// The name PostgreSQL resolves an identifier to: unquoted identifiers fold to
 /// ASCII lowercase, quoted ones keep their exact case.
-fn postgres_relation_key(ident: &sqlparser::ast::Ident) -> String {
+pub(crate) fn postgres_relation_key(ident: &sqlparser::ast::Ident) -> String {
     if ident.quote_style.is_some() {
         ident.value.clone()
     } else {
