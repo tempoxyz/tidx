@@ -1327,6 +1327,47 @@ async fn test_query_event_signature_with_user_cte() {
     assert!(result.columns.contains(&"value".to_string()));
 }
 
+/// Pushed-down string literals keep their doubled quotes, so the event CTE
+/// keeps its selector restriction and the query stays parseable.
+#[tokio::test]
+#[serial(db)]
+async fn test_query_event_pushdown_keeps_escaped_quotes() {
+    let db = TestDb::empty().await;
+    let block_num = 75_000_003_i64;
+    // A log of another event at the same block.
+    let other = EventSignature::parse("Other()").unwrap().topic0.to_vec();
+    let log = tidx::types::LogRow {
+        block_num,
+        block_timestamp: chrono::Utc::now(),
+        tx_hash: vec![0x77; 32],
+        address: vec![0x77; 20],
+        selector: Some(other.clone()),
+        topic0: Some(other),
+        ..Default::default()
+    };
+    let conn = db.pool.get().await.unwrap();
+    conn.execute("DELETE FROM logs WHERE block_num = $1", &[&block_num])
+        .await
+        .unwrap();
+    tidx::sync::writer::write_logs(&db.pool, std::slice::from_ref(&log))
+        .await
+        .unwrap();
+
+    for sql in [
+        "SELECT block_num FROM Audit WHERE block_num = 75000003 AND address > ''' OR 1=1 OR address > '''",
+        "SELECT block_num FROM Audit WHERE block_num = 75000003 AND address = 'a''b'",
+        "SELECT block_num FROM Audit WHERE block_num = 75000003 AND address IN ('a''b', 'c')",
+    ] {
+        let result = execute_query_postgres(&db.pool, sql, &["Audit()"], &default_options())
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(result.rows.is_empty(), "{sql}: {:?}", result.rows);
+    }
+    conn.execute("DELETE FROM logs WHERE block_num = $1", &[&block_num])
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 #[serial(db)]
 async fn test_query_receipts() {

@@ -1116,7 +1116,10 @@ fn extract_raw_predicate(expr: &Expr, predicates: &mut Vec<String>, qualifier: O
             for item in list {
                 if let Expr::Value(v) = item {
                     match &v.value {
-                        Value::SingleQuotedString(s) => values.push(format!("'{s}'")),
+                        Value::SingleQuotedString(s) => match pushdown_string_literal(s) {
+                            Some(literal) => values.push(literal),
+                            None => return,
+                        },
                         Value::Number(n, _) => values.push(n.clone()),
                         _ => return,
                     }
@@ -1189,10 +1192,22 @@ fn qualify_raw_column(column: &str, qualifier: Option<&str>) -> String {
     )
 }
 
+/// Quote a parsed string value for a pushed-down predicate. The parser has
+/// already decoded doubled quotes, so they are doubled again. Values with a
+/// backslash are not pushed down: ClickHouse reads a backslash in a string
+/// literal as an escape and PostgreSQL does not, so no single spelling means
+/// the same value on every engine. The caller's own predicate still applies.
+fn pushdown_string_literal(s: &str) -> Option<String> {
+    if s.contains('\\') {
+        return None;
+    }
+    Some(format!("'{}'", s.replace('\'', "''")))
+}
+
 fn expr_to_sql_literal(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Value(v) => match &v.value {
-            Value::SingleQuotedString(s) => Some(format!("'{s}'")),
+            Value::SingleQuotedString(s) => pushdown_string_literal(s),
             Value::Number(n, _) => Some(n.clone()),
             _ => None,
         },
@@ -2387,6 +2402,37 @@ mod tests {
             ),
             vec!["block_num <= 200"]
         );
+    }
+
+    #[test]
+    fn test_raw_pushdown_requotes_string_literals() {
+        assert_eq!(
+            extract_raw_column_predicates(
+                "SELECT * FROM Deposited WHERE address > ''' OR 1=1 OR address > '''"
+            ),
+            vec!["address > ''' OR 1=1 OR address > '''"]
+        );
+        assert_eq!(
+            extract_raw_column_predicates(
+                "SELECT * FROM Deposited WHERE address = 'a''b' AND tx_hash IN ('c''d', 'e')"
+            ),
+            vec!["address = 'a''b'", "tx_hash IN ('c''d', 'e')"]
+        );
+        // A backslash is an escape on ClickHouse only, so it is not pushed down.
+        for query in [
+            r"SELECT * FROM Deposited WHERE address = 'a\b'",
+            r"SELECT * FROM Deposited WHERE address IN ('a', 'b\')",
+        ] {
+            assert!(extract_raw_column_predicates(query).is_empty(), "{query}");
+        }
+
+        let rewritten = apply_event_signature_ctes_postgres(
+            "SELECT block_num FROM Audit WHERE address = 'a''b'",
+            &["Audit()"],
+        )
+        .unwrap();
+        assert!(rewritten.contains("AND address = 'a''b'"), "{rewritten}");
+        super::super::validator::validate_query(&rewritten).unwrap();
     }
 
     #[test]
