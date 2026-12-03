@@ -1410,6 +1410,15 @@ fn validate_table_factor(
 fn validate_table_name(name: &ObjectName, cte_names: &HashSet<String>) -> Result<()> {
     const BLOCKED_SCHEMAS: &[&str] = &["pg_catalog", "information_schema", "pg_temp", "pg_toast"];
 
+    // ONLY is reserved in PostgreSQL: `FROM ONLY t` reads `t`, while the
+    // generic parser reads a table named `only` with the alias `t`. Only a
+    // quoted "only" names a relation.
+    if let Some(ident) = name.0.first().and_then(|part| part.as_ident()) {
+        if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("only") {
+            return Err(anyhow!("FROM ONLY is not allowed"));
+        }
+    }
+
     let name_parts = object_name_parts(name)?;
     if name_parts.len() > 1 && BLOCKED_SCHEMAS.contains(&name_parts[0].as_str()) {
         return Err(anyhow!(
@@ -2384,6 +2393,22 @@ mod tests {
         assert!(
             validate_query("WITH my_cte AS (SELECT * FROM blocks) SELECT * FROM my_cte").is_ok()
         );
+    }
+
+    #[test]
+    fn test_rejects_from_only() {
+        for sql in [
+            r#"WITH "only" AS (SELECT 1) SELECT * FROM ONLY pg_class"#,
+            r#"WITH "only" AS (SELECT 1) SELECT * FROM only pg_class"#,
+            r#"WITH "only" AS (SELECT 1) SELECT * FROM blocks JOIN ONLY pg_class ON true"#,
+            r#"WITH "only" AS (SELECT 1) SELECT (SELECT count(*) FROM ONLY pg_class)"#,
+            r#"WITH "only" AS (SELECT 1) SELECT * FROM ONLY (pg_class)"#,
+            "SELECT * FROM ONLY blocks",
+        ] {
+            assert!(validate_query(sql).is_err(), "{sql}");
+        }
+        // A quoted "only" is an ordinary name in PostgreSQL too.
+        assert!(validate_query(r#"WITH "only" AS (SELECT 1) SELECT * FROM "only""#).is_ok());
     }
 
     #[test]
