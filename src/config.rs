@@ -219,13 +219,14 @@ fn parse_duration(s: &str) -> Result<chrono::Duration> {
     if n <= 0 {
         anyhow::bail!("duration must be positive");
     }
-    match unit {
-        "d" => Ok(chrono::Duration::days(n)),
-        "h" => Ok(chrono::Duration::hours(n)),
-        "m" => Ok(chrono::Duration::minutes(n)),
-        "s" => Ok(chrono::Duration::seconds(n)),
+    let duration = match unit {
+        "d" => chrono::Duration::try_days(n),
+        "h" => chrono::Duration::try_hours(n),
+        "m" => chrono::Duration::try_minutes(n),
+        "s" => chrono::Duration::try_seconds(n),
         _ => anyhow::bail!("unknown duration unit '{unit}' (use d, h, m, or s)"),
-    }
+    };
+    duration.ok_or_else(|| anyhow::anyhow!("duration '{s}' is too large"))
 }
 
 /// PostgreSQL settings for a chain.
@@ -615,6 +616,52 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_duration_rejects_out_of_range_values() {
+        assert_eq!(parse_duration("30d").unwrap(), chrono::Duration::days(30));
+        assert_eq!(
+            parse_duration("45s").unwrap(),
+            chrono::Duration::seconds(45)
+        );
+        for s in [
+            "106751991168d",
+            "2562047788016h",
+            "153722867280913m",
+            "9223372036854776s",
+            "9223372036854775807d",
+        ] {
+            let err = parse_duration(s).unwrap_err().to_string();
+            assert!(err.contains("too large"), "{s}: {err}");
+        }
+    }
+
+    #[test]
+    fn config_load_rejects_out_of_range_retention() {
+        let dir = std::env::temp_dir().join(format!("tidx-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("duration.toml");
+        std::fs::write(
+            &path,
+            r#"
+            [[chains]]
+            name = "test"
+            chain_id = 1
+            rpc_url = "http://localhost:8545"
+
+            [chains.postgres]
+            url = "postgres://localhost/test"
+
+            [chains.retention]
+            pg_keep = "9223372036854776s"
+            require_clickhouse = false
+            "#,
+        )
+        .unwrap();
+        let err = format!("{:#}", Config::load(&path).unwrap_err());
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(err.contains("too large"), "{err}");
+    }
 
     #[test]
     fn test_chain_config_defaults() {
