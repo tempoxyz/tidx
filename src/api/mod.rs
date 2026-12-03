@@ -756,27 +756,28 @@ async fn handle_query_live(
             }
         }
 
-        let stream_start = tokio::time::Instant::now();
+        let now = tokio::time::Instant::now();
+        let max_deadline = now + max_duration;
+        let mut idle_deadline = now + idle_timeout;
 
         // Stream updates on each new block
         loop {
-            if stream_start.elapsed() >= max_duration {
-                yield Ok(SseEvent::default()
-                    .event("error")
-                    .json_data(serde_json::json!({ "ok": false, "error": "Stream duration limit reached" }))
-                    .unwrap());
-                break;
-            }
+            let deadline = idle_deadline.min(max_deadline);
 
-            match tokio::time::timeout(idle_timeout, rx.recv()).await {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Ok(Ok(update)) => {
                     if update.chain_id != params.chain_id {
+                        // Don't reset idle deadline for other chains
                         continue;
                     }
 
                     if update.block_num <= last_block_num {
+                        idle_deadline = tokio::time::Instant::now() + idle_timeout;
                         continue;
                     }
+
+                    // Reset idle deadline on a matching chain update
+                    idle_deadline = tokio::time::Instant::now() + idle_timeout;
 
                     let start = last_block_num + 1;
                     let end = update.block_num;
@@ -844,10 +845,14 @@ async fn handle_query_live(
                     break;
                 }
                 Err(_) => {
-                    // Idle timeout — no new blocks within the configured window
+                    let msg = if tokio::time::Instant::now() >= max_deadline {
+                        "Stream duration limit reached"
+                    } else {
+                        "Stream idle timeout"
+                    };
                     yield Ok(SseEvent::default()
                         .event("error")
-                        .json_data(serde_json::json!({ "ok": false, "error": "Stream idle timeout" }))
+                        .json_data(serde_json::json!({ "ok": false, "error": msg }))
                         .unwrap());
                     break;
                 }
