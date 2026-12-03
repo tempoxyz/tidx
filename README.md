@@ -1098,7 +1098,7 @@ Outstanding supply per token, derived from `Transfer` events whose sender or rec
 | Column | Type | Description |
 |--------|------|-------------|
 | `token` | `String` | Token contract |
-| `supply` | `Int256` | Cumulative mints − cumulative burns |
+| `supply` | `UInt256` | Cumulative mints − cumulative burns |
 
 ```bash
 curl -G "https://indexer.testnet.tempo.xyz/query" \
