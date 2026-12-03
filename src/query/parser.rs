@@ -27,6 +27,9 @@ const MAX_ABI_TYPE_DEPTH: usize = 10;
 /// Maximum number of `signature` params a single query may carry.
 const MAX_EVENT_SIGNATURES: usize = 16;
 
+/// Maximum combined ABI head size, in bytes, of an event's non-indexed params.
+const MAX_EVENT_DATA_HEAD_BYTES: usize = i32::MAX as usize / 2;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventSignature {
     pub name: String,
@@ -71,6 +74,15 @@ impl EventSignature {
 
         let params_str = &sig[open_paren + 1..close_paren];
         let params = parse_params(params_str)?;
+
+        // Non-indexed params are laid out back to back in the data section;
+        // every decoded offset must fit the engines' integer positions.
+        params
+            .iter()
+            .filter(|p| !p.indexed)
+            .try_fold(0usize, |total, p| total.checked_add(p.ty.head_size()?))
+            .filter(|total| *total <= MAX_EVENT_DATA_HEAD_BYTES)
+            .ok_or_else(|| anyhow!("Invalid signature: event data layout too large"))?;
 
         let canonical = Self::canonical_signature(&name, &params);
         let hash = Keccak256::digest(canonical.as_bytes());
@@ -262,7 +274,7 @@ impl EventSignature {
                 (expr, topic_idx + 1, data_offset)
             } else {
                 let expr = param.ty.data_decode_sql_tiered(data_offset);
-                (expr, topic_idx, data_offset + 32)
+                (expr, topic_idx, data_offset + param.ty.head_size_or_max())
             };
 
             topic_idx = new_topic_idx;
@@ -301,7 +313,7 @@ impl EventSignature {
                 (expr, topic_idx + 1, data_offset)
             } else {
                 let expr = param.ty.data_decode_sql_clickhouse(data_offset);
-                (expr, topic_idx, data_offset + 32)
+                (expr, topic_idx, data_offset + param.ty.head_size_or_max())
             };
 
             topic_idx = new_topic_idx;
@@ -340,7 +352,7 @@ impl EventSignature {
                 (expr, topic_idx + 1, data_offset)
             } else {
                 let expr = param.ty.data_decode_sql_postgres(data_offset);
-                (expr, topic_idx, data_offset + 32)
+                (expr, topic_idx, data_offset + param.ty.head_size_or_max())
             };
 
             topic_idx = new_topic_idx;
@@ -1395,6 +1407,36 @@ impl AbiType {
         }
     }
 
+    /// Whether the type is ABI-dynamic (encoded as an offset into the tail).
+    pub fn is_dynamic(&self) -> bool {
+        match self {
+            AbiType::String | AbiType::Bytes(None) | AbiType::DynamicArray(_) => true,
+            AbiType::FixedArray(inner, _) => inner.is_dynamic(),
+            AbiType::Tuple(types) => types.iter().any(AbiType::is_dynamic),
+            _ => false,
+        }
+    }
+
+    /// Bytes the type occupies in the ABI head: one 32-byte word for scalars
+    /// and dynamic types, the inline elements for static fixed arrays and
+    /// tuples. None if the size overflows.
+    pub fn head_size(&self) -> Option<usize> {
+        if self.is_dynamic() {
+            return Some(32);
+        }
+        match self {
+            AbiType::FixedArray(inner, size) => inner.head_size()?.checked_mul(*size),
+            AbiType::Tuple(types) => types
+                .iter()
+                .try_fold(0usize, |total, ty| total.checked_add(ty.head_size()?)),
+            _ => Some(32),
+        }
+    }
+
+    fn head_size_or_max(&self) -> usize {
+        self.head_size().unwrap_or(MAX_EVENT_DATA_HEAD_BYTES)
+    }
+
     // PostgreSQL decode functions (bytea-based)
 
     pub fn topic_decode_sql_postgres(&self, topic_idx: usize) -> String {
@@ -2213,6 +2255,69 @@ mod tests {
         );
         assert_eq!(filters.get("from"), Some(&"0xABC".to_string()));
         assert_eq!(filters.get("to"), Some(&"0xDEF".to_string()));
+    }
+
+    #[test]
+    fn test_static_fixed_array_advances_data_offset_by_its_words() {
+        let sig = EventSignature::parse("E(uint256[2] items, uint256 amount)").unwrap();
+        assert!(
+            sig.to_cte_sql_postgres()
+                .contains(r#"abi_uint(substring(data FROM 65 FOR 32)) AS "amount""#)
+        );
+        assert!(sig.to_cte_sql_clickhouse().contains(
+            r#"reinterpretAsUInt256(reverse(unhex(substring(data, 131, 64)))) AS "amount""#
+        ));
+        assert!(
+            sig.to_cte_sql_tiered().contains(
+                r#"abi_uint(decode(substring(data FROM 131 FOR 64), 'hex')) AS "amount""#
+            )
+        );
+
+        // Nested static arrays take every inline word; dynamic element types
+        // take one head word and indexed arrays none.
+        let sig = EventSignature::parse(
+            "E(bytes32[2][3] grid, string[2] names, uint8[4] indexed tags, address who)",
+        )
+        .unwrap();
+        assert!(
+            sig.to_cte_sql_postgres()
+                .contains(r#"abi_address(substring(data FROM 225 FOR 32)) AS "who""#)
+        );
+    }
+
+    #[test]
+    fn test_head_size() {
+        assert_eq!(AbiType::parse("uint256").unwrap().head_size(), Some(32));
+        assert_eq!(AbiType::parse("string").unwrap().head_size(), Some(32));
+        assert_eq!(AbiType::parse("uint8[]").unwrap().head_size(), Some(32));
+        assert_eq!(AbiType::parse("address[3]").unwrap().head_size(), Some(96));
+        assert_eq!(
+            AbiType::parse("bytes32[2][2]").unwrap().head_size(),
+            Some(128)
+        );
+        assert_eq!(AbiType::parse("bytes[2]").unwrap().head_size(), Some(32));
+        assert_eq!(
+            AbiType::parse(&format!("uint256[{}]", usize::MAX))
+                .unwrap()
+                .head_size(),
+            None
+        );
+    }
+
+    #[test]
+    fn test_parse_signature_rejects_oversized_data_layout() {
+        for sig in [
+            format!("E(uint256[{}] items)", usize::MAX),
+            "E(uint256[100000000] items)".to_string(),
+        ] {
+            let err = EventSignature::parse(&sig).unwrap_err();
+            assert!(
+                err.to_string().contains("event data layout too large"),
+                "{err}"
+            );
+        }
+        // Indexed arrays live in a topic hash, not in the data section.
+        EventSignature::parse("E(uint256[100000000] indexed items)").unwrap();
     }
 
     #[test]
