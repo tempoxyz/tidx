@@ -17,6 +17,13 @@ pub fn run() -> Result<()> {
     println!("Downloading from {url}...");
 
     let current_exe = env::current_exe().context("Failed to get current executable path")?;
+    // Resolve symlinks so the real binary is replaced, not a link pointing to it.
+    let current_exe = fs::canonicalize(&current_exe).with_context(|| {
+        format!(
+            "Failed to resolve executable path {}",
+            current_exe.display()
+        )
+    })?;
     // Download next to the executable and rename it into place, so the
     // running binary is never written to and a broken download replaces nothing.
     let download = current_exe.with_extension("download");
