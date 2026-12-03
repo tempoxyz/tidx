@@ -218,10 +218,13 @@ impl ClickHouseSink {
     }
 
     /// Detect and repair historical gaps in managed derived tables.
+    ///
+    /// Planning only reads, so it runs without the maintenance lock; each
+    /// range replay takes the lock for its own statement, letting reorg
+    /// deletes run between ranges instead of waiting for the whole repair.
     pub async fn repair_derived_backfill_gaps(&self) -> Result<()> {
-        let _guard = self.maintenance_lock.lock().await;
         let plans = self.plan_derived_backfills().await?;
-        self.run_derived_backfill_plan_locked(plans).await
+        self.run_derived_backfill_plan(plans).await
     }
 
     async fn ensure_schema_objects(&self) -> Result<()> {
@@ -454,16 +457,10 @@ impl ClickHouseSink {
         Ok(())
     }
 
-    /// Execute a planned derived-table backfill.
+    /// Execute a planned derived-table backfill, holding the maintenance lock
+    /// for one range at a time. A replay reads the source as it stands under
+    /// the lock, so a range planned before a reorg delete stays correct.
     pub async fn run_derived_backfill_plan(&self, plans: Vec<DerivedBackfillPlan>) -> Result<()> {
-        let _guard = self.maintenance_lock.lock().await;
-        self.run_derived_backfill_plan_locked(plans).await
-    }
-
-    async fn run_derived_backfill_plan_locked(
-        &self,
-        plans: Vec<DerivedBackfillPlan>,
-    ) -> Result<()> {
         if plans.is_empty() {
             return Ok(());
         }
@@ -485,6 +482,7 @@ impl ClickHouseSink {
                 "Backfilling ClickHouse derived table"
             );
 
+            let _guard = self.maintenance_lock.lock().await;
             self.execute_derived_query_with_retry(
                 &bounded_backfill_sql(&plan),
                 &format!("ClickHouse table {} backfill", plan.target),
@@ -1913,6 +1911,95 @@ fn archive_range_predicate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Derived repair plans without the maintenance lock and takes it only to
+    /// replay a range, so reorg deletes are not held behind the whole scan.
+    #[tokio::test]
+    async fn derived_repair_takes_maintenance_lock_only_to_replay() {
+        let url =
+            std::env::var("CLICKHOUSE_URL").unwrap_or_else(|_| "http://localhost:8123".to_string());
+        let database = format!("tidx_repair_lock_test_{}", std::process::id());
+        let sink = ClickHouseSink::new(&url, &database, None, None).unwrap();
+        if sink.ensure_schema_only().await.is_err() {
+            println!("ClickHouse not available, skipping test");
+            return;
+        }
+
+        let timestamp = chrono::DateTime::from_timestamp(1_705_320_000, 0).unwrap();
+        let transfer_topic =
+            hex::decode("ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef")
+                .unwrap();
+        let topic_address = |byte: u8| {
+            let mut topic = vec![0; 12];
+            topic.extend_from_slice(&[byte; 20]);
+            topic
+        };
+        let logs = (0..2)
+            .map(|i| LogRow {
+                block_num: 1 + i * DERIVED_BACKFILL_BLOCK_BATCH_SIZE,
+                block_timestamp: timestamp,
+                log_idx: 0,
+                tx_idx: 0,
+                tx_hash: vec![i as u8 + 1; 32],
+                address: vec![0xda; 20],
+                selector: Some(transfer_topic.clone()),
+                topic0: Some(transfer_topic.clone()),
+                topic1: Some(topic_address(0xaa)),
+                topic2: Some(topic_address(0xbb)),
+                topic3: None,
+                data: {
+                    let mut data = vec![0; 31];
+                    data.push(100);
+                    data
+                },
+                is_virtual_forward: false,
+            })
+            .collect::<Vec<_>>();
+        sink.write_logs(&logs).await.unwrap();
+        let transfers = || async {
+            sink.client
+                .query("SELECT count() FROM token_transfers FINAL")
+                .fetch_one::<u64>()
+                .await
+                .unwrap()
+        };
+        assert_eq!(transfers().await, 2);
+
+        // Nothing to replay: the repair completes while the lock is held.
+        let guard = sink.maintenance_guard().await;
+        tokio::time::timeout(Duration::from_secs(60), sink.repair_derived_backfill_gaps())
+            .await
+            .expect("planning must not wait for the maintenance lock")
+            .unwrap();
+
+        // With gaps, replay waits for the lock and fills them once it is free.
+        sink.client
+            .query("TRUNCATE TABLE token_transfers")
+            .execute()
+            .await
+            .unwrap();
+        let repair = sink.repair_derived_backfill_gaps();
+        tokio::pin!(repair);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), &mut repair)
+                .await
+                .is_err(),
+            "range replay must wait for the maintenance lock"
+        );
+        assert_eq!(transfers().await, 0);
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(60), repair)
+            .await
+            .expect("repair should finish once the lock is free")
+            .unwrap();
+        assert_eq!(transfers().await, 2);
+
+        sink.base_client
+            .query(&format!("DROP DATABASE IF EXISTS {database}"))
+            .execute()
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn validates_minimum_clickhouse_version() {
