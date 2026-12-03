@@ -221,6 +221,8 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                     self.keep_projection(left);
                     self.keep_projection(right);
                 }
+                // A parenthesized arm of the outermost set operation.
+                SetExpr::Query(query) => self.keep_projection(&query.body),
                 _ => {}
             }
         }
@@ -926,6 +928,12 @@ mod tests {
             convert_timestamp_literals_clickhouse(sql, &[]),
             sql.replace("'2026-07-09T05:30:42+02:00'", "'2026-07-09 03:30:42'")
         );
+    }
+
+    #[test]
+    fn timestamp_literals_in_parenthesized_union_arms_are_kept() {
+        let sql = "(SELECT '2026-07-09T05:30:42+02:00' AS v)                    UNION DISTINCT SELECT '2026-07-09T05:30:42+02:00' AS v";
+        assert_eq!(convert_timestamp_literals_clickhouse(sql, &[]), sql);
     }
 
     #[test]
