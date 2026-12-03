@@ -722,7 +722,7 @@ async fn try_execute_tiered_split(
             Err(e) => return Err(e),
         };
         if hot.row_count as i64 >= eff_limit {
-            return Ok(Some(finish_tiered(hot, None, false, eff_limit, start)));
+            return finish_tiered(hot, None, false, eff_limit, start).map(Some);
         }
         // Hot under-filled: fill the remainder from the ClickHouse archive.
         let Some(ch) = clickhouse.filter(|_| cold_runs) else {
@@ -759,13 +759,7 @@ async fn try_execute_tiered_split(
         return Ok(None);
     }
 
-    Ok(Some(finish_tiered(
-        hot,
-        Some(cold),
-        plan.cold_leads,
-        eff_limit,
-        start,
-    )))
+    finish_tiered(hot, Some(cold), plan.cold_leads, eff_limit, start).map(Some)
 }
 
 /// Plan the tiered split of `sql`, or `None` when it is ineligible or the
@@ -880,13 +874,16 @@ async fn degrade_split_to_fdw(
 
 /// Assemble the stitched tiered result. Hot (PostgreSQL) column names win:
 /// they are byte-identical to the plain-postgres engine's output.
+///
+/// Each arm was read under its own [`MAX_QUERY_RESULT_BYTES`] budget, so the
+/// stitched rows are charged against it again, as a single-engine result is.
 fn finish_tiered(
     hot: QueryResult,
     cold: Option<QueryResult>,
     cold_leads: bool,
     limit: i64,
     start: Instant,
-) -> QueryResult {
+) -> Result<QueryResult> {
     let mut result = hot;
     if let Some(mut cold) = cold {
         if result.columns.is_empty() {
@@ -901,10 +898,17 @@ fn finish_tiered(
         }
         result.rows.truncate(limit.max(0) as usize);
         result.row_count = result.rows.len();
+        let mut result_bytes = 0usize;
+        for row in &result.rows {
+            result_bytes = result_bytes.saturating_add(row_result_bytes(row));
+            if result_bytes > MAX_QUERY_RESULT_BYTES {
+                return Err(result_too_large());
+            }
+        }
     }
     result.engine = Some("tiered".to_string());
     result.query_time_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
-    result
+    Ok(result)
 }
 
 /// PostgreSQL executing entirely over the `ch.*` pg_clickhouse foreign
@@ -1683,6 +1687,37 @@ mod tests {
             engine: None,
             query_time_ms: None,
         }
+    }
+
+    fn pg_result(rows: Vec<Vec<J>>) -> QueryResult {
+        QueryResult {
+            columns: vec!["c0".to_string()],
+            row_count: rows.len(),
+            rows,
+            engine: None,
+            query_time_ms: None,
+        }
+    }
+
+    #[test]
+    fn finish_tiered_charges_stitched_rows_against_the_result_cap() {
+        // Each arm is under the cap on its own; together they are over it.
+        let cell = "x".repeat(MAX_QUERY_RESULT_BYTES / 4);
+        let arm = || pg_result(vec![vec![J::String(cell.clone())]; 3]);
+        for cold_leads in [false, true] {
+            let err = finish_tiered(arm(), Some(arm()), cold_leads, 10, Instant::now())
+                .expect_err("stitched result over the cap");
+            assert_eq!(err.to_string(), result_too_large().to_string());
+        }
+
+        // Rows cut by the limit are not charged.
+        let result = finish_tiered(arm(), Some(arm()), false, 3, Instant::now()).unwrap();
+        assert_eq!(result.row_count, 3);
+        assert_eq!(result.engine.as_deref(), Some("tiered"));
+
+        // The hot arm alone was already charged while it was read.
+        let result = finish_tiered(arm(), None, false, 10, Instant::now()).unwrap();
+        assert_eq!(result.row_count, 3);
     }
 
     #[test]
