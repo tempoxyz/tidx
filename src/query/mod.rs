@@ -467,6 +467,13 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                         self.convert_compared(low);
                         self.convert_compared(high);
                     }
+                    // A value tested against timestamp bounds is a timestamp.
+                    if [low, high]
+                        .iter()
+                        .any(|bound| !self.is_text_column(bound) && !Self::is_text_function(bound))
+                    {
+                        self.convert_compared(expr);
+                    }
                 }
                 Expr::InSubquery { expr, subquery, .. }
                     if !self.is_text_column(expr) && !Self::is_text_function(expr) =>
@@ -513,15 +520,16 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
     );
     // An alias compared with a timestamp converts what it is defined from,
     // including the aliases it is defined from in turn.
-    loop {
-        let before = collector.converted_names.len();
-        for (alias, name) in &collector.alias_refs {
-            if collector.converted_names.contains(alias) {
-                collector.converted_names.insert(name.clone());
+    let mut refs: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (alias, name) in &collector.alias_refs {
+        refs.entry(alias.as_str()).or_default().push(name.as_str());
+    }
+    let mut pending: Vec<String> = collector.converted_names.iter().cloned().collect();
+    while let Some(alias) = pending.pop() {
+        for name in refs.get(alias.as_str()).into_iter().flatten() {
+            if collector.converted_names.insert((*name).to_string()) {
+                pending.push((*name).to_string());
             }
-        }
-        if collector.converted_names.len() == before {
-            break;
         }
     }
     collector.converted.extend(
@@ -980,6 +988,20 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn timestamp_rewrite_follows_long_alias_chains() {
+        let ts = "'2026-07-09T05:30:42+02:00'";
+        let utc = "'2026-07-09 03:30:42'";
+        let chain: String = (1..4000).fold(String::new(), |mut chain, i| {
+            chain.push_str(&format!(", a{} AS a{i}", i - 1));
+            chain
+        });
+        let sql =
+            format!("SELECT concat({ts}, '') AS a0{chain} FROM blocks WHERE timestamp >= a3999");
+        let expected = sql.replacen(ts, utc, 1);
+        assert_eq!(convert_timestamp_literals_clickhouse(&sql, &[]), expected);
+    }
+
     #[tokio::test]
     async fn blocking_permit_outlives_dropped_future() {
         let semaphore = Arc::new(Semaphore::new(1));
@@ -1206,6 +1228,22 @@ mod tests {
             (
                 format!("SELECT concat({ts}, '') AS a, a AS b FROM blocks WHERE timestamp >= b"),
                 format!("SELECT concat({utc}, '') AS a, a AS b FROM blocks WHERE timestamp >= b"),
+            ),
+            (
+                format!(
+                    "SELECT num FROM blocks WHERE concat({ts}, '') BETWEEN timestamp AND now()"
+                ),
+                format!(
+                    "SELECT num FROM blocks WHERE concat({utc}, '') BETWEEN timestamp AND now()"
+                ),
+            ),
+            (
+                format!(
+                    "SELECT num FROM blocks WHERE lower(hash) BETWEEN lower({ts}) AND lower({ts})"
+                ),
+                format!(
+                    "SELECT num FROM blocks WHERE lower(hash) BETWEEN lower({ts}) AND lower({ts})"
+                ),
             ),
             (
                 format!("SELECT lower({ts}) AS h FROM blocks WHERE lower(hash) = h"),
