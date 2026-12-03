@@ -175,6 +175,8 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         literals: Vec<Span>,
         text: Vec<Span>,
         query_depth: usize,
+        aliased: Vec<(Span, String)>,
+        identifiers: HashSet<String>,
     }
 
     impl Collector<'_> {
@@ -202,8 +204,15 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                 SetExpr::Select(select) => {
                     for item in &select.projection {
                         match item {
-                            SelectItem::UnnamedExpr(expr)
-                            | SelectItem::ExprWithAlias { expr, .. } => self.keep(expr),
+                            SelectItem::UnnamedExpr(expr) => self.keep(expr),
+                            SelectItem::ExprWithAlias { expr, alias } => {
+                                // ClickHouse aliases are visible to the whole
+                                // query, so the literal is text only if its
+                                // alias is never referenced.
+                                if let Some(span) = literal_span(expr) {
+                                    self.aliased.push((span, alias.value.to_ascii_lowercase()));
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -237,6 +246,13 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
 
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
             match expr {
+                Expr::Identifier(ident) => {
+                    self.identifiers.insert(ident.value.to_ascii_lowercase());
+                }
+                Expr::CompoundIdentifier(idents) => {
+                    self.identifiers
+                        .extend(idents.iter().map(|ident| ident.value.to_ascii_lowercase()));
+                }
                 Expr::Value(value) if matches!(value.value, Value::SingleQuotedString(_)) => {
                     self.literals.push(value.span);
                 }
@@ -306,9 +322,18 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         literals: Vec::new(),
         text: Vec::new(),
         query_depth: 0,
+        aliased: Vec::new(),
+        identifiers: HashSet::new(),
     };
     let _ = statements.visit(&mut collector);
-    let text: HashSet<Span> = collector.text.into_iter().collect();
+    let mut text: HashSet<Span> = collector.text.into_iter().collect();
+    text.extend(
+        collector
+            .aliased
+            .into_iter()
+            .filter(|(_, alias)| !collector.identifiers.contains(alias))
+            .map(|(span, _)| span),
+    );
     let spans: Vec<Span> = collector
         .literals
         .into_iter()
@@ -892,6 +917,15 @@ mod tests {
                 "{predicate}"
             );
         }
+    }
+
+    #[test]
+    fn timestamp_literals_behind_referenced_aliases_are_rewritten() {
+        let sql = "SELECT '2026-07-09T05:30:42+02:00' AS since, toDateTime64(since, 3) AS parsed,                    toDateTime64((SELECT '2026-07-09T05:30:42+02:00'), 3) FROM blocks";
+        assert_eq!(
+            convert_timestamp_literals_clickhouse(sql, &[]),
+            sql.replace("'2026-07-09T05:30:42+02:00'", "'2026-07-09 03:30:42'")
+        );
     }
 
     #[test]
