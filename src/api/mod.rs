@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock as StdRwLock};
+use std::time::Duration;
 
 use tokio::sync::{RwLock, Semaphore};
 
@@ -61,6 +62,10 @@ pub struct ApiLimits {
     pub max_concurrent_queries: usize,
     /// Live query streams accepted at once.
     pub max_live_connections: usize,
+    /// Idle timeout for live query streams.
+    pub live_idle_timeout: Duration,
+    /// Maximum lifetime for live query streams.
+    pub live_max_duration: Duration,
 }
 
 impl Default for ApiLimits {
@@ -68,6 +73,8 @@ impl Default for ApiLimits {
         Self {
             max_concurrent_queries: MAX_CONCURRENT_API_QUERIES,
             max_live_connections: MAX_LIVE_CONNECTIONS,
+            live_idle_timeout: Duration::from_secs(300),
+            live_max_duration: Duration::from_secs(3600),
         }
     }
 }
@@ -77,6 +84,8 @@ impl From<&HttpConfig> for ApiLimits {
         Self {
             max_concurrent_queries: http.max_concurrent_queries.max(1),
             max_live_connections: http.max_live_connections.max(1),
+            live_idle_timeout: Duration::from_secs(http.live_idle_timeout_secs.max(1)),
+            live_max_duration: Duration::from_secs(http.live_max_duration_secs.max(1)),
         }
     }
 }
@@ -99,6 +108,10 @@ pub struct AppState {
     pub query_permits: Arc<Semaphore>,
     /// Live query streams accepted at once.
     pub max_live_connections: usize,
+    /// Idle timeout for live query streams.
+    pub live_idle_timeout: Duration,
+    /// Maximum lifetime for live query streams.
+    pub live_max_duration: Duration,
 }
 
 impl AppState {
@@ -215,6 +228,8 @@ pub fn router_with_options(
         trusted_cidrs,
         query_permits: Arc::new(Semaphore::new(http_config.max_concurrent_queries.max(1))),
         max_live_connections: http_config.max_live_connections.max(1),
+        live_idle_timeout: Duration::from_secs(http_config.live_idle_timeout_secs.max(1)),
+        live_max_duration: Duration::from_secs(http_config.live_max_duration_secs.max(1)),
     };
 
     Ok(build_router(state, ApiMode::Full))
@@ -274,6 +289,8 @@ pub fn router_shared_with_mode(
         trusted_cidrs,
         query_permits: Arc::new(Semaphore::new(limits.max_concurrent_queries.max(1))),
         max_live_connections: limits.max_live_connections.max(1),
+        live_idle_timeout: limits.live_idle_timeout,
+        live_max_duration: limits.live_max_duration,
     };
 
     build_router(state, mode)
@@ -707,6 +724,8 @@ async fn handle_query_live(
         limit: params.limit.clamp(1, crate::query::HARD_LIMIT_MAX),
     };
     let permits = state.query_permits.clone();
+    let idle_timeout = state.live_idle_timeout;
+    let max_duration = state.live_max_duration;
 
     let stream = async_stream::stream! {
         let mut last_block_num: u64 = 0;
@@ -737,10 +756,20 @@ async fn handle_query_live(
             }
         }
 
+        let stream_start = tokio::time::Instant::now();
+
         // Stream updates on each new block
         loop {
-            match rx.recv().await {
-                Ok(update) => {
+            if stream_start.elapsed() >= max_duration {
+                yield Ok(SseEvent::default()
+                    .event("error")
+                    .json_data(serde_json::json!({ "ok": false, "error": "Stream duration limit reached" }))
+                    .unwrap());
+                break;
+            }
+
+            match tokio::time::timeout(idle_timeout, rx.recv()).await {
+                Ok(Ok(update)) => {
                     if update.chain_id != params.chain_id {
                         continue;
                     }
@@ -805,13 +834,21 @@ async fn handle_query_live(
                     }
                     last_block_num = end;
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
                     yield Ok(SseEvent::default()
                         .event("lagged")
                         .json_data(serde_json::json!({ "skipped": n }))
                         .unwrap());
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    break;
+                }
+                Err(_) => {
+                    // Idle timeout — no new blocks within the configured window
+                    yield Ok(SseEvent::default()
+                        .event("error")
+                        .json_data(serde_json::json!({ "ok": false, "error": "Stream idle timeout" }))
+                        .unwrap());
                     break;
                 }
             }
@@ -1040,6 +1077,8 @@ mod tests {
             trusted_cidrs: Arc::new(std::sync::RwLock::new(Vec::new())),
             query_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_API_QUERIES)),
             max_live_connections: MAX_LIVE_CONNECTIONS,
+            live_idle_timeout: Duration::from_secs(300),
+            live_max_duration: Duration::from_secs(3600),
         };
         assert!(!state.is_trusted_ip(&"127.0.0.1".parse().unwrap()));
     }
@@ -1115,6 +1154,8 @@ mod tests {
             trusted_cidrs: Arc::new(std::sync::RwLock::new(Vec::new())),
             query_permits: Arc::new(Semaphore::new(0)),
             max_live_connections: MAX_LIVE_CONNECTIONS,
+            live_idle_timeout: Duration::from_secs(300),
+            live_max_duration: Duration::from_secs(3600),
         };
         let permits = state.query_permits.clone();
         let params = QueryParams {

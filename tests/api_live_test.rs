@@ -15,6 +15,7 @@ use common::testdb::TestDb;
 use serial_test::serial;
 use tidx::api::{self, inject_block_filter};
 use tidx::broadcast::{BlockUpdate, Broadcaster};
+use tidx::config::HttpConfig;
 use tidx::service::{PostgresQuery, QueryOptions};
 
 fn make_pools(pool: tidx::db::Pool) -> (HashMap<u64, tidx::db::Pool>, u64) {
@@ -641,5 +642,130 @@ fn test_inject_block_filter_where_keyword_in_string_literal() {
     assert!(
         filtered.contains("'WHERE clause test'"),
         "should preserve string literal"
+    );
+}
+
+/// Create a test service with a custom HttpConfig.
+async fn make_test_service_with_config(
+    pools: HashMap<u64, tidx::db::Pool>,
+    chain_id: u64,
+    broadcaster: Arc<Broadcaster>,
+    http_config: &HttpConfig,
+) -> impl Service<Request<Body>, Response = axum::response::Response, Error = std::convert::Infallible>
+{
+    let mut svc: IntoMakeServiceWithConnectInfo<Router, SocketAddr> =
+        api::router_with_options(pools, chain_id, broadcaster, HashMap::new(), http_config)
+            .unwrap()
+            .into_make_service_with_connect_info::<SocketAddr>();
+    svc.call(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[serial(db)]
+async fn test_live_stream_closes_after_idle_timeout() {
+    let db = TestDb::new().await;
+    let broadcaster = Arc::new(Broadcaster::new());
+    let (pools, chain_id) = make_pools(db.pool.clone());
+
+    let http_config = HttpConfig {
+        live_idle_timeout_secs: 1,
+        ..Default::default()
+    };
+    let mut app = make_test_service_with_config(pools, chain_id, broadcaster.clone(), &http_config).await;
+
+    let response = app
+        .call(
+            Request::builder()
+                .method("GET")
+                .uri("/query?sql=SELECT%20num%20FROM%20blocks%20LIMIT%201&chainId=1&live=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Don't send any block updates — the idle timeout should close the stream
+    let body = tokio::time::timeout(
+        Duration::from_secs(10),
+        axum::body::to_bytes(response.into_body(), usize::MAX),
+    )
+    .await
+    .expect("stream should close within idle timeout")
+    .unwrap();
+
+    let body_str = std::str::from_utf8(&body).unwrap();
+    assert!(
+        body_str.contains("event: result"),
+        "should have initial result: {body_str}"
+    );
+    assert!(
+        body_str.contains("Stream idle timeout"),
+        "should close with idle timeout error: {body_str}"
+    );
+}
+
+#[tokio::test]
+#[serial(db)]
+async fn test_live_stream_closes_after_max_duration() {
+    let db = TestDb::new().await;
+    let broadcaster = Arc::new(Broadcaster::new());
+    let (pools, chain_id) = make_pools(db.pool.clone());
+
+    let http_config = HttpConfig {
+        live_idle_timeout_secs: 60,
+        live_max_duration_secs: 1,
+        ..Default::default()
+    };
+    let mut app = make_test_service_with_config(pools, chain_id, broadcaster.clone(), &http_config).await;
+
+    let response = app
+        .call(
+            Request::builder()
+                .method("GET")
+                .uri("/query?sql=SELECT%20num%20FROM%20blocks%20LIMIT%201&chainId=1&live=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Keep sending block updates so idle timeout doesn't fire first
+    let bc = broadcaster.clone();
+    let sender = tokio::spawn(async move {
+        let mut num = 1u64;
+        loop {
+            bc.send(BlockUpdate {
+                chain_id: 1,
+                block_num: num,
+                block_hash: String::new(),
+                tx_count: 0,
+                log_count: 0,
+                timestamp: 0,
+            });
+            num += 1;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+
+    let body = tokio::time::timeout(
+        Duration::from_secs(10),
+        axum::body::to_bytes(response.into_body(), usize::MAX),
+    )
+    .await
+    .expect("stream should close within max duration")
+    .unwrap();
+
+    sender.abort();
+
+    let body_str = std::str::from_utf8(&body).unwrap();
+    assert!(
+        body_str.contains("Stream duration limit reached"),
+        "should close with duration limit error: {body_str}"
     );
 }

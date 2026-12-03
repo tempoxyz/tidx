@@ -554,6 +554,8 @@ mod tests {
             trusted_cidrs: Arc::new(StdRwLock::new(trusted_cidrs)),
             query_permits: Arc::new(Semaphore::new(1)),
             max_live_connections: 20,
+            live_idle_timeout: std::time::Duration::from_secs(300),
+            live_max_duration: std::time::Duration::from_secs(3600),
         }
     }
 
