@@ -731,9 +731,19 @@ async fn handle_query_live(
         let mut last_block_num: u64 = 0;
         let sigs: Vec<&str> = signatures.iter().map(String::as_str).collect();
         let mut block_query: Option<PostgresQuery> = None;
+        let max_deadline = tokio::time::Instant::now() + max_duration;
 
         // Execute initial query (live streaming uses Postgres for realtime data)
-        match tag.clone().scope(execute_live_query(&permits, &pool, &sql, &sigs, &options)).await {
+        let initial = tag.clone().scope(execute_live_query(&permits, &pool, &sql, &sigs, &options));
+        match tokio::time::timeout_at(max_deadline, initial).await {
+            Err(_) => {
+                yield Ok(SseEvent::default()
+                    .event("error")
+                    .json_data(serde_json::json!({ "ok": false, "error": "Stream duration limit reached" }))
+                    .unwrap());
+                return;
+            }
+            Ok(r) => match r {
             Ok(result) => {
                 yield Ok(SseEvent::default()
                     .event("result")
@@ -747,7 +757,7 @@ async fn handle_query_live(
                     .unwrap());
                 return;
             }
-        }
+        }}
 
         // Get current head block
         if let Ok(statuses) = crate::service::get_all_status(&pool).await {
@@ -756,9 +766,7 @@ async fn handle_query_live(
             }
         }
 
-        let now = tokio::time::Instant::now();
-        let max_deadline = now + max_duration;
-        let mut idle_deadline = now + idle_timeout;
+        let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
 
         // Stream updates on each new block
         loop {
@@ -817,6 +825,13 @@ async fn handle_query_live(
                             }
                         }
                         let Some(query) = &block_query else { continue };
+                        if tokio::time::Instant::now() >= max_deadline {
+                            yield Ok(SseEvent::default()
+                                .event("error")
+                                .json_data(serde_json::json!({ "ok": false, "error": "Stream duration limit reached" }))
+                                .unwrap());
+                            return;
+                        }
                         let block_query_run = execute_live_block_query(&permits, &pool, query, block_num as i64, &options);
                         match tag.clone().scope(block_query_run).await {
                             Ok(result) => {
