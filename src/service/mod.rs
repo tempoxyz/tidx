@@ -457,6 +457,11 @@ pub async fn execute_query_tiered(
     // Keep its lexer checks too, so a query the PostgreSQL path rejects can't
     // run there instead.
     crate::query::reject_postgres_lexer_mismatches(sql)?;
+    // PostgreSQL can't take a NUL byte in statement text, so the PostgreSQL
+    // path rejects such a query: don't let it run on ClickHouse instead.
+    if sql.as_bytes().contains(&0) {
+        return Err(anyhow!("PostgreSQL query text cannot contain a NUL byte"));
+    }
     // ClickHouse rejects backslashes in quoted identifiers, so such a query
     // can't run natively there: read the archive through pg_clickhouse.
     let native_ok = !sql.contains('\\')

@@ -243,6 +243,40 @@ async fn test_split_surfaces_hot_postgres_abi_decode_error() {
     );
 }
 
+/// PostgreSQL can't take a NUL character in statement text and the plain
+/// PostgreSQL route rejects it: the tiered route must reject it too instead
+/// of answering from the ClickHouse archive.
+#[tokio::test]
+#[serial(db)]
+async fn test_split_surfaces_nul_in_query_text() {
+    let Some((_ch, db, engine)) = setup_tiered_store().await else {
+        return;
+    };
+
+    for sql in [
+        "SELECT block_num FROM txs WHERE value = '\0' ORDER BY block_num DESC LIMIT 5",
+        "SELECT block_num FROM txs WHERE value = '\0' ORDER BY block_num ASC LIMIT 5",
+    ] {
+        let err = execute_query_tiered(
+            &db.pool,
+            Some(&engine),
+            CHAIN_ID,
+            sql,
+            &[],
+            &QueryOptions {
+                timeout_ms: 10_000,
+                limit: 100,
+            },
+        )
+        .await
+        .expect_err("a NUL character in the query text must surface as an error");
+        assert!(
+            err.to_string().contains("cannot contain a NUL byte"),
+            "expected the NUL character error, got: {err:#}"
+        );
+    }
+}
+
 /// A degraded logs query must keep PostgreSQL's NULL-selector representation:
 /// ClickHouse stores missing selectors as '', which the degrade path rewrites
 /// back to NULL.
