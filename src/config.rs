@@ -581,6 +581,17 @@ impl Config {
             anyhow::bail!("No chains configured. Add at least one [[chains]] section.");
         }
 
+        let mut chain_names = std::collections::HashMap::new();
+        for chain in &config.chains {
+            if let Some(first) = chain_names.insert(chain.chain_id, &chain.name) {
+                anyhow::bail!(
+                    "chains '{first}' and '{}' both use chain_id {}; each [[chains]] entry needs a distinct chain_id",
+                    chain.name,
+                    chain.chain_id
+                );
+            }
+        }
+
         for chain in &config.chains {
             chain
                 .postgres()
@@ -615,6 +626,41 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_load_rejects_duplicate_chain_ids() {
+        let dir = std::env::temp_dir().join(format!("tidx-config-dup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let chain = |name: &str, chain_id: u64| {
+            format!(
+                r#"
+                [[chains]]
+                name = "{name}"
+                chain_id = {chain_id}
+                rpc_url = "http://localhost:8545"
+
+                [chains.postgres]
+                url = "postgres://localhost/{name}"
+                "#
+            )
+        };
+
+        std::fs::write(&path, [chain("a", 1), chain("b", 2)].concat()).unwrap();
+        assert_eq!(Config::load(&path).unwrap().chains.len(), 2);
+
+        std::fs::write(
+            &path,
+            [chain("a", 1), chain("b", 2), chain("c", 1)].concat(),
+        )
+        .unwrap();
+        let err = Config::load(&path).unwrap_err().to_string();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            err.contains("chains 'a' and 'c' both use chain_id 1"),
+            "{err}"
+        );
+    }
 
     #[test]
     fn test_chain_config_defaults() {
