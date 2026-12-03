@@ -1532,14 +1532,16 @@ fn sanitize_db_error(error: &str) -> String {
         error.to_string()
     };
 
+    // Remove connection URIs (scheme://user:password@host:port/db) before
+    // file paths: the path pattern would rewrite their "//user" and "/db"
+    // parts and leave the rest of the URI in place.
+    let error = regex_lite::Regex::new(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s]+")
+        .map(|re| re.replace_all(&error, "[connection]").to_string())
+        .unwrap_or(error);
+
     // Remove file paths (Unix and Windows)
     let error = regex_lite::Regex::new(r"(/[a-zA-Z0-9_./-]+|[A-Z]:\\[a-zA-Z0-9_.\\ -]+)")
         .map(|re| re.replace_all(&error, "[path]").to_string())
-        .unwrap_or(error);
-
-    // Remove potential connection strings
-    let error = regex_lite::Regex::new(r"postgres://[^\s]+")
-        .map(|re| re.replace_all(&error, "[connection]").to_string())
         .unwrap_or(error);
 
     // Remove IP addresses
@@ -2219,14 +2221,17 @@ mod tests {
 
     #[test]
     fn test_sanitize_removes_connection_strings() {
-        // Note: the path regex runs first, so parts of the URL may be matched as paths
-        // The key is that sensitive info (user:pass) is removed
-        let error = "Connection failed: postgres://user:pass@host:5432/db";
-        let sanitized = sanitize_db_error(error);
-        // User credentials should not be visible
-        assert!(!sanitized.contains("user:pass"));
-        // Either [connection] or [path] replacement happened
-        assert!(sanitized.contains("[connection]") || sanitized.contains("[path]"));
+        for uri in [
+            "postgres://user:pass@host:5432/db",
+            "postgresql://user:pass@host:5432/db?sslmode=require",
+            "http://default:pass@clickhouse:8123/?database=tidx",
+        ] {
+            let sanitized = sanitize_db_error(&format!("Connection failed: {uri} (retrying)"));
+            assert_eq!(
+                sanitized, "Connection failed: [connection] (retrying)",
+                "{uri}"
+            );
+        }
     }
 
     #[test]
