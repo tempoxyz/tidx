@@ -177,6 +177,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         query_depth: usize,
         aliased: Vec<(Span, String)>,
         identifiers: HashSet<String>,
+        converted: Vec<Span>,
     }
 
     impl Collector<'_> {
@@ -197,6 +198,17 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
             if let Some(span) = literal_span(expr) {
                 self.text.push(span);
             }
+        }
+
+        /// Every literal under an explicit timestamp conversion is rewritten,
+        /// even one that reaches it through a string function.
+        fn convert_to_timestamp(&mut self, expr: &Expr) {
+            let _ = sqlparser::ast::visit_expressions(expr, |inner| {
+                if let Some(span) = literal_span(inner) {
+                    self.converted.push(span);
+                }
+                ControlFlow::<()>::Continue(())
+            });
         }
 
         fn keep_projection(&mut self, body: &SetExpr) {
@@ -264,18 +276,32 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                     }
                 }
                 Expr::Function(function) => {
-                    let is_text_function = function.name.0.last().is_some_and(|part| {
-                        part.as_ident().is_some_and(|ident| {
-                            CLICKHOUSE_TEXT_FUNCTIONS
-                                .contains(&ident.value.to_ascii_lowercase().as_str())
-                        })
-                    });
+                    let name = function
+                        .name
+                        .0
+                        .last()
+                        .and_then(|part| part.as_ident())
+                        .map(|ident| ident.value.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if ["todate", "totime", "parsedatetime"]
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix))
+                    {
+                        self.convert_to_timestamp(expr);
+                    }
+                    let is_text_function = CLICKHOUSE_TEXT_FUNCTIONS.contains(&name.as_str());
                     if is_text_function && let FunctionArguments::List(list) = &function.args {
                         for arg in &list.args {
                             if let FunctionArg::Unnamed(FunctionArgExpr::Expr(arg)) = arg {
                                 self.keep(arg);
                             }
                         }
+                    }
+                }
+                Expr::Cast { data_type, .. } => {
+                    let ty = data_type.to_string().to_ascii_lowercase();
+                    if ty.contains("date") || ty.contains("time") {
+                        self.convert_to_timestamp(expr);
                     }
                 }
                 Expr::Like { expr, pattern, .. }
@@ -326,6 +352,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         query_depth: 0,
         aliased: Vec::new(),
         identifiers: HashSet::new(),
+        converted: Vec::new(),
     };
     let _ = statements.visit(&mut collector);
     let mut text: HashSet<Span> = collector.text.into_iter().collect();
@@ -336,6 +363,9 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
             .filter(|(_, alias)| !collector.identifiers.contains(alias))
             .map(|(span, _)| span),
     );
+    for span in &collector.converted {
+        text.remove(span);
+    }
     let spans: Vec<Span> = collector
         .literals
         .into_iter()
@@ -927,6 +957,18 @@ mod tests {
         assert_eq!(
             convert_timestamp_literals_clickhouse(sql, &[]),
             sql.replace("'2026-07-09T05:30:42+02:00'", "'2026-07-09 03:30:42'")
+        );
+    }
+
+    #[test]
+    fn timestamp_literals_under_timestamp_conversions_are_rewritten() {
+        let ts = "'2026-07-09T05:30:42+02:00'";
+        let sql = format!(
+            "SELECT toDateTime64(concat({ts}, ''), 3),              CAST(lower({ts}) AS DateTime64(3)), parseDateTimeBestEffort(trim({ts}))"
+        );
+        assert_eq!(
+            convert_timestamp_literals_clickhouse(&sql, &[]),
+            sql.replace(ts, "'2026-07-09 03:30:42'")
         );
     }
 
