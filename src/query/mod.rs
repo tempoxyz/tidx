@@ -178,6 +178,8 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         aliased: Vec<(Span, String)>,
         identifiers: HashSet<String>,
         converted: Vec<Span>,
+        converted_names: HashSet<String>,
+        alias_literals: Vec<(String, Span)>,
     }
 
     impl Collector<'_> {
@@ -232,9 +234,6 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
             }
         }
 
-        /// Every literal under an explicit timestamp conversion, or compared
-        /// with something other than text, is rewritten, even one that
-        /// reaches it through a string function.
         /// A value compared with a timestamp. A subquery's result is the
         /// value, so only its SELECT list is read as a timestamp.
         fn convert_compared(&mut self, expr: &Expr) {
@@ -267,13 +266,45 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
             }
         }
 
+        /// Every literal under an explicit timestamp conversion, or compared
+        /// with something other than text, is rewritten, even one that
+        /// reaches it through a string function or an alias.
         fn convert_to_timestamp(&mut self, expr: &Expr) {
             let _ = sqlparser::ast::visit_expressions(expr, |inner| {
                 if let Some(span) = literal_span(inner) {
                     self.converted.push(span);
                 }
+                if let Expr::Identifier(ident) = inner {
+                    self.converted_names
+                        .insert(ident.value.to_ascii_lowercase());
+                }
                 ControlFlow::<()>::Continue(())
             });
+        }
+
+        /// Literals under each aliased SELECT item, by alias.
+        fn collect_aliases(&mut self, body: &SetExpr) {
+            match body {
+                SetExpr::Select(select) => {
+                    for item in &select.projection {
+                        if let SelectItem::ExprWithAlias { expr, alias } = item {
+                            let alias = alias.value.to_ascii_lowercase();
+                            let _ = sqlparser::ast::visit_expressions(expr, |inner| {
+                                if let Some(span) = literal_span(inner) {
+                                    self.alias_literals.push((alias.clone(), span));
+                                }
+                                ControlFlow::<()>::Continue(())
+                            });
+                        }
+                    }
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.collect_aliases(left);
+                    self.collect_aliases(right);
+                }
+                SetExpr::Query(query) => self.collect_aliases(&query.body),
+                _ => {}
+            }
         }
 
         fn keep_projection(&mut self, body: &SetExpr) {
@@ -312,6 +343,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
             // Only the outermost SELECT list is returned as text; a literal
             // projected by a subquery or CTE can feed a timestamp comparison.
             self.query_depth += 1;
+            self.collect_aliases(&query.body);
             if self.query_depth == 1 {
                 self.keep_projection(&query.body);
             }
@@ -446,6 +478,8 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         aliased: Vec::new(),
         identifiers: HashSet::new(),
         converted: Vec::new(),
+        converted_names: HashSet::new(),
+        alias_literals: Vec::new(),
     };
     let _ = statements.visit(&mut collector);
     let mut text: HashSet<Span> = collector.text.into_iter().collect();
@@ -455,6 +489,14 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
             .into_iter()
             .filter(|(_, alias)| !collector.identifiers.contains(alias))
             .map(|(span, _)| span),
+    );
+    // An alias compared with a timestamp converts what it is defined from.
+    collector.converted.extend(
+        collector
+            .alias_literals
+            .iter()
+            .filter(|(alias, _)| collector.converted_names.contains(alias))
+            .map(|(_, span)| *span),
     );
     for span in &collector.converted {
         text.remove(span);
@@ -1111,6 +1153,14 @@ mod tests {
             (
                 format!("SELECT num FROM blocks WHERE lower(hash) IN (SELECT lower({ts}))"),
                 format!("SELECT num FROM blocks WHERE lower(hash) IN (SELECT lower({ts}))"),
+            ),
+            (
+                format!("SELECT concat({ts}, '') AS since FROM blocks WHERE timestamp >= since"),
+                format!("SELECT concat({utc}, '') AS since FROM blocks WHERE timestamp >= since"),
+            ),
+            (
+                format!("SELECT lower({ts}) AS h FROM blocks WHERE lower(hash) = h"),
+                format!("SELECT lower({ts}) AS h FROM blocks WHERE lower(hash) = h"),
             ),
             (
                 format!("SELECT num FROM blocks WHERE equals(lower(hash), lower({ts}))"),
