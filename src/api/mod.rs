@@ -688,6 +688,14 @@ type SseStream = std::pin::Pin<Box<dyn Stream<Item = Result<SseEvent, Infallible
 /// Maximum blocks to catch up in a single update (prevents query multiplication attack)
 const MAX_CATCHUP_BLOCKS: u64 = 10;
 
+/// Compute an instant `duration` from now, clamping to avoid overflow on
+/// very large configured values.
+fn deadline_from_now(duration: Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(duration)
+        .unwrap_or(now + Duration::from_secs(100 * 365 * 24 * 3600))
+}
+
 async fn handle_query_live(
     state: AppState,
     params: QueryParams,
@@ -731,7 +739,7 @@ async fn handle_query_live(
         let mut last_block_num: u64 = 0;
         let sigs: Vec<&str> = signatures.iter().map(String::as_str).collect();
         let mut block_query: Option<PostgresQuery> = None;
-        let max_deadline = tokio::time::Instant::now() + max_duration;
+        let max_deadline = deadline_from_now(max_duration);
 
         // Execute initial query (live streaming uses Postgres for realtime data)
         let initial = tag.clone().scope(execute_live_query(&permits, &pool, &sql, &sigs, &options));
@@ -760,13 +768,13 @@ async fn handle_query_live(
         }}
 
         // Get current head block
-        if let Ok(statuses) = crate::service::get_all_status(&pool).await {
+        if let Ok(Ok(statuses)) = tokio::time::timeout_at(max_deadline, crate::service::get_all_status(&pool)).await {
             if let Some(s) = statuses.first() {
                 last_block_num = s.synced_num as u64;
             }
         }
 
-        let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
+        let mut idle_deadline = deadline_from_now(idle_timeout);
 
         // Stream updates on each new block
         loop {
@@ -780,12 +788,12 @@ async fn handle_query_live(
                     }
 
                     if update.block_num <= last_block_num {
-                        idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                        idle_deadline = deadline_from_now(idle_timeout);
                         continue;
                     }
 
                     // Reset idle deadline on a matching chain update
-                    idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                    idle_deadline = deadline_from_now(idle_timeout);
 
                     let start = last_block_num + 1;
                     let end = update.block_num;
@@ -1212,5 +1220,60 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(String::from_utf8_lossy(&event).starts_with("event: error"));
+    }
+
+    #[test]
+    fn deadline_from_now_does_not_panic_on_max_duration() {
+        // Very large configured durations must not panic on Instant overflow.
+        let d = deadline_from_now(Duration::from_secs(u64::MAX));
+        assert!(d > tokio::time::Instant::now());
+    }
+
+    #[tokio::test]
+    async fn test_live_stream_with_max_duration_values_does_not_panic() {
+        // AppState with u64::MAX-second timeouts must not panic when a
+        // live stream is opened.
+        let broadcaster = Arc::new(Broadcaster::new());
+        let _receivers: Vec<_> = (0..20).map(|_| broadcaster.subscribe()).collect();
+        let state = AppState {
+            pools: Arc::new(RwLock::new(HashMap::new())),
+            default_chain_id: 1,
+            broadcaster,
+            clickhouse_configs: Arc::new(RwLock::new(HashMap::new())),
+            clickhouse_engines: Arc::new(RwLock::new(HashMap::new())),
+            trusted_cidrs: Arc::new(std::sync::RwLock::new(Vec::new())),
+            query_permits: Arc::new(Semaphore::new(1)),
+            max_live_connections: MAX_LIVE_CONNECTIONS,
+            live_idle_timeout: Duration::from_secs(u64::MAX),
+            live_max_duration: Duration::from_secs(u64::MAX),
+        };
+        // The capacity is full so the stream returns an error event immediately
+        // without reaching the deadline arithmetic; this verifies construction
+        // doesn't panic. The deadline helper is tested separately above.
+        let sse = handle_query_live(
+            state,
+            QueryParams {
+                sql: "SELECT 1".to_string(),
+                chain_id: 1,
+                live: true,
+                timeout_ms: 1_000,
+                limit: 1,
+                engine: None,
+                source: None,
+            },
+            vec![],
+            QueryTag::new("query.live", None, None),
+        )
+        .await;
+        let response = sse.into_response();
+        let body = tokio::time::timeout(
+            Duration::from_secs(1),
+            axum::body::to_bytes(response.into_body(), usize::MAX),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("Live stream capacity reached"), "got: {text}");
     }
 }
