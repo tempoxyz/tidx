@@ -920,7 +920,7 @@ pub async fn detect_gaps(pool: &Pool, below: u64) -> Result<Vec<(u64, u64)>> {
             WITH numbered AS (
                 SELECT num, LAG(num) OVER (ORDER BY num) as prev_num
                 FROM blocks
-                WHERE num <= $1
+                WHERE num >= 0 AND num <= $1
             )
             SELECT prev_num + 1 as gap_start, num - 1 as gap_end
             FROM numbered
@@ -1127,13 +1127,15 @@ pub async fn detect_all_gaps(pool: &Pool, floor: u64, tip_num: u64) -> Result<Ve
     let floor = floor.max(1);
     let conn = pool.get().await?;
 
-    // Lowest stored block, unfiltered: a stored block at/below the floor
-    // (e.g. genesis 0) means there is no leading gap; detect_gaps already
-    // reports discontinuities above it.
+    // Lowest stored block, not limited to the floor: a stored block at/below
+    // the floor (e.g. genesis 0) means there is no leading gap; detect_gaps
+    // already reports discontinuities above it. Negative numbers are not
+    // block heights and would wrap when read back as u64.
+    let tip = tip_num.min(i64::MAX as u64) as i64;
     let bounds = conn
         .query_one(
-            "SELECT MIN(num), MAX(num) FROM blocks WHERE num <= $1",
-            &[&(tip_num as i64)],
+            "SELECT MIN(num), MAX(num) FROM blocks WHERE num >= 0 AND num <= $1",
+            &[&tip],
         )
         .await?;
     let min_block: Option<i64> = bounds.get(0);

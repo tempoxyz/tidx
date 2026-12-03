@@ -121,6 +121,41 @@ async fn test_detect_all_gaps_genesis_present() {
 
 #[tokio::test]
 #[serial(db)]
+async fn test_detect_all_gaps_ignores_negative_block_numbers() {
+    let db = TestDb::empty().await;
+    db.truncate_all().await;
+
+    let conn = db.pool.get().await.expect("Failed to get connection");
+    // A header number above i64::MAX is stored as a negative num.
+    for num in [-9i64, 5, 6, 10] {
+        conn.execute(
+            r#"INSERT INTO blocks (num, hash, parent_hash, timestamp, timestamp_ms, gas_limit, gas_used, miner)
+               VALUES ($1, $2, $3, NOW(), $4, 1000000, 100000, $5)"#,
+            &[
+                &num,
+                &vec![num as u8; 32],
+                &vec![(num.saturating_sub(1)) as u8; 32],
+                &(num * 1000),
+                &vec![0u8; 20],
+            ],
+        )
+        .await
+        .expect("Failed to insert block");
+    }
+
+    let gaps = detect_all_gaps(&db.pool, 1, 12)
+        .await
+        .expect("Failed to detect gaps");
+    assert_eq!(gaps, vec![(11, 12), (7, 9), (1, 4)]);
+
+    let gaps = detect_gaps(&db.pool, 12)
+        .await
+        .expect("Failed to detect gaps");
+    assert_eq!(gaps, vec![(7, 9)]);
+}
+
+#[tokio::test]
+#[serial(db)]
 async fn test_detect_all_gaps_multiple_gaps_sorted_by_recency() {
     let db = TestDb::empty().await;
     db.truncate_all().await;
