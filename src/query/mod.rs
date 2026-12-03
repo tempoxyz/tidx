@@ -64,27 +64,127 @@ static TS_LITERAL_RE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+/// DateTime64 columns of the ClickHouse schema.
+const CLICKHOUSE_TIMESTAMP_COLUMNS: &[&str] = &["block_timestamp", "timestamp"];
+
 /// Rewrite RFC 3339 timestamp literals (offset-suffixed, e.g.
 /// '2026-07-09T03:30:42+00:00') to ClickHouse-parseable UTC form
 /// ('2026-07-09 03:30:42'). PostgreSQL accepts both; ClickHouse rejects
 /// offsets when comparing against DateTime64 columns (stored as UTC).
+///
+/// Only literals compared with a timestamp column (=, <>, <, <=, >, >=,
+/// BETWEEN or IN) are rewritten; any other string is left as written. SQL
+/// that does not parse is returned unchanged.
 pub fn convert_timestamp_literals_clickhouse(sql: &str) -> String {
-    use chrono::{DateTime, SecondsFormat, Utc};
-    TS_LITERAL_RE
-        .replace_all(sql, |c: &regex_lite::Captures<'_>| {
-            let rfc3339 = format!("{}T{}{}", &c[1], &c[2], &c[3]);
-            match DateTime::parse_from_rfc3339(&rfc3339) {
-                Ok(dt) => {
-                    let utc = dt
-                        .with_timezone(&Utc)
-                        .to_rfc3339_opts(SecondsFormat::AutoSi, true);
-                    // '2026-07-09T03:30:42Z' → '2026-07-09 03:30:42'
-                    format!("'{}'", utc.trim_end_matches('Z').replace('T', " "))
+    use sqlparser::ast::{BinaryOperator, Value, visit_expressions};
+
+    if !TS_LITERAL_RE.is_match(sql) {
+        return sql.to_string();
+    }
+    let Ok(statements) = Parser::parse_sql(&ClickHouseDialect {}, sql) else {
+        return sql.to_string();
+    };
+
+    fn is_timestamp_column(expr: &Expr) -> bool {
+        let name = match expr {
+            Expr::Identifier(ident) => ident,
+            Expr::CompoundIdentifier(idents) => match idents.last() {
+                Some(ident) => ident,
+                None => return false,
+            },
+            Expr::Nested(inner) => return is_timestamp_column(inner),
+            _ => return false,
+        };
+        CLICKHOUSE_TIMESTAMP_COLUMNS
+            .iter()
+            .any(|column| name.value.eq_ignore_ascii_case(column))
+    }
+    let mut literals = Vec::new();
+    let mut push_literal = |expr: &Expr| {
+        if let Expr::Value(value) = expr
+            && matches!(value.value, Value::SingleQuotedString(_))
+        {
+            literals.push(value.span);
+        }
+    };
+    let _ = visit_expressions(&statements, |expr| {
+        match expr {
+            Expr::BinaryOp {
+                left,
+                op:
+                    BinaryOperator::Eq
+                    | BinaryOperator::NotEq
+                    | BinaryOperator::Lt
+                    | BinaryOperator::LtEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq,
+                right,
+            } => {
+                if is_timestamp_column(left) {
+                    push_literal(right);
                 }
-                Err(_) => c[0].to_string(),
+                if is_timestamp_column(right) {
+                    push_literal(left);
+                }
             }
+            Expr::Between {
+                expr, low, high, ..
+            } if is_timestamp_column(expr) => {
+                push_literal(low);
+                push_literal(high);
+            }
+            Expr::InList { expr, list, .. } if is_timestamp_column(expr) => {
+                list.iter().for_each(&mut push_literal);
+            }
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+
+    let mut ranges: Vec<(usize, usize)> = literals
+        .into_iter()
+        .filter_map(|span| {
+            Some((
+                byte_index_for_location(sql, span.start)?,
+                byte_index_for_location(sql, span.end)?,
+            ))
         })
-        .into_owned()
+        .collect();
+    ranges.sort_unstable();
+    ranges.dedup();
+
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0;
+    for (start, end) in ranges {
+        if start < last || end > sql.len() {
+            continue;
+        }
+        let Some(utc) = timestamp_literal_to_utc(&sql[start..end]) else {
+            continue;
+        };
+        out.push_str(&sql[last..start]);
+        out.push_str(&utc);
+        last = end;
+    }
+    out.push_str(&sql[last..]);
+    out
+}
+
+/// The UTC form of one quoted RFC 3339 literal with an offset, or None if
+/// the token is anything else.
+fn timestamp_literal_to_utc(token: &str) -> Option<String> {
+    use chrono::{DateTime, SecondsFormat, Utc};
+    let c = TS_LITERAL_RE.captures(token)?;
+    if c.get(0)?.as_str() != token {
+        return None;
+    }
+    let rfc3339 = format!("{}T{}{}", &c[1], &c[2], &c[3]);
+    let utc = DateTime::parse_from_rfc3339(&rfc3339)
+        .ok()?
+        .with_timezone(&Utc)
+        .to_rfc3339_opts(SecondsFormat::AutoSi, true);
+    // '2026-07-09T03:30:42Z' → '2026-07-09 03:30:42'
+    Some(format!("'{}'", utc.trim_end_matches('Z').replace('T', " ")))
 }
 
 #[derive(Default)]
@@ -482,40 +582,75 @@ mod tests {
         assert_eq!(semaphore.available_permits(), 1);
     }
 
+    fn ts_rewrite(predicate: &str) -> String {
+        let sql = convert_timestamp_literals_clickhouse(&format!(
+            "SELECT num FROM blocks WHERE {predicate}"
+        ));
+        sql.strip_prefix("SELECT num FROM blocks WHERE ")
+            .unwrap()
+            .to_string()
+    }
+
     #[test]
     fn timestamp_literals_utc_offset() {
         assert_eq!(
-            convert_timestamp_literals_clickhouse("ts >= '2026-07-09T03:30:42+00:00'"),
-            "ts >= '2026-07-09 03:30:42'"
+            ts_rewrite("timestamp >= '2026-07-09T03:30:42+00:00'"),
+            "timestamp >= '2026-07-09 03:30:42'"
         );
         assert_eq!(
-            convert_timestamp_literals_clickhouse("ts >= '2026-07-09T03:30:42Z'"),
-            "ts >= '2026-07-09 03:30:42'"
+            ts_rewrite("timestamp >= '2026-07-09T03:30:42Z'"),
+            "timestamp >= '2026-07-09 03:30:42'"
         );
     }
 
     #[test]
     fn timestamp_literals_nonzero_offset_converts_to_utc() {
         assert_eq!(
-            convert_timestamp_literals_clickhouse("ts < '2026-07-09T05:30:42+02:00'"),
-            "ts < '2026-07-09 03:30:42'"
+            ts_rewrite("b.block_timestamp < '2026-07-09T05:30:42+02:00'"),
+            "b.block_timestamp < '2026-07-09 03:30:42'"
         );
     }
 
     #[test]
     fn timestamp_literals_fractional_seconds() {
         assert_eq!(
-            convert_timestamp_literals_clickhouse("ts = '2026-07-09T03:30:42.123+00:00'"),
-            "ts = '2026-07-09 03:30:42.123'"
+            ts_rewrite("block_timestamp = '2026-07-09T03:30:42.123+00:00'"),
+            "block_timestamp = '2026-07-09 03:30:42.123'"
         );
     }
 
     #[test]
     fn timestamp_literals_space_separator() {
         assert_eq!(
-            convert_timestamp_literals_clickhouse("ts >= '2026-07-09 03:30:42+00:00'"),
-            "ts >= '2026-07-09 03:30:42'"
+            ts_rewrite("'2026-07-09 03:30:42+00:00' <= BLOCK_TIMESTAMP"),
+            "'2026-07-09 03:30:42' <= BLOCK_TIMESTAMP"
         );
+    }
+
+    #[test]
+    fn timestamp_literals_between_and_in_lists() {
+        assert_eq!(
+            ts_rewrite(
+                "timestamp BETWEEN '2026-07-09T03:30:42Z' AND '2026-07-09T05:30:42+02:00' \
+                 OR (block_timestamp) IN ('2026-07-09T04:30:42+01:00', '2026-07-10 00:00:00')"
+            ),
+            "timestamp BETWEEN '2026-07-09 03:30:42' AND '2026-07-09 03:30:42' \
+                 OR (block_timestamp) IN ('2026-07-09 03:30:42', '2026-07-10 00:00:00')"
+        );
+    }
+
+    #[test]
+    fn timestamp_literals_used_as_text_are_kept() {
+        let ts = "'2026-07-09T05:30:42+02:00'";
+        let sql = format!(
+            "WITH Note AS (SELECT 'x' AS memo, now64(3) AS block_timestamp) \
+             SELECT {ts} AS label, length({ts}) AS n, concat(memo, {ts}) \
+             FROM Note WHERE memo = {ts} AND memo IN ({ts}) \
+             AND block_timestamp > {ts}"
+        );
+        let rewritten = convert_timestamp_literals_clickhouse(&sql);
+        assert_eq!(rewritten.matches(ts).count(), 5, "{rewritten}");
+        assert!(rewritten.ends_with("AND block_timestamp > '2026-07-09 03:30:42'"));
     }
 
     #[test]
@@ -732,14 +867,19 @@ mod tests {
     #[test]
     fn timestamp_literals_untouched() {
         // No offset: already ClickHouse-parseable.
-        for sql in [
-            "ts >= '2026-07-09 03:30:42'",
-            "ts >= '2026-07-09T03:30:42'",
-            "name = 'not a timestamp'",
+        for predicate in [
+            "timestamp >= '2026-07-09 03:30:42'",
+            "timestamp >= '2026-07-09T03:30:42'",
+            "timestamp = 'not a timestamp'",
             "v = '0x2026'",
+            // A doubled quote is part of the literal, not its end.
+            "timestamp = 'a''2026-07-09T03:30:42Z'",
         ] {
-            assert_eq!(convert_timestamp_literals_clickhouse(sql), sql);
+            assert_eq!(ts_rewrite(predicate), predicate);
         }
+        // SQL that does not parse is left as written.
+        let sql = "SELECT FROM WHERE timestamp > '2026-07-09T03:30:42Z'";
+        assert_eq!(convert_timestamp_literals_clickhouse(sql), sql);
     }
 
     #[test]
