@@ -397,6 +397,48 @@ async fn test_sync_range_stops_at_reorg() {
     assert_stored_chain(&db.pool, &fork_b, fork_point).await;
 }
 
+/// A reorg that forks below a missing height must still delete the orphaned
+/// blocks stored under that height.
+#[tokio::test]
+#[serial(db)]
+async fn test_reorg_below_a_gap_deletes_orphans_under_it() {
+    let db = TestDb::empty().await;
+    db.truncate_all().await;
+
+    // Fork A is stored except block 11; fork B replaces everything above 6.
+    let fork_point = 6;
+    let fork_a = extend(Vec::new(), FORK_A, 20);
+    let fork_b = extend(fork_a[..=fork_point].to_vec(), FORK_B, 24);
+
+    let (node, rpc_url) = start_node(fork_a).await;
+    let engine = new_engine(&db.pool, &rpc_url).await;
+    engine
+        .sync_range(1, 10)
+        .await
+        .expect("Failed to sync fork A below the gap");
+    engine
+        .sync_range(12, 20)
+        .await
+        .expect("Failed to sync fork A above the gap");
+
+    node.lock().unwrap().canonical = fork_b.clone();
+    let err = engine
+        .sync_range(21, 24)
+        .await
+        .expect_err("Fork B batch was written on top of fork A");
+    assert_eq!(
+        err.to_string(),
+        "Reorg detected at block 21: the stored chain was rewound to the fork point"
+    );
+    assert_stored_chain(&db.pool, &fork_b[..=fork_point], fork_point).await;
+
+    engine
+        .sync_range(7, 24)
+        .await
+        .expect("Failed to sync fork B from the fork point");
+    assert_stored_chain(&db.pool, &fork_b, fork_point).await;
+}
+
 #[tokio::test]
 #[serial(db)]
 async fn test_rewind_tip_num_only_lowers() {

@@ -1202,7 +1202,11 @@ pub async fn delete_blocks_from(pool: &Pool, from_block: u64) -> Result<u64> {
 
 /// Find the fork point by walking back from a mismatch until we find a matching hash.
 /// Returns the last block number where the stored hash matches the chain.
-/// If no match is found within max_depth, returns None.
+///
+/// Heights with no stored block are skipped, since stored blocks below them
+/// can still be orphaned. When no stored block remains below a missing
+/// height within the window, that height is returned: everything stored
+/// above it diverged. If neither is found within max_depth, returns None.
 pub async fn find_fork_point(
     pool: &Pool,
     rpc: &super::fetcher::RpcClient,
@@ -1210,6 +1214,8 @@ pub async fn find_fork_point(
     max_depth: u64,
 ) -> Result<Option<u64>> {
     let min_block = mismatch_block.saturating_sub(max_depth).max(1);
+    // Highest missing height with no diverged stored block below it so far.
+    let mut missing = None;
 
     for block_num in (min_block..mismatch_block).rev() {
         let stored_hash = get_block_hash(pool, block_num).await?;
@@ -1222,13 +1228,13 @@ pub async fn find_fork_point(
             if stored == rpc_hash {
                 return Ok(Some(block_num));
             }
+            missing = None;
         } else {
-            // No stored block at this height - this is the fork point
-            return Ok(Some(block_num));
+            missing.get_or_insert(block_num);
         }
     }
 
-    Ok(None)
+    Ok(missing)
 }
 
 #[cfg(test)]
