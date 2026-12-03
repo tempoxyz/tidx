@@ -1024,12 +1024,18 @@ fn order_direction(query: &Query, relations: &[SplitRelation]) -> Option<Option<
 
 // ─── Split-ineligible routing: hot-window confinement ──────────────────────
 
-/// Block-number columns whose lower bounds can confine a query to the hot
-/// PostgreSQL window.
-const BLOCK_BOUND_COLUMNS: &[&str] = &["block_num", "block_number", "num"];
+/// The block-number column whose lower bound can confine a scan to the hot
+/// PostgreSQL window, and its timestamp column, compared against the
+/// boundary block's timestamp.
+#[derive(Clone, Copy)]
+struct BoundColumns {
+    block: &'static str,
+    ts: &'static str,
+}
 
-/// Timestamp columns, compared against the boundary block's timestamp.
-const TS_BOUND_COLUMNS: &[&str] = &["block_timestamp", "timestamp"];
+/// Event signatures by lowercased name (event references match
+/// case-insensitively).
+type EventMap = HashMap<String, EventSignature>;
 
 /// Aggregate functions that mark a query as an aggregation shape.
 const AGGREGATE_FUNCTIONS: &[&str] = &["count", "sum", "avg", "min", "max"];
@@ -1066,8 +1072,13 @@ impl Floor {
 /// Whether every table scan in the query is provably bounded to the hot
 /// PostgreSQL window (a lower bound at/above the prune boundary among the
 /// top-level WHERE conjuncts of each SELECT).
-pub fn hot_window_confined(sql: &str, boundary: i64, boundary_ts: Option<DateTime<Utc>>) -> bool {
-    hot_window_confinement(sql, boundary, boundary_ts).is_some()
+pub fn hot_window_confined(
+    sql: &str,
+    boundary: i64,
+    boundary_ts: Option<DateTime<Utc>>,
+    signatures: &[&str],
+) -> bool {
+    hot_window_confinement(sql, boundary, boundary_ts, signatures).is_some()
 }
 
 /// [`hot_window_confined`], plus the scan floor and aggregation shape that
@@ -1080,12 +1091,20 @@ pub fn hot_window_confined(sql: &str, boundary: i64, boundary_ts: Option<DateTim
 /// correct. Hence the conservative grammar: single-relation FROM (no
 /// joins), no expression subqueries, CTE/derived sources confined by their
 /// own inner bounds, set operations confined on every branch. Unparseable
-/// SQL routes cold.
+/// SQL routes cold. `signatures` are the request's event signatures: their
+/// tables shadow same-named core tables, and only their raw block columns
+/// bound a scan. Unparseable signatures route cold.
 pub fn hot_window_confinement(
     sql: &str,
     boundary: i64,
     boundary_ts: Option<DateTime<Utc>>,
+    signatures: &[&str],
 ) -> Option<HotWindow> {
+    let mut events = EventMap::new();
+    for sig in signatures {
+        let sig = EventSignature::parse(sig).ok()?;
+        events.insert(sig.name.to_lowercase(), sig);
+    }
     let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
     let [Statement::Query(query)] = statements.as_slice() else {
         return None;
@@ -1106,7 +1125,7 @@ pub fn hot_window_confinement(
     if has_expr_subquery {
         return None;
     }
-    let floor = confined_query(query, &HashMap::new(), boundary, boundary_ts)?;
+    let floor = confined_query(query, &HashMap::new(), &events, boundary, boundary_ts)?;
     Some(HotWindow {
         floor: match floor {
             Floor::Block(v) => Some(v),
@@ -1137,6 +1156,7 @@ fn query_has_aggregate(query: &Query) -> bool {
 fn confined_query(
     query: &Query,
     outer_ctes: &HashMap<String, Option<Floor>>,
+    events: &EventMap,
     boundary: i64,
     boundary_ts: Option<DateTime<Utc>>,
 ) -> Option<Floor> {
@@ -1146,25 +1166,26 @@ fn confined_query(
             return None;
         }
         for cte in &with.cte_tables {
-            let floor = confined_query(&cte.query, &ctes, boundary, boundary_ts);
+            let floor = confined_query(&cte.query, &ctes, events, boundary, boundary_ts);
             ctes.insert(cte.alias.name.value.to_lowercase(), floor);
         }
     }
-    confined_body(&query.body, &ctes, boundary, boundary_ts)
+    confined_body(&query.body, &ctes, events, boundary, boundary_ts)
 }
 
 fn confined_body(
     body: &SetExpr,
     ctes: &HashMap<String, Option<Floor>>,
+    events: &EventMap,
     boundary: i64,
     boundary_ts: Option<DateTime<Utc>>,
 ) -> Option<Floor> {
     match body {
-        SetExpr::Select(select) => confined_select(select, ctes, boundary, boundary_ts),
-        SetExpr::Query(query) => confined_query(query, ctes, boundary, boundary_ts),
+        SetExpr::Select(select) => confined_select(select, ctes, events, boundary, boundary_ts),
+        SetExpr::Query(query) => confined_query(query, ctes, events, boundary, boundary_ts),
         SetExpr::SetOperation { left, right, .. } => {
-            let l = confined_body(left, ctes, boundary, boundary_ts)?;
-            let r = confined_body(right, ctes, boundary, boundary_ts)?;
+            let l = confined_body(left, ctes, events, boundary, boundary_ts)?;
+            let r = confined_body(right, ctes, events, boundary, boundary_ts)?;
             Some(l.widen(r))
         }
         // Reads no tables.
@@ -1177,6 +1198,7 @@ fn confined_body(
 fn confined_select(
     select: &Select,
     ctes: &HashMap<String, Option<Floor>>,
+    events: &EventMap,
     boundary: i64,
     boundary_ts: Option<DateTime<Utc>>,
 ) -> Option<Floor> {
@@ -1191,7 +1213,7 @@ fn confined_select(
             lateral: false,
             subquery,
             ..
-        } => confined_query(subquery, ctes, boundary, boundary_ts),
+        } => confined_query(subquery, ctes, events, boundary, boundary_ts),
         factor => {
             let (name, _) = plain_table(factor)?;
             // CTE outputs may aggregate or rename block columns, so an outer
@@ -1199,10 +1221,41 @@ fn confined_select(
             if let Some(&cte_floor) = ctes.get(&name.value.to_lowercase()) {
                 return cte_floor;
             }
-            // Base table or event reference: needs a hot lower bound among
-            // the top-level WHERE conjuncts.
-            hot_conjunct_floor(select.selection.as_ref()?, boundary, boundary_ts)
+            // Base table or event reference: needs a hot lower bound on its
+            // own block or timestamp column among the top-level WHERE
+            // conjuncts.
+            let cols = bound_columns(&name, events)?;
+            hot_conjunct_floor(select.selection.as_ref()?, cols, boundary, boundary_ts)
         }
+    }
+}
+
+/// Block and timestamp columns of a FROM reference. Event tables shadow
+/// same-named core tables and expose the raw `block_num`/`block_timestamp`;
+/// a decoded parameter of either name makes the reference ambiguous.
+fn bound_columns(name: &Ident, events: &EventMap) -> Option<BoundColumns> {
+    let name_lc = name.value.to_lowercase();
+    if let Some(sig) = events.get(&name_lc) {
+        let shadowed = sig.params.iter().any(|p| {
+            p.name.as_deref().is_some_and(|n| {
+                n.eq_ignore_ascii_case("block_num") || n.eq_ignore_ascii_case("block_timestamp")
+            })
+        });
+        return (!shadowed).then_some(BoundColumns {
+            block: "block_num",
+            ts: "block_timestamp",
+        });
+    }
+    match name_lc.as_str() {
+        "blocks" => Some(BoundColumns {
+            block: "num",
+            ts: "timestamp",
+        }),
+        "txs" | "logs" | "receipts" => Some(BoundColumns {
+            block: "block_num",
+            ts: "block_timestamp",
+        }),
+        _ => None,
     }
 }
 
@@ -1210,6 +1263,7 @@ fn confined_select(
 /// don't count: the other branch may match cold rows.
 fn hot_conjunct_floor(
     expr: &Expr,
+    cols: BoundColumns,
     boundary: i64,
     boundary_ts: Option<DateTime<Utc>>,
 ) -> Option<Floor> {
@@ -1226,7 +1280,7 @@ fn hot_conjunct_floor(
                 stack.push(right);
             }
             leaf => {
-                if let Some(found) = hot_lower_bound(leaf, boundary, boundary_ts) {
+                if let Some(found) = hot_lower_bound(leaf, cols, boundary, boundary_ts) {
                     // Block bounds beat Unknown; among blocks, keep the max.
                     best = Some(match (best, found) {
                         (Some(Floor::Block(a)), Floor::Block(b)) => Floor::Block(a.max(b)),
@@ -1242,16 +1296,17 @@ fn hot_conjunct_floor(
 
 fn hot_lower_bound(
     expr: &Expr,
+    cols: BoundColumns,
     boundary: i64,
     boundary_ts: Option<DateTime<Utc>>,
 ) -> Option<Floor> {
     use BinaryOperator::{Eq, Gt, GtEq, Lt, LtEq};
     match expr {
         Expr::BinaryOp { left, op, right } => match op {
-            GtEq | Gt => bound_floor(left, right, boundary, boundary_ts),
-            LtEq | Lt => bound_floor(right, left, boundary, boundary_ts),
-            Eq => bound_floor(left, right, boundary, boundary_ts)
-                .or_else(|| bound_floor(right, left, boundary, boundary_ts)),
+            GtEq | Gt => bound_floor(left, right, cols, boundary, boundary_ts),
+            LtEq | Lt => bound_floor(right, left, cols, boundary, boundary_ts),
+            Eq => bound_floor(left, right, cols, boundary, boundary_ts)
+                .or_else(|| bound_floor(right, left, cols, boundary, boundary_ts)),
             _ => None,
         },
         Expr::Between {
@@ -1259,7 +1314,7 @@ fn hot_lower_bound(
             negated: false,
             low,
             ..
-        } => bound_floor(expr, low, boundary, boundary_ts),
+        } => bound_floor(expr, low, cols, boundary, boundary_ts),
         // Block-list membership with every block at/above the boundary
         // (page-enrichment shapes: `block_num IN (…recent blocks…)`).
         Expr::InList {
@@ -1267,8 +1322,7 @@ fn hot_lower_bound(
             list,
             negated: false,
         } => {
-            if !column_parts(unwrap_nested(expr))
-                .is_some_and(|(_, name)| BLOCK_BOUND_COLUMNS.contains(&name.as_str()))
+            if !column_parts(unwrap_nested(expr)).is_some_and(|(_, name)| name == cols.block)
                 || list.is_empty()
             {
                 return None;
@@ -1291,16 +1345,17 @@ fn hot_lower_bound(
 fn bound_floor(
     col: &Expr,
     lit: &Expr,
+    cols: BoundColumns,
     boundary: i64,
     boundary_ts: Option<DateTime<Utc>>,
 ) -> Option<Floor> {
     let (_, name) = column_parts(unwrap_nested(col))?;
-    if BLOCK_BOUND_COLUMNS.contains(&name.as_str()) {
+    if name == cols.block {
         return literal_i64(lit)
             .filter(|v| *v >= boundary)
             .map(Floor::Block);
     }
-    if TS_BOUND_COLUMNS.contains(&name.as_str()) {
+    if name == cols.ts {
         return match (literal_ts(lit), boundary_ts) {
             (Some(v), Some(b)) if v >= b => Some(Floor::Unknown),
             // Boundary timestamp unknown: cannot prove hot; route cold.
@@ -1799,7 +1854,7 @@ mod tests {
     const B: i64 = 23_464_893;
 
     fn confined(sql: &str) -> bool {
-        hot_window_confined(sql, B, None)
+        hot_window_confined(sql, B, None, &[])
     }
 
     #[test]
@@ -1883,17 +1938,69 @@ mod tests {
         let bts = DateTime::parse_from_rfc3339("2026-06-10T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let sql = "SELECT 1 FROM txs WHERE timestamp >= '2026-06-15 00:00:00' GROUP BY sender";
-        assert!(hot_window_confined(sql, B, Some(bts)));
-        let sql_cold = "SELECT 1 FROM txs WHERE timestamp >= '2026-05-01' GROUP BY sender";
-        assert!(!hot_window_confined(sql_cold, B, Some(bts)));
+        let sql =
+            "SELECT 1 FROM txs WHERE block_timestamp >= '2026-06-15 00:00:00' GROUP BY sender";
+        assert!(hot_window_confined(sql, B, Some(bts), &[]));
+        let sql_cold = "SELECT 1 FROM txs WHERE block_timestamp >= '2026-05-01' GROUP BY sender";
+        assert!(!hot_window_confined(sql_cold, B, Some(bts), &[]));
         // Unknown boundary timestamp: cannot prove hot; route cold.
-        assert!(!hot_window_confined(sql_cold, B, None));
+        assert!(!hot_window_confined(sql_cold, B, None, &[]));
         // block_timestamp column and TIMESTAMP literal syntax.
         assert!(hot_window_confined(
             "SELECT 1 FROM receipts WHERE block_timestamp > TIMESTAMP '2026-07-01 12:00:00' GROUP BY fee_payer",
             B,
             Some(bts),
+            &[],
+        ));
+    }
+
+    #[test]
+    fn hot_confined_event_bounds_use_raw_block_columns() {
+        let sig = ["Deposit(address indexed who, uint256 num, uint256 block_number)"];
+        let c = |sql: &str| hot_window_confined(sql, B, None, &sig);
+        // Decoded parameters named like block columns don't bound the scan.
+        assert!(!c("SELECT * FROM Deposit WHERE num >= 29000000"));
+        assert!(!c("SELECT * FROM Deposit WHERE block_number IN (29000000)"));
+        assert!(c("SELECT * FROM Deposit WHERE block_num >= 29000000"));
+        let bts = DateTime::parse_from_rfc3339("2026-06-10T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(!hot_window_confined(
+            "SELECT * FROM Deposit WHERE timestamp >= '2026-07-01T00:00:00Z'",
+            B,
+            Some(bts),
+            &["Deposit(uint256 timestamp)"],
+        ));
+        // An event shadows the same-named core table.
+        let sig = ["Blocks(address indexed who, uint256 num)"];
+        assert!(!hot_window_confined(
+            "SELECT * FROM blocks WHERE num >= 29000000",
+            B,
+            None,
+            &sig
+        ));
+        assert!(hot_window_confined(
+            "SELECT * FROM blocks WHERE block_num >= 29000000",
+            B,
+            None,
+            &sig
+        ));
+        // A parameter named block_num makes the reference ambiguous.
+        assert!(!hot_window_confined(
+            "SELECT * FROM Deposit WHERE block_num >= 29000000",
+            B,
+            None,
+            &["Deposit(uint256 block_num)"],
+        ));
+        // Core tables are bounded only by their own block columns.
+        assert!(confined("SELECT * FROM blocks WHERE num >= 29000000"));
+        assert!(!confined("SELECT * FROM txs WHERE num >= 29000000"));
+        // Unparseable signatures route cold.
+        assert!(!hot_window_confined(
+            "SELECT * FROM logs WHERE block_num >= 29000000",
+            B,
+            None,
+            &["not a signature("],
         ));
     }
 
@@ -1971,7 +2078,7 @@ mod tests {
     // ── hot_window_confinement facts ────────────────────────────────────
 
     fn confinement(sql: &str) -> Option<HotWindow> {
-        hot_window_confinement(sql, B, None)
+        hot_window_confinement(sql, B, None, &[])
     }
 
     #[test]
@@ -2002,9 +2109,10 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         let hw = hot_window_confinement(
-            "SELECT count(*) FROM txs WHERE timestamp >= '2026-06-15 00:00:00'",
+            "SELECT count(*) FROM txs WHERE block_timestamp >= '2026-06-15 00:00:00'",
             B,
             Some(bts),
+            &[],
         )
         .unwrap();
         assert_eq!(hw.floor, None);

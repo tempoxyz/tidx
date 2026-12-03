@@ -194,6 +194,54 @@ fn malformed_abi_string_data() -> Vec<u8> {
     data
 }
 
+/// A decoded event parameter named like a block column is not a block
+/// bound: the query must still read archived events.
+#[tokio::test]
+#[serial(db)]
+async fn test_event_param_named_num_is_not_a_block_bound() {
+    let Some((ch, db, engine)) = setup_tiered_store().await else {
+        return;
+    };
+
+    const PING: &str = "Ping(uint256 num)";
+    let signature = EventSignature::parse(PING).expect("event signature");
+    let logs: Vec<_> = [9, 15]
+        .into_iter()
+        .map(|n| {
+            let mut log = make_log(n, Utc::now(), Some(signature.topic0.to_vec()));
+            let mut data = vec![0; 32];
+            data[31] = 100;
+            log.data = data;
+            log
+        })
+        .collect();
+    let sink = ClickHouseSink::new(&ch.url, CH_DB, None, None).expect("CH sink");
+    sink.write_logs(&logs).await.expect("CH logs");
+    write_logs(&db.pool, &logs[1..]).await.expect("PG logs");
+
+    // DISTINCT keeps it off the split; the bound is on the decoded param.
+    let result = execute_query_tiered(
+        &db.pool,
+        Some(&engine),
+        CHAIN_ID,
+        "SELECT DISTINCT block_num FROM Ping WHERE num >= 50 ORDER BY block_num",
+        &[PING],
+        &QueryOptions {
+            timeout_ms: 10_000,
+            limit: 100,
+        },
+    )
+    .await
+    .expect("tiered query");
+
+    let nums: Vec<i64> = result
+        .rows
+        .iter()
+        .map(|r| r[0].as_i64().expect("block_num is an integer"))
+        .collect();
+    assert_eq!(nums, vec![9, 15]);
+}
+
 /// PostgreSQL decoding errors carry the user-visible query semantics. They
 /// must surface instead of degrading to ClickHouse, which replaces bad UTF-8.
 #[tokio::test]
