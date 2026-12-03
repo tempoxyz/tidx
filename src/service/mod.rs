@@ -1519,7 +1519,7 @@ fn is_retryable_hot_postgres_failure(error: &anyhow::Error) -> bool {
 ///
 /// Removes file paths, internal schema details, and other sensitive info
 /// while preserving useful error context for debugging.
-fn sanitize_db_error(error: &str) -> String {
+pub(crate) fn sanitize_db_error(error: &str) -> String {
     // Truncate very long errors on a char boundary (byte 500 may split a
     // multi-byte character).
     let error = if error.len() > 500 {
