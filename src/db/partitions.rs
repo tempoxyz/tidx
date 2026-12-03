@@ -9,6 +9,7 @@
 
 use anyhow::Result;
 use chrono::{DateTime, TimeZone, Utc};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell};
 
@@ -143,19 +144,24 @@ async fn create_weeks(pool: &Pool, w0: i64, w1: i64) -> Result<()> {
 #[derive(Clone, Default)]
 pub struct PartitionCoverage {
     partitioned: Arc<OnceCell<bool>>,
-    /// Hull of week indices known to have partitions.
-    covered: Arc<Mutex<Option<(i64, i64)>>>,
+    /// Week indices known to have partitions.
+    covered: Arc<Mutex<BTreeSet<i64>>>,
 }
 
 impl PartitionCoverage {
-    /// Ensure weekly partitions exist for every timestamp in `[min_ts, max_ts]`.
+    /// Ensure weekly partitions exist for the week of every timestamp.
+    /// Only those weeks are created, never the weeks between them, so one
+    /// far-off timestamp costs one partition per table rather than a range.
     /// No-op on legacy (non-partitioned) deployments.
     pub async fn ensure(
         &self,
         pool: &Pool,
-        min_ts: DateTime<Utc>,
-        max_ts: DateTime<Utc>,
+        timestamps: impl IntoIterator<Item = DateTime<Utc>>,
     ) -> Result<()> {
+        let weeks: BTreeSet<i64> = timestamps.into_iter().map(week_index).collect();
+        if weeks.is_empty() {
+            return Ok(());
+        }
         let partitioned = self
             .partitioned
             .get_or_try_init(|| is_partitioned(pool))
@@ -164,20 +170,18 @@ impl PartitionCoverage {
             return Ok(());
         }
 
-        let (w0, w1) = (week_index(min_ts), week_index(max_ts));
         let mut covered = self.covered.lock().await;
-        let (lo, hi) = match *covered {
-            Some((lo, hi)) if w0 >= lo && w1 <= hi => return Ok(()),
-            Some((lo, hi)) => (lo.min(w0), hi.max(w1)),
-            None => (w0, w1),
-        };
-        create_weeks(pool, lo, hi).await?;
-        *covered = Some((lo, hi));
+        let missing: Vec<i64> = weeks.difference(&covered).copied().collect();
+        // One DDL transaction per run of consecutive missing weeks.
+        for run in missing.chunk_by(|a, b| b - a == 1) {
+            create_weeks(pool, run[0], run[run.len() - 1]).await?;
+            covered.extend(run.iter().copied());
+        }
         Ok(())
     }
 
     /// Forget cached coverage (used after partitions are dropped).
     pub async fn reset(&self) {
-        *self.covered.lock().await = None;
+        self.covered.lock().await.clear();
     }
 }

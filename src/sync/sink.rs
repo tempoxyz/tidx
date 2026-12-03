@@ -86,16 +86,7 @@ impl SinkSet {
         &self,
         timestamps: impl Iterator<Item = DateTime<Utc>>,
     ) -> Result<()> {
-        let mut min: Option<DateTime<Utc>> = None;
-        let mut max: Option<DateTime<Utc>> = None;
-        for ts in timestamps {
-            min = Some(min.map_or(ts, |m| m.min(ts)));
-            max = Some(max.map_or(ts, |m| m.max(ts)));
-        }
-        if let (Some(min), Some(max)) = (min, max) {
-            self.partitions.ensure(&self.pool, min, max).await?;
-        }
-        Ok(())
+        self.partitions.ensure(&self.pool, timestamps).await
     }
 
     pub async fn write_blocks(&self, blocks: &[BlockRow]) -> Result<()> {

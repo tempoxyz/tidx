@@ -184,6 +184,46 @@ async fn test_prune_floor_hides_pruned_history_from_gap_detection() {
     assert!(gaps.is_empty(), "pruned history must not appear as gaps");
 }
 
+/// A batch with one far-off timestamp gets a partition for that week only,
+/// not for every week between it and the rest of the batch.
+#[tokio::test]
+#[serial(db)]
+async fn test_write_creates_partitions_only_for_batch_weeks() {
+    let db = TestDb::empty().await;
+    db.truncate_all().await;
+    let names = |parts: Vec<(String, chrono::DateTime<Utc>)>| -> std::collections::HashSet<String> {
+        parts.into_iter().map(|(name, _)| name).collect()
+    };
+    let before = names(list_partitions(&db.pool, "blocks").await.unwrap());
+
+    let epoch = chrono::DateTime::<Utc>::UNIX_EPOCH;
+    let sinks = SinkSet::new(db.pool.clone());
+    sinks
+        .write_blocks(&[make_block(1, epoch), make_block(2, Utc::now())])
+        .await
+        .expect("write blocks");
+    assert_eq!(db.block_count().await, 2);
+
+    let after = names(list_partitions(&db.pool, "blocks").await.unwrap());
+    let created: Vec<_> = after.difference(&before).cloned().collect();
+    assert!(
+        created.len() <= 2 && after.contains("blocks_p19700101"),
+        "created {} partitions: {:?}",
+        created.len(),
+        created.iter().take(5).collect::<Vec<_>>()
+    );
+
+    db.truncate_all().await;
+    for table in ["logs", "receipts", "txs", "blocks"] {
+        for name in &created {
+            let name = name.replacen("blocks", table, 1);
+            tidx::db::partitions::drop_partition(&db.pool, table, &name)
+                .await
+                .expect("drop test partition");
+        }
+    }
+}
+
 #[test]
 fn test_backfill_complete_at_prune_floor() {
     let state = SyncState {
