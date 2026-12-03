@@ -194,11 +194,11 @@ fn malformed_abi_string_data() -> Vec<u8> {
     data
 }
 
-/// PostgreSQL decoding errors carry the user-visible query semantics. They
-/// must surface instead of degrading to ClickHouse, which replaces bad UTF-8.
+/// Malformed ABI data in the hot arm decodes to NULL instead of failing the
+/// split query (ClickHouse would return the raw bytes).
 #[tokio::test]
 #[serial(db)]
-async fn test_split_surfaces_hot_postgres_abi_decode_error() {
+async fn test_split_hot_arm_decodes_malformed_abi_string_to_null() {
     let Some((ch, db, engine)) = setup_tiered_store().await else {
         return;
     };
@@ -222,7 +222,7 @@ async fn test_split_surfaces_hot_postgres_abi_decode_error() {
         .expect("ClickHouse accepts malformed UTF-8 bytes");
     assert_eq!(cold.row_count, 1);
 
-    let err = execute_query_tiered(
+    let result = execute_query_tiered(
         &db.pool,
         Some(&engine),
         CHAIN_ID,
@@ -234,12 +234,10 @@ async fn test_split_surfaces_hot_postgres_abi_decode_error() {
         },
     )
     .await
-    .expect_err("PostgreSQL ABI decoding error must surface");
-
-    let message = err.to_string();
-    assert!(
-        message.contains("invalid byte sequence") && message.contains("22021"),
-        "expected PostgreSQL UTF-8 decoding error, got: {message:?}"
+    .expect("malformed ABI string must not fail the query");
+    assert_eq!(
+        result.rows,
+        vec![vec![serde_json::json!(20), serde_json::Value::Null]]
     );
 }
 
