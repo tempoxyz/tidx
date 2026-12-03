@@ -21,8 +21,8 @@ use super::sink::{SinkSet, WriteTarget};
 use super::writer::{
     advance_checked_synced_num, detect_all_gaps, detect_blocks_missing_receipts,
     discover_legacy_receipt_repairs, find_fork_point, finish_receipt_repair_attempt,
-    get_block_hash, has_gaps, load_sync_state, rewind_tip_num, save_sync_state,
-    update_backfill_num, update_sync_rate, update_tip_num,
+    get_block_hash, has_gaps, load_sync_state, save_sync_state, update_backfill_num,
+    update_sync_rate, update_tip_num,
 };
 use crate::virtual_address::mark_virtual_forward_hops;
 
@@ -562,10 +562,9 @@ impl SyncEngine {
 
         match fork_point {
             Some(fork_block) => {
-                let delete_from = fork_block + 1;
-
-                // Delete orphaned blocks from all sinks
-                let deleted = self.sinks.delete_from(delete_from).await?;
+                // Delete orphaned blocks from all sinks and rewind the pointers
+                // to the fork point so realtime sync continues from there.
+                let deleted = self.sinks.rewind_to(self.chain_id, fork_block).await?;
 
                 info!(
                     chain_id = self.chain_id,
@@ -573,9 +572,6 @@ impl SyncEngine {
                     deleted_blocks = deleted,
                     "Reorg handled: deleted orphaned blocks"
                 );
-
-                // Rewind the pointers to the fork point so realtime sync continues from there.
-                rewind_tip_num(self.pool(), self.chain_id, fork_block).await?;
 
                 Ok(fork_block)
             }
@@ -1474,6 +1470,8 @@ pub(crate) async fn sync_range_standalone_to(
     };
     use alloy::network::ReceiptResponse;
 
+    // A reorg rewind after this point makes the fetched range stale.
+    let generation = sinks.reorg_generation();
     let (blocks, receipts) = tokio::try_join!(
         rpc.get_blocks_batch_adaptive(from..=to),
         rpc.get_receipts_batch_adaptive(from..=to)
@@ -1537,25 +1535,16 @@ pub(crate) async fn sync_range_standalone_to(
         log.is_virtual_forward = is_forward;
     }
 
-    match target {
-        WriteTarget::All => {
-            sinks
-                .write_all(&block_rows, &all_txs, &all_logs, &all_receipts)
-                .await?;
-        }
-        WriteTarget::Postgres => {
-            sinks
-                .write_all_postgres(&block_rows, &all_txs, &all_logs, &all_receipts)
-                .await?;
-        }
-        WriteTarget::ClickHouse => {
-            sinks
-                .write_all_clickhouse(&block_rows, &all_txs, &all_logs, &all_receipts)
-                .await?;
-        }
-    }
-
-    Ok(())
+    sinks
+        .write_read_at(
+            target,
+            generation,
+            &block_rows,
+            &all_txs,
+            &all_logs,
+            &all_receipts,
+        )
+        .await
 }
 
 async fn sync_range_standalone(sinks: &SinkSet, rpc: &RpcClient, from: u64, to: u64) -> Result<()> {

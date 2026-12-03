@@ -1,6 +1,9 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::{RwLock, RwLockReadGuard};
 use tracing::info;
 
 use crate::db::Pool;
@@ -35,6 +38,46 @@ pub struct ClickHouseBackfillPlan {
     pub complete_before_realtime: bool,
 }
 
+/// Orders sink writes against reorg rewinds.
+///
+/// A rewind holds the lock exclusively while it deletes rows and lowers the
+/// sync pointers, and writers hold it shared, so no write lands between the
+/// delete and the pointer rewind. Every rewind bumps the generation: a batch
+/// read before a rewind may hold rows of the abandoned fork, so writes that
+/// carry the generation they were read under are refused once it changed.
+#[derive(Default)]
+struct ReorgFence {
+    lock: RwLock<()>,
+    generation: AtomicU64,
+}
+
+impl ReorgFence {
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Wait for any running rewind and block new ones while the guard lives.
+    /// Fails when a rewind ran since `read_at`.
+    async fn enter_write(&self, read_at: Option<u64>) -> Result<RwLockReadGuard<'_, ()>> {
+        let guard = self.lock.read().await;
+        if let Some(read_at) = read_at {
+            self.ensure_current(read_at)?;
+        }
+        Ok(guard)
+    }
+
+    fn ensure_current(&self, read_at: u64) -> Result<()> {
+        let current = self.generation();
+        if current != read_at {
+            anyhow::bail!(
+                "batch was read before a reorg rewind (generation {read_at}, now {current}); \
+                 refusing to write it"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Fan-out writer that sends data to all configured sinks.
 ///
 /// PostgreSQL is always present. ClickHouse is optional.
@@ -44,6 +87,7 @@ pub struct SinkSet {
     pool: Pool,
     ch: Option<ClickHouseSink>,
     partitions: PartitionCoverage,
+    reorg: Arc<ReorgFence>,
 }
 
 impl SinkSet {
@@ -52,6 +96,7 @@ impl SinkSet {
             pool,
             ch: None,
             partitions: PartitionCoverage::default(),
+            reorg: Arc::default(),
         }
     }
 
@@ -156,8 +201,62 @@ impl SinkSet {
         logs: &[LogRow],
         receipts: &[ReceiptRow],
     ) -> Result<()> {
-        self.write_all_to(blocks, txs, logs, receipts, None, WriteTarget::All)
+        self.write_all_to(blocks, txs, logs, receipts, None, WriteTarget::All, None)
             .await
+    }
+
+    /// Generation of the reorg fence; read it before fetching a batch and
+    /// pass it to [`Self::write_all_read_at`].
+    pub fn reorg_generation(&self) -> u64 {
+        self.reorg.generation()
+    }
+
+    /// Like [`Self::write_all`] for a batch read while `generation` was
+    /// current. Fails without writing when a reorg rewind ran since then.
+    pub async fn write_all_read_at(
+        &self,
+        generation: u64,
+        blocks: &[BlockRow],
+        txs: &[TxRow],
+        logs: &[LogRow],
+        receipts: &[ReceiptRow],
+    ) -> Result<()> {
+        self.write_read_at(WriteTarget::All, generation, blocks, txs, logs, receipts)
+            .await
+    }
+
+    /// Write a batch read while `generation` was current to `target`.
+    pub(crate) async fn write_read_at(
+        &self,
+        target: WriteTarget,
+        generation: u64,
+        blocks: &[BlockRow],
+        txs: &[TxRow],
+        logs: &[LogRow],
+        receipts: &[ReceiptRow],
+    ) -> Result<()> {
+        match target {
+            WriteTarget::All => {
+                self.write_all_to(blocks, txs, logs, receipts, None, target, Some(generation))
+                    .await
+            }
+            WriteTarget::Postgres => {
+                self.write_all_to(
+                    blocks,
+                    txs,
+                    logs,
+                    receipts,
+                    Some("tidx postgres hot backfill"),
+                    target,
+                    Some(generation),
+                )
+                .await
+            }
+            WriteTarget::ClickHouse => {
+                self.write_clickhouse_read_at(blocks, txs, logs, receipts, Some(generation))
+                    .await
+            }
+        }
     }
 
     pub(crate) async fn write_all_postgres(
@@ -174,16 +273,18 @@ impl SinkSet {
             receipts,
             Some("tidx postgres hot backfill"),
             WriteTarget::Postgres,
+            None,
         )
         .await
     }
 
-    pub(crate) async fn write_all_clickhouse(
+    async fn write_clickhouse_read_at(
         &self,
         blocks: &[BlockRow],
         txs: &[TxRow],
         logs: &[LogRow],
         receipts: &[ReceiptRow],
+        read_at: Option<u64>,
     ) -> Result<()> {
         let ch = self.ch.as_ref().ok_or_else(|| {
             anyhow::anyhow!("ClickHouse archive backfill requested without an active sink")
@@ -194,6 +295,9 @@ impl SinkSet {
             logs.to_vec(),
             receipts.to_vec(),
         );
+        // Hold the fence from the presence read through the write, so a
+        // rewind cannot delete or rewrite these heights in between.
+        let _fence = self.reorg.enter_write(read_at).await?;
         let repair_blocks =
             filter_clickhouse_rows(ch, &mut blocks, &mut txs, &mut logs, &mut receipts).await?;
         write_filtered_clickhouse_batch(ch, &blocks, &txs, &logs, &receipts, &repair_blocks).await
@@ -237,10 +341,12 @@ impl SinkSet {
             receipts,
             Some(application_name),
             WriteTarget::All,
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn write_all_to(
         &self,
         blocks: &[BlockRow],
@@ -249,6 +355,7 @@ impl SinkSet {
         receipts: &[ReceiptRow],
         application_name: Option<&str>,
         target: WriteTarget,
+        read_at: Option<u64>,
     ) -> Result<()> {
         if target != WriteTarget::ClickHouse {
             self.ensure_partitions(
@@ -278,6 +385,7 @@ impl SinkSet {
             }
         };
 
+        let _fence = self.reorg.enter_write(read_at).await?;
         match (target, &self.ch) {
             (WriteTarget::All, Some(ch)) => {
                 let seed = batch_deduplication_seed(blocks);
@@ -303,6 +411,25 @@ impl SinkSet {
     /// Delete all data from a given block number onwards (reorg support).
     /// Returns the number of blocks deleted from PostgreSQL.
     pub async fn delete_from(&self, block_num: u64) -> Result<u64> {
+        let _fence = self.reorg.lock.write().await;
+        self.reorg.generation.fetch_add(1, Ordering::AcqRel);
+        self.delete_from_fenced(block_num).await
+    }
+
+    /// Delete every row above `fork_block` and rewind the sync pointers to it.
+    ///
+    /// No write lands between the delete and the pointer rewind: one that
+    /// did would see the deleted range below the old tip and refill it.
+    /// Returns the number of blocks deleted from PostgreSQL.
+    pub async fn rewind_to(&self, chain_id: u64, fork_block: u64) -> Result<u64> {
+        let _fence = self.reorg.lock.write().await;
+        self.reorg.generation.fetch_add(1, Ordering::AcqRel);
+        let deleted = self.delete_from_fenced(fork_block + 1).await?;
+        writer::rewind_tip_num(&self.pool, chain_id, fork_block).await?;
+        Ok(deleted)
+    }
+
+    async fn delete_from_fenced(&self, block_num: u64) -> Result<u64> {
         if let Some(ch) = &self.ch {
             let (deleted, ()) = tokio::try_join!(
                 writer::delete_blocks_from(&self.pool, block_num),
@@ -421,19 +548,23 @@ impl SinkSet {
         // Pre-fetch the first batch so we can pipeline fetch(N+1) with write(N)
         let mut pending = {
             let batch_end = (current + BACKFILL_BLOCK_BATCH - 1).min(pg_max);
-            let conn = self.pool.get().await?;
-            let data = tokio::try_join!(
-                fetch_blocks(&conn, current, batch_end),
-                fetch_txs(&conn, current, batch_end),
-                fetch_logs(&conn, current, batch_end),
-                fetch_receipts(&conn, current, batch_end),
-            )?;
+            let window = self.fetch_backfill_window(current, batch_end).await?;
             current = batch_end + 1;
-            Some((batch_end, data))
+            Some(window)
         };
 
-        while let Some((batch_end, (mut blocks, mut txs, mut logs, mut receipts))) = pending.take()
-        {
+        while let Some(window) = pending.take() {
+            let batch_end = window.to;
+            // Hold the fence from the presence read through the write. A
+            // window read before a reorg rewind may hold the abandoned fork,
+            // so it is read again under the fence.
+            let fence = self.reorg.enter_write(None).await?;
+            let window = if window.generation == self.reorg.generation() {
+                window
+            } else {
+                self.fetch_backfill_window(window.from, window.to).await?
+            };
+            let (mut blocks, mut txs, mut logs, mut receipts) = window.rows;
             let block_count = blocks.len() as i64;
 
             // Postgres receipts lack the denormalized tx-level type/fee_token;
@@ -450,14 +581,7 @@ impl SinkSet {
                     return Ok(None);
                 }
                 let next_end = (current + BACKFILL_BLOCK_BATCH - 1).min(pg_max);
-                let conn = self.pool.get().await?;
-                let data = tokio::try_join!(
-                    fetch_blocks(&conn, current, next_end),
-                    fetch_txs(&conn, current, next_end),
-                    fetch_logs(&conn, current, next_end),
-                    fetch_receipts(&conn, current, next_end),
-                )?;
-                Ok::<_, anyhow::Error>(Some((next_end, data)))
+                Ok::<_, anyhow::Error>(Some(self.fetch_backfill_window(current, next_end).await?))
             };
 
             let ch_write = write_filtered_clickhouse_batch(
@@ -470,6 +594,7 @@ impl SinkSet {
             );
 
             let (next_data, ()) = tokio::try_join!(next_fetch, ch_write)?;
+            drop(fence);
 
             // Advance cursor only after all tables written successfully
             save_ch_backfill_cursor(&self.pool, chain_id, batch_end).await?;
@@ -488,7 +613,7 @@ impl SinkSet {
             }
 
             if let Some(ref nd) = next_data {
-                current = nd.0 + 1;
+                current = nd.to + 1;
             }
             pending = next_data;
         }
@@ -511,6 +636,33 @@ impl SinkSet {
 
         Ok(())
     }
+
+    /// Read one catch-up window from PostgreSQL with the fence generation
+    /// that was current before the read.
+    async fn fetch_backfill_window(&self, from: i64, to: i64) -> Result<BackfillWindow> {
+        let generation = self.reorg.generation();
+        let conn = self.pool.get().await?;
+        let rows = tokio::try_join!(
+            fetch_blocks(&conn, from, to),
+            fetch_txs(&conn, from, to),
+            fetch_logs(&conn, from, to),
+            fetch_receipts(&conn, from, to),
+        )?;
+        Ok(BackfillWindow {
+            from,
+            to,
+            generation,
+            rows,
+        })
+    }
+}
+
+/// PostgreSQL rows of one catch-up window.
+struct BackfillWindow {
+    from: i64,
+    to: i64,
+    generation: u64,
+    rows: (Vec<BlockRow>, Vec<TxRow>, Vec<LogRow>, Vec<ReceiptRow>),
 }
 
 async fn write_clickhouse_batch(
@@ -840,7 +992,60 @@ async fn fetch_receipts(
 
 #[cfg(test)]
 mod tests {
-    use super::sort_by_natural_key;
+    use super::{ReorgFence, sort_by_natural_key};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn reorg_fence_refuses_batches_read_before_a_rewind() {
+        let fence = ReorgFence::default();
+        let read_at = fence.generation();
+        drop(fence.enter_write(Some(read_at)).await.unwrap());
+
+        fence.generation.fetch_add(1, Ordering::AcqRel);
+        let error = fence.enter_write(Some(read_at)).await.unwrap_err();
+        assert!(
+            error.to_string().contains("before a reorg rewind"),
+            "{error}"
+        );
+        drop(fence.enter_write(None).await.unwrap());
+        drop(fence.enter_write(Some(fence.generation())).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn reorg_rewind_waits_for_writes_and_blocks_new_ones() {
+        let fence = Arc::new(ReorgFence::default());
+        let write = fence.enter_write(None).await.unwrap();
+
+        let rewind = tokio::spawn({
+            let fence = fence.clone();
+            async move {
+                let _rewind = fence.lock.write().await;
+                fence.generation.fetch_add(1, Ordering::AcqRel);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !rewind.is_finished(),
+            "a rewind must wait for running writes"
+        );
+        assert_eq!(fence.generation(), 0);
+
+        drop(write);
+        // Once the rewind holds the lock, a new write must wait for it.
+        while fence.generation() == 0 {
+            tokio::task::yield_now().await;
+        }
+        let next = fence.enter_write(None).await.unwrap();
+        assert!(
+            rewind.is_finished(),
+            "a write must wait for the running rewind"
+        );
+        drop(next);
+        rewind.await.unwrap();
+    }
 
     #[test]
     fn replay_rows_are_sorted_by_natural_key() {

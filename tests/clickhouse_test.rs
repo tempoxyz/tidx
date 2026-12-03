@@ -2605,6 +2605,77 @@ async fn test_sink_reorg_replays_identical_child_rows() {
     }
 }
 
+/// A batch read before a reorg rewind may hold the abandoned fork, so it
+/// must not be written to either store once the rewind ran.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_sink_refuses_batch_read_before_reorg_rewind() {
+    let Some((pool, sinks, _ch_sink, ch)) = setup_backfill().await else {
+        return;
+    };
+
+    let blocks = (1..=6).map(make_block).collect::<Vec<_>>();
+    sinks.write_all(&blocks, &[], &[], &[]).await.unwrap();
+    writer::update_tip_num(&pool, TEST_CHAIN_ID, 6, 6)
+        .await
+        .unwrap();
+
+    let read_at = sinks.reorg_generation();
+    let mut orphan = make_block(5);
+    orphan.hash = vec![0xee; 32];
+    orphan.timestamp += chrono::Duration::milliseconds(1);
+    orphan.timestamp_ms += 1;
+    let orphan_tx = make_tx(5, 0);
+
+    let deleted = sinks.rewind_to(TEST_CHAIN_ID, 4).await.unwrap();
+    assert_eq!(deleted, 2);
+    let state = writer::load_sync_state(&pool, TEST_CHAIN_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.tip_num, 4);
+    assert_ne!(sinks.reorg_generation(), read_at);
+
+    let error = sinks
+        .write_all_read_at(
+            read_at,
+            std::slice::from_ref(&orphan),
+            std::slice::from_ref(&orphan_tx),
+            &[],
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("before a reorg rewind"),
+        "{error}"
+    );
+
+    let conn = pool.get().await.unwrap();
+    let pg_rows: i64 = conn
+        .query_one("SELECT COUNT(*) FROM blocks WHERE num >= 5", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(pg_rows, 0, "the stale batch must not reach PostgreSQL");
+    assert_eq!(ch.table_count("blocks").await.unwrap(), 4);
+    assert_eq!(ch.table_count("txs").await.unwrap(), 0);
+
+    // A batch read after the rewind is written.
+    sinks
+        .write_all_read_at(
+            sinks.reorg_generation(),
+            &[make_block(5)],
+            &[make_tx(5, 0)],
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(ch.table_count("blocks").await.unwrap(), 5);
+    assert_eq!(ch.table_count("txs").await.unwrap(), 1);
+}
+
 #[tokio::test]
 #[serial(clickhouse)]
 async fn test_sink_hex_encoding() {
