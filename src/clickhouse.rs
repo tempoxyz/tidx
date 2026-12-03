@@ -421,7 +421,9 @@ impl ClickHouseEngine {
 
         if !resp.status().is_success() {
             let error_text = read_limited_response(resp).await.unwrap_or_default();
-            debug!(error = %error_text, database = %self.database, "ClickHouse query failed");
+            // Debug-formatted: the body is the server's text and may hold
+            // line breaks or control characters.
+            debug!(error = ?error_text, database = %self.database, "ClickHouse query failed");
             return Err(anyhow!(
                 "ClickHouse query failed: {}",
                 sanitize_server_error(&error_text)
