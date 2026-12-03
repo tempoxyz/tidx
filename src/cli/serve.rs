@@ -73,8 +73,61 @@ pub async fn run(args: Args) -> Result<()> {
 
     let broadcaster = Arc::new(Broadcaster::new());
     let shutdown_tx = shutdown_channel();
+    // Subscribe before connecting so a signal received during startup is kept.
+    let mut shutdown_rx = shutdown_tx.subscribe();
+    let mut drain_rx = shutdown_tx.subscribe();
     let live_poll = Duration::from_millis(args.live_poll_ms.max(50));
 
+    let startup = start(
+        &config,
+        default_chain_id,
+        broadcaster,
+        &shutdown_tx,
+        live_poll,
+    );
+    let (router, listener) = tokio::select! {
+        started = startup => started?,
+        _ = shutdown_rx.recv() => {
+            info!("Shutdown requested during startup; exiting");
+            return Ok(());
+        }
+    };
+    let server = tokio::spawn(
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = drain_rx.recv().await;
+        })
+        .into_future(),
+    );
+
+    let _ = shutdown_rx.recv().await;
+
+    // Graceful shutdown waits for every open connection, and live streams
+    // stay open until the client leaves. Give in-flight requests a bounded
+    // drain, then exit so rolling deploys are not held up by SSE clients.
+    match tokio::time::timeout(SHUTDOWN_DRAIN, server).await {
+        Ok(result) => result??,
+        Err(_) => warn!(
+            drain_secs = SHUTDOWN_DRAIN.as_secs(),
+            "Connections still open after the shutdown drain (live streams); exiting"
+        ),
+    }
+
+    Ok(())
+}
+
+/// Connects every chain, starts the head pollers, builds the router and
+/// binds the listener.
+async fn start(
+    config: &Config,
+    default_chain_id: u64,
+    broadcaster: Arc<Broadcaster>,
+    shutdown_tx: &tokio::sync::broadcast::Sender<()>,
+    live_poll: Duration,
+) -> Result<(axum::Router, tokio::net::TcpListener)> {
     let mut pools = HashMap::new();
     let mut clickhouse_configs = HashMap::new();
     let mut clickhouse_engines = HashMap::new();
@@ -128,33 +181,7 @@ pub async fn run(args: Args) -> Result<()> {
     let addr: SocketAddr = format!("{}:{}", config.http.bind, config.http.port).parse()?;
     info!(addr = %addr, "Starting HTTP API server (serve mode)");
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    let mut drain_rx = shutdown_tx.subscribe();
-    let server = tokio::spawn(
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = drain_rx.recv().await;
-        })
-        .into_future(),
-    );
-
-    let mut shutdown_rx = shutdown_tx.subscribe();
-    let _ = shutdown_rx.recv().await;
-
-    // Graceful shutdown waits for every open connection, and live streams
-    // stay open until the client leaves. Give in-flight requests a bounded
-    // drain, then exit so rolling deploys are not held up by SSE clients.
-    match tokio::time::timeout(SHUTDOWN_DRAIN, server).await {
-        Ok(result) => result??,
-        Err(_) => warn!(
-            drain_secs = SHUTDOWN_DRAIN.as_secs(),
-            "Connections still open after the shutdown drain (live streams); exiting"
-        ),
-    }
-
-    Ok(())
+    Ok((router, listener))
 }
 
 /// Connects to the chain's API database: `postgres.api_url` when set, else

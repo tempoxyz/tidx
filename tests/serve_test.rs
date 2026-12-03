@@ -133,6 +133,79 @@ fn head_poller_announces_only_the_newest_block() {
     assert!(rx.try_recv().is_err());
 }
 
+/// SIGTERM while `tidx serve` is still connecting to PostgreSQL stops it
+/// cleanly instead of being lost.
+#[cfg(unix)]
+#[tokio::test]
+async fn serve_exits_on_sigterm_during_startup() {
+    // A PostgreSQL address that accepts connections and never answers, so
+    // startup stays in its connect.
+    let postgres = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pg_addr = postgres.local_addr().unwrap();
+    let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = postgres.accept().await {
+            held.push(socket);
+            let _ = accepted_tx.try_send(());
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("tidx-serve-sigterm-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+            [http]
+            enabled = true
+            bind = "127.0.0.1"
+            port = 0
+
+            [prometheus]
+            enabled = false
+
+            [[chains]]
+            name = "test"
+            chain_id = {CHAIN_ID}
+            rpc_url = "http://127.0.0.1:1"
+
+            [chains.postgres]
+            url = "postgres://tidx:tidx@{pg_addr}/tidx"
+            "#
+        ),
+    )
+    .unwrap();
+
+    let mut serve = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
+        .args(["serve", "--config"])
+        .arg(&config)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), accepted_rx.recv())
+        .await
+        .expect("tidx serve never connected to PostgreSQL");
+    // Startup is now waiting on PostgreSQL; the signal handlers were
+    // installed before it began connecting.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let pid = serve.id().unwrap().to_string();
+    let kill = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+
+    let status = tokio::time::timeout(Duration::from_secs(3), serve.wait())
+        .await
+        .expect("tidx serve kept running after SIGTERM during startup")
+        .unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(status.success(), "tidx serve exited with {status}");
+}
+
 #[tokio::test]
 #[serial(db)]
 async fn connect_pool_does_not_create_databases() {
