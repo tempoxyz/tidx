@@ -184,6 +184,35 @@ async fn test_prune_floor_hides_pruned_history_from_gap_detection() {
     assert!(gaps.is_empty(), "pruned history must not appear as gaps");
 }
 
+/// A block stamped in the last week chrono can represent fails the write with
+/// an error; the partition DDL must not panic the sync task.
+#[tokio::test]
+#[serial(db)]
+async fn test_write_outside_partition_range_errors() {
+    let db = TestDb::empty().await;
+    db.truncate_all().await;
+    assert!(
+        tidx::db::partitions::is_partitioned(&db.pool)
+            .await
+            .unwrap()
+    );
+
+    let sinks = SinkSet::new(db.pool.clone());
+    let err = sinks
+        .write_blocks(&[make_block(1, chrono::DateTime::<Utc>::MAX_UTC)])
+        .await
+        .expect_err("block outside the partition range was written");
+    assert!(
+        format!("{err:#}").contains("outside the supported timestamp range"),
+        "{err:#}"
+    );
+    assert_eq!(db.block_count().await, 0);
+
+    // Ordinary weeks still get partitions and accept writes.
+    seed_range(&db.pool, 1..=3, Utc::now()).await;
+    assert_eq!(db.block_count().await, 3);
+}
+
 #[test]
 fn test_backfill_complete_at_prune_floor() {
     let state = SyncState {

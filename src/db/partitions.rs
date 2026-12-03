@@ -29,6 +29,16 @@ pub fn week_start(week: i64) -> DateTime<Utc> {
     Utc.timestamp_opt(week * WEEK_SECS, 0).unwrap()
 }
 
+/// Start and exclusive end of an epoch-grid week, or `None` when either lies
+/// outside the range chrono can represent.
+fn week_bounds(week: i64) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let start = |week: i64| {
+        week.checked_mul(WEEK_SECS)
+            .and_then(|secs| Utc.timestamp_opt(secs, 0).single())
+    };
+    Some((start(week)?, start(week.checked_add(1)?)?))
+}
+
 /// Partition name for a table + week, e.g. `blocks_p20260702`.
 pub fn partition_name(table: &str, week: i64) -> String {
     format!("{table}_p{}", week_start(week).format("%Y%m%d"))
@@ -124,10 +134,17 @@ async fn create_weeks(pool: &Pool, w0: i64, w1: i64) -> Result<()> {
     let mut sql =
         String::from("BEGIN;\nSELECT pg_advisory_xact_lock(hashtext('tidx_partitions'));\n");
     for week in w0..=w1 {
-        let from = week_start(week).format("%Y-%m-%d %H:%M:%S+00");
-        let to = week_start(week + 1).format("%Y-%m-%d %H:%M:%S+00");
+        let Some((from, to)) = week_bounds(week) else {
+            anyhow::bail!(
+                "cannot create a weekly partition for week {week}: \
+                 its bounds are outside the supported timestamp range"
+            );
+        };
+        let name_date = from.format("%Y%m%d");
+        let from = from.format("%Y-%m-%d %H:%M:%S+00");
+        let to = to.format("%Y-%m-%d %H:%M:%S+00");
         for table in PARTITIONED_TABLES {
-            let name = partition_name(table, week);
+            let name = format!("{table}_p{name_date}");
             sql.push_str(&format!(
                 "CREATE TABLE IF NOT EXISTS {name} PARTITION OF {table} FOR VALUES FROM ('{from}') TO ('{to}');\n"
             ));
@@ -179,5 +196,34 @@ impl PartitionCoverage {
     /// Forget cached coverage (used after partitions are dropped).
     pub async fn reset(&self) {
         *self.covered.lock().await = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn week_bounds_cover_the_week() {
+        let ts = Utc.with_ymd_and_hms(2026, 7, 2, 12, 0, 0).unwrap();
+        let week = week_index(ts);
+        let (start, end) = week_bounds(week).unwrap();
+        assert_eq!(start, week_start(week));
+        assert_eq!(end - start, chrono::Duration::weeks(1));
+        assert!(start <= ts && ts < end);
+        assert_eq!(
+            partition_name("blocks", week),
+            format!("blocks_p{}", start.format("%Y%m%d"))
+        );
+    }
+
+    #[test]
+    fn week_bounds_are_none_at_the_edges_of_the_timestamp_range() {
+        let last = week_index(DateTime::<Utc>::MAX_UTC);
+        assert_eq!(week_bounds(last), None);
+        assert!(week_bounds(last - 1).is_some());
+        assert_eq!(week_bounds(week_index(DateTime::<Utc>::MIN_UTC) - 1), None);
+        assert_eq!(week_bounds(i64::MAX), None);
+        assert_eq!(week_bounds(i64::MIN), None);
     }
 }
