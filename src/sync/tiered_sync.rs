@@ -9,6 +9,7 @@
 use alloy::consensus::BlockHeader as _;
 use anyhow::Result;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -37,6 +38,9 @@ pub struct TieredSync {
     batch_size: u64,
     concurrency: usize,
     hot_floor: Arc<Mutex<Option<HotFloor>>>,
+    /// Set while the tiered views may lag the published boundary: a refresh
+    /// after moving it failed, so the next tick retries it.
+    views_stale: Arc<AtomicBool>,
 }
 
 /// First block of the hot window found for a week-aligned boundary.
@@ -66,6 +70,7 @@ impl TieredSync {
             batch_size: batch_size.max(1),
             concurrency,
             hot_floor: Arc::default(),
+            views_stale: Arc::default(),
         })
     }
 
@@ -346,6 +351,10 @@ impl TieredSync {
             .await?
             .unwrap_or_default();
         if state.pruned_below == boundary {
+            if self.views_stale.load(Ordering::Acquire) {
+                crate::db::tiered::refresh_boundary(self.sinks.pool(), self.chain_id).await?;
+                self.views_stale.store(false, Ordering::Release);
+            }
             update_synced_num(self.sinks.pool(), self.chain_id, head).await?;
             return Ok(self.reconcile_interval);
         }
@@ -367,6 +376,7 @@ impl TieredSync {
             }
         }
 
+        self.views_stale.store(true, Ordering::Release);
         set_hot_boundary(
             self.sinks.pool(),
             self.chain_id,
@@ -377,6 +387,7 @@ impl TieredSync {
         update_synced_num(self.sinks.pool(), self.chain_id, head).await?;
         metrics::set_pruned_below(self.chain_id, boundary);
         crate::db::tiered::refresh_boundary(self.sinks.pool(), self.chain_id).await?;
+        self.views_stale.store(false, Ordering::Release);
 
         info!(
             chain_id = self.chain_id,

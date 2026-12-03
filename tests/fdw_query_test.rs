@@ -89,6 +89,43 @@ async fn test_fdw_empty_event_result_keeps_columns() {
     assert_eq!(result.columns, ["block_num", "from", "to", "value"]);
 }
 
+/// The boundary refresh gives up on a lock a query holds instead of waiting
+/// behind it (and queueing later queries behind its own exclusive locks),
+/// and succeeds once the lock is free.
+#[tokio::test]
+#[serial(db)]
+async fn test_boundary_refresh_does_not_wait_behind_a_reader() {
+    let Some((db, _ch)) = setup().await else {
+        return;
+    };
+
+    let result = async {
+        // A query that read tiered.logs keeps its lock until its transaction
+        // ends.
+        let mut reader = db.pool.get().await?;
+        let reader_tx = reader.transaction().await?;
+        reader_tx
+            .batch_execute("SELECT count(*) FROM tiered.logs")
+            .await?;
+
+        let refresh = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            tidx::db::tiered::refresh_boundary(&db.pool, CHAIN_ID),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("refresh waited behind the reader"))?;
+        let err = refresh.expect_err("the reader's lock outlasts every attempt");
+        assert!(format!("{err:#}").contains("lock timeout"), "{err:#}");
+
+        reader_tx.rollback().await?;
+        tidx::db::tiered::refresh_boundary(&db.pool, CHAIN_ID).await?;
+        anyhow::Ok(())
+    }
+    .await;
+    teardown(&db).await;
+    result.expect("boundary refresh");
+}
+
 #[tokio::test]
 #[serial(db)]
 async fn test_fdw_fixed_bytes_returns_declared_width() {

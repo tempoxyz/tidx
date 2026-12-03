@@ -450,11 +450,55 @@ pub async fn refresh_boundary(pool: &Pool, chain_id: u64) -> Result<i64> {
         .map(|t| boundary_check_sql(t, boundary, boundary_ts))
         .collect();
     ddl.extend(TABLES.iter().map(|t| tiered_view_sql(t, boundary)));
+    // The DDL locks every ch.* table and tiered.* view exclusively, while
+    // queries lock them in whatever order their SQL names them. Give up on a
+    // lock quickly instead of queueing queries behind the batch, and retry.
+    let batch = format!(
+        "SET LOCAL lock_timeout = {}; {}",
+        REFRESH_LOCK_TIMEOUT.as_millis(),
+        ddl.join(";\n")
+    );
 
-    let conn = pool.get().await?;
-    conn.batch_execute(&ddl.join(";\n")).await?;
+    let mut conn = pool.get().await?;
+    let mut attempt = 0;
+    loop {
+        let tx = conn.transaction().await?;
+        let result = match tx.batch_execute(&batch).await {
+            Ok(()) => tx.commit().await,
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(()) => break,
+            Err(e) if attempt + 1 < REFRESH_ATTEMPTS && is_lock_conflict(&e) => {
+                attempt += 1;
+                debug!(chain_id, boundary, attempt, error = %e, "Tiered boundary refresh hit a lock conflict; retrying");
+                tokio::time::sleep(REFRESH_RETRY_BACKOFF * attempt).await;
+            }
+            Err(e) => return Err(e).context("tiered boundary refresh failed"),
+        }
+    }
     debug!(chain_id, boundary, "Tiered boundary refreshed");
     Ok(boundary)
+}
+
+/// How long the boundary refresh waits for each lock before it gives up.
+const REFRESH_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+/// Boundary refresh attempts before the error is returned.
+const REFRESH_ATTEMPTS: u32 = 5;
+/// Pause before a retry, times the retry's number.
+const REFRESH_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Lock timeout, deadlock or statement cancel: worth retrying the refresh.
+fn is_lock_conflict(e: &tokio_postgres::Error) -> bool {
+    use tokio_postgres::error::SqlState;
+    e.code().is_some_and(|code| {
+        [
+            SqlState::LOCK_NOT_AVAILABLE,
+            SqlState::T_R_DEADLOCK_DETECTED,
+            SqlState::QUERY_CANCELED,
+        ]
+        .contains(code)
+    })
 }
 
 #[cfg(test)]
