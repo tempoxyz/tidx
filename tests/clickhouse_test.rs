@@ -2111,6 +2111,57 @@ async fn test_sink_ensure_schema_backfills_token_transfer_views() {
     assert!(!balances.contains_key(zero));
 }
 
+/// Derived-table repair checks only block ranges that hold source rows, so a
+/// source row with an outlying block number does not stall planning.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_sink_derived_repair_skips_empty_ranges_between_outliers() {
+    let ch = TestClickHouse::new(SINK_DB).expect("Failed to create CH client");
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse not available");
+        return;
+    }
+    ch.reset_database().await.expect("Failed to reset database");
+
+    for object in base_objects() {
+        ch.query(&object.ddl())
+            .await
+            .unwrap_or_else(|_| panic!("base object {} should be created", object.name));
+    }
+    for migration in migrations() {
+        ch.query(&migration.ddl())
+            .await
+            .unwrap_or_else(|_| panic!("migration {} should run", migration.name));
+    }
+
+    let sink = ClickHouseSink::new(&ch.url, SINK_DB, None, None).expect("Failed to create sink");
+    let zero = "0x0000000000000000000000000000000000000000";
+    let alice = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let bob = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    // Without the derived tables these logs are a gap the repair must fill;
+    // the outlier puts ten million empty ranges between the populated ones.
+    let logs = vec![
+        make_transfer_log(1, 0, zero, alice, 100),
+        make_transfer_log(150_000, 0, alice, bob, 40),
+        make_transfer_log(1_000_000_000_000, 0, bob, zero, 10),
+    ];
+    sink.write_logs(&logs).await.expect("write_logs failed");
+
+    tokio::time::timeout(std::time::Duration::from_secs(120), sink.ensure_schema())
+        .await
+        .expect("derived repair should not walk empty ranges")
+        .expect("ensure_schema failed");
+
+    let mut blocks = token_transfers(&ch)
+        .await
+        .into_iter()
+        .map(|transfer| transfer.block_num)
+        .collect::<Vec<_>>();
+    blocks.sort_unstable();
+    assert_eq!(blocks, vec![1, 150_000, 1_000_000_000_000]);
+}
+
 struct TokenTransferEvent {
     block_num: i64,
     token: String,

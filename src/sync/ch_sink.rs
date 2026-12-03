@@ -517,48 +517,43 @@ impl ClickHouseSink {
                 ));
             };
 
-            let Some((source_min, source_max)) = self
-                .source_min_max_for_select(select_sql, block_column)
+            // Only ranges holding source rows are checked, so sparse or
+            // outlying block numbers cost one range each rather than a walk
+            // over every range between them.
+            for lo in self
+                .populated_source_ranges(select_sql, block_column)
                 .await?
-            else {
-                continue;
-            };
-
-            let mut lo = source_min;
-            let end_exclusive = source_max.saturating_add(1);
-            while lo < end_exclusive {
-                let hi = lo
-                    .saturating_add(DERIVED_BACKFILL_BLOCK_BATCH_SIZE)
-                    .min(end_exclusive);
+            {
+                let hi = lo.saturating_add(DERIVED_BACKFILL_BLOCK_BATCH_SIZE);
+                // Count the target before the source: rows inserted between
+                // the two reads then raise only the source count and cause a
+                // redundant replay instead of hiding a missing range.
+                let target_rows = self
+                    .count_target_rows(object.name, block_column, lo, hi)
+                    .await?;
                 let source_rows = self
                     .count_source_rows(select_sql, block_column, lo, hi)
                     .await?;
-                if source_rows > 0 {
-                    let target_rows = self
-                        .count_target_rows(object.name, block_column, lo, hi)
-                        .await?;
-                    if target_rows < source_rows {
-                        warn!(
-                            database = %self.database,
-                            table = object.name,
-                            from_block = lo,
-                            to_block = hi - 1,
-                            source_rows,
-                            target_rows,
-                            "Detected ClickHouse derived table backfill gap"
-                        );
-                        plans.push(DerivedBackfillPlan {
-                            target: object.name,
-                            select_sql,
-                            block_column,
-                            from_block: lo,
-                            to_block_exclusive: hi,
-                            source_rows,
-                            target_rows,
-                        });
-                    }
+                if target_rows < source_rows {
+                    warn!(
+                        database = %self.database,
+                        table = object.name,
+                        from_block = lo,
+                        to_block = hi - 1,
+                        source_rows,
+                        target_rows,
+                        "Detected ClickHouse derived table backfill gap"
+                    );
+                    plans.push(DerivedBackfillPlan {
+                        target: object.name,
+                        select_sql,
+                        block_column,
+                        from_block: lo,
+                        to_block_exclusive: hi,
+                        source_rows,
+                        target_rows,
+                    });
                 }
-                lo = hi;
             }
         }
 
@@ -1150,23 +1145,32 @@ impl ClickHouseSink {
             .map_err(|e| anyhow!("ClickHouse query failed: {e}"))
     }
 
-    async fn source_min_max_for_select(
+    /// Start blocks of the planning ranges that hold source rows, ascending.
+    async fn populated_source_ranges(
         &self,
         select_sql: &str,
         block_column: &str,
-    ) -> Result<Option<(i64, i64)>> {
-        let sql = format!(
-            "SELECT count(), ifNull(minOrNull({block_column}), 0), ifNull(maxOrNull({block_column}), 0) FROM ({})",
-            select_sql.trim()
-        );
-        let (count, min, max): (u64, i64, i64) = self
-            .fetch_one_derived_query_with_retry(&sql, "ClickHouse source range query")
-            .await?;
-        if count == 0 {
-            Ok(None)
-        } else {
-            Ok(Some((min, max)))
-        }
+    ) -> Result<Vec<i64>> {
+        let sql = populated_ranges_sql(select_sql, block_column, DERIVED_BACKFILL_BLOCK_BATCH_SIZE);
+        let mut attempt = 0;
+        let buckets: Vec<i64> = loop {
+            match self.client.query(&sql).fetch_all::<i64>().await {
+                Ok(rows) => break rows,
+                Err(e) => {
+                    attempt += 1;
+                    if attempt >= CH_DERIVED_QUERY_MAX_ATTEMPTS
+                        || !is_retryable_clickhouse_error(&e)
+                    {
+                        return Err(anyhow!("ClickHouse source range query failed: {e}"));
+                    }
+                    tokio::time::sleep(derived_query_retry_delay(attempt)).await;
+                }
+            }
+        };
+        Ok(buckets
+            .into_iter()
+            .map(|bucket| bucket.saturating_mul(DERIVED_BACKFILL_BLOCK_BATCH_SIZE))
+            .collect())
     }
 
     async fn count_source_rows(
@@ -1836,6 +1840,15 @@ fn ranged_backfill_sql(
     )
 }
 
+/// Distinct floor-divided range indexes of the source rows' block numbers.
+fn populated_ranges_sql(select_sql: &str, block_column: &str, range_size: i64) -> String {
+    format!(
+        "SELECT DISTINCT toInt64(if({block_column} >= 0, intDiv({block_column}, {range_size}), \
+         -intDiv(-({block_column} + 1), {range_size}) - 1)) AS bucket FROM ({}) ORDER BY bucket",
+        select_sql.trim()
+    )
+}
+
 fn source_count_sql(
     select_sql: &str,
     block_column: &str,
@@ -2210,6 +2223,16 @@ mod tests {
         assert_eq!(
             target_count_sql("token_transfers", "block_num", 100, 200),
             "SELECT count() FROM token_transfers FINAL WHERE block_num >= 100 AND block_num < 200"
+        );
+    }
+
+    #[test]
+    fn test_populated_ranges_sql_floors_block_numbers() {
+        assert_eq!(
+            populated_ranges_sql("SELECT block_num FROM logs\n", "block_num", 100_000),
+            "SELECT DISTINCT toInt64(if(block_num >= 0, intDiv(block_num, 100000), \
+             -intDiv(-(block_num + 1), 100000) - 1)) AS bucket FROM (SELECT block_num FROM logs) \
+             ORDER BY bucket"
         );
     }
 
