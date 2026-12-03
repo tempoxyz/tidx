@@ -1097,38 +1097,28 @@ async fn run_pg_query(
     engine: &str,
 ) -> Result<QueryResult> {
     let sql = bound_row_size(sql)?;
-    // The request's timeout also covers waiting for a pooled connection and
-    // opening the transaction.
-    let requested = Instant::now();
-    let deadline =
-        tokio::time::Instant::now() + std::time::Duration::from_millis(options.timeout_ms + 100);
-    let client = tokio::time::timeout_at(deadline, pool.get())
+    // Waiting for a pooled connection is bounded by the query's timeout too.
+    // Running out of it there is a busy pool, like a pool wait timeout: the
+    // tiered route still falls back, and the API reports the timeout.
+    let checkout_timeout = std::time::Duration::from_millis(options.timeout_ms);
+    let client = tokio::time::timeout(checkout_timeout, pool.get())
         .await
-        .map_err(|_| anyhow::Error::new(PostgresQueryFailure::Timeout))?
-        .map_err(|e| {
-            anyhow::Error::new(PostgresQueryFailure::Unavailable {
-                message: e.to_string(),
-            })
-        })?;
+        .map_err(|_| "Query timeout".to_string())
+        .and_then(|checkout| checkout.map_err(|e| e.to_string()))
+        .map_err(|message| anyhow::Error::new(PostgresQueryFailure::Unavailable { message }))?;
     let mut conn = QueryConnection {
         client: Some(client),
         preparing: None,
     };
-    let tx = tokio::time::timeout_at(
-        deadline,
-        conn.client
-            .as_mut()
-            .expect("checked-out client")
-            .transaction(),
-    )
-    .await
-    .map_err(|_| anyhow::Error::new(PostgresQueryFailure::Timeout))?
-    .map_err(classify_postgres_error)?;
-    let elapsed_ms = u64::try_from(requested.elapsed().as_millis()).unwrap_or(u64::MAX);
-    // statement_timeout = 0 would disable it.
-    let statement_timeout_ms = options.timeout_ms.saturating_sub(elapsed_ms).max(1);
+    let tx = conn
+        .client
+        .as_mut()
+        .expect("checked-out client")
+        .transaction()
+        .await
+        .map_err(classify_postgres_error)?;
 
-    let mut setup = format!("SET LOCAL statement_timeout = {statement_timeout_ms}");
+    let mut setup = format!("SET LOCAL statement_timeout = {}", options.timeout_ms);
     // Transaction-local settings whose values vary per request, such as the
     // request's tag (application_name, shown in pg_stat_activity and logs as
     // %a). Their values are bound parameters of one set_config statement, so
@@ -1150,8 +1140,9 @@ async fn run_pg_query(
     }
 
     let start = Instant::now();
+    let timeout = std::time::Duration::from_millis(options.timeout_ms + 100);
     let limit = options.limit as usize;
-    let result = tokio::time::timeout_at(deadline, async {
+    let result = tokio::time::timeout(timeout, async {
         // The settings and the prepare go out together instead of one round
         // trip each. A request is sent on its first poll and PostgreSQL runs
         // requests in arrival order, so the settings apply before the query
