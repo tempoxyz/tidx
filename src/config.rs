@@ -246,7 +246,7 @@ pub struct PostgresConfig {
     pub api_url: Option<String>,
 
     /// Environment variable name containing the API PostgreSQL password.
-    /// When set, replaces the password in `api_url`. Has no effect without `api_url`.
+    /// When set, replaces the password in `api_url`, which it requires.
     #[serde(default)]
     pub api_password_env: Option<String>,
 
@@ -260,6 +260,54 @@ pub struct PostgresConfig {
     /// timeout).
     #[serde(default)]
     pub api_pool_wait_ms: Option<u64>,
+}
+
+impl PostgresConfig {
+    /// Fails when `api_password_env` is set without the `api_url` it applies to.
+    fn check_api_url(&self) -> Result<()> {
+        if self.api_password_env.is_some() && self.api_url.is_none() {
+            anyhow::bail!(
+                "postgres api_password_env is set without api_url; set api_url too, \
+                 or remove api_password_env to serve the API from url"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Keys earlier releases read directly under `[[chains]]`, with the
+/// `[chains.postgres]` key that replaced each.
+const MOVED_CHAIN_KEYS: &[(&str, &str)] = &[
+    ("pg_url", "url"),
+    ("pg_password_env", "password_env"),
+    ("api_pg_url", "api_url"),
+    ("api_pg_password_env", "api_password_env"),
+    ("api_url", "api_url"),
+    ("api_password_env", "api_password_env"),
+];
+
+/// Fails when a `[[chains]]` entry sets a PostgreSQL key at the chain level,
+/// where it would otherwise be ignored.
+fn check_moved_chain_keys(content: &str) -> Result<()> {
+    let table: toml::Table = toml::from_str(content)?;
+    let Some(chains) = table.get("chains").and_then(toml::Value::as_array) else {
+        return Ok(());
+    };
+    for chain in chains.iter().filter_map(toml::Value::as_table) {
+        let name = chain
+            .get("name")
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default();
+        for (old, new) in MOVED_CHAIN_KEYS {
+            if chain.contains_key(*old) {
+                anyhow::bail!(
+                    "chain '{name}': `{old}` is not read under [[chains]]; \
+                     set `{new}` in [chains.postgres] instead"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Configuration for ClickHouse OLAP engine
@@ -490,6 +538,7 @@ impl ChainConfig {
     /// Returns `None` if `postgres.api_url` is not set (API uses the main pool).
     pub fn resolved_api_pg_url(&self) -> Result<Option<String>> {
         let pg = self.postgres()?;
+        pg.check_api_url()?;
         let Some(api_url) = pg.api_url else {
             return Ok(None);
         };
@@ -576,6 +625,7 @@ impl Config {
 
         let config: Config = toml::from_str(&content)
             .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
+        check_moved_chain_keys(&content)?;
 
         if config.chains.is_empty() {
             anyhow::bail!("No chains configured. Add at least one [[chains]] section.");
@@ -584,6 +634,7 @@ impl Config {
         for chain in &config.chains {
             chain
                 .postgres()
+                .and_then(|pg| pg.check_api_url())
                 .with_context(|| format!("chain '{}': invalid PostgreSQL config", chain.name))?;
             if let Some(retention) = &chain.retention {
                 let keep = retention.pg_keep_duration().with_context(|| {
@@ -615,6 +666,71 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load_str(name: &str, content: &str) -> Result<Config> {
+        let dir = std::env::temp_dir().join(format!("tidx-config-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, content).unwrap();
+        let result = Config::load(&path);
+        std::fs::remove_dir_all(&dir).ok();
+        result
+    }
+
+    #[test]
+    fn config_load_rejects_postgres_keys_at_chain_level() {
+        let chain = |extra: &str| {
+            format!(
+                r#"
+                [[chains]]
+                name = "main"
+                chain_id = 1
+                rpc_url = "http://localhost:8545"
+                {extra}
+
+                [chains.postgres]
+                url = "postgres://writer@localhost/db"
+                "#
+            )
+        };
+        assert!(load_str("moved-none", &chain("")).is_ok());
+
+        for (old, new) in MOVED_CHAIN_KEYS {
+            let content = chain(&format!("{old} = \"postgres://reader@replica/db\""));
+            let err = load_str("moved", &content).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("`{old}` is not read under [[chains]]"))
+                    && err.contains(&format!("set `{new}` in [chains.postgres]")),
+                "{old}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn api_password_env_requires_api_url() {
+        let content = r#"
+            [[chains]]
+            name = "main"
+            chain_id = 1
+            rpc_url = "http://localhost:8545"
+
+            [chains.postgres]
+            url = "postgres://writer@localhost/db"
+            api_password_env = "TIDX_TEST_API_PG_PASSWORD"
+        "#;
+        let err = format!("{:#}", load_str("api-env", content).unwrap_err());
+        assert!(
+            err.contains("api_password_env is set without api_url"),
+            "{err}"
+        );
+
+        let mut postgres = pg("postgres://writer@localhost/db");
+        postgres.api_password_env = Some("TIDX_TEST_API_PG_PASSWORD".to_string());
+        let err = test_chain(Some(postgres))
+            .resolved_api_pg_url()
+            .unwrap_err();
+        assert!(err.to_string().contains("without api_url"), "{err}");
+    }
 
     #[test]
     fn test_chain_config_defaults() {
