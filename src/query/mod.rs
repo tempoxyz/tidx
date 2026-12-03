@@ -181,6 +181,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         converted_names: HashSet<String>,
         alias_literals: Vec<(String, Span)>,
         alias_refs: Vec<(String, String)>,
+        projected: HashSet<*const SetExpr>,
     }
 
     impl Collector<'_> {
@@ -246,24 +247,32 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         }
 
         fn convert_projection(&mut self, body: &SetExpr) {
+            // Converting a SELECT list is idempotent, so each is walked once.
+            if !self.projected.insert(std::ptr::from_ref(body)) {
+                return;
+            }
             match body {
                 SetExpr::Select(select) => {
+                    let mut wildcard = false;
                     for item in &select.projection {
                         match item {
                             SelectItem::UnnamedExpr(expr)
                             | SelectItem::ExprWithAlias { expr, .. } => {
                                 self.convert_to_timestamp(expr);
                             }
-                            // A wildcard returns the derived tables' columns.
                             SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
-                                for table in &select.from {
-                                    let factors = std::iter::once(&table.relation)
-                                        .chain(table.joins.iter().map(|join| &join.relation));
-                                    for factor in factors {
-                                        if let TableFactor::Derived { subquery, .. } = factor {
-                                            self.convert_projection(&subquery.body);
-                                        }
-                                    }
+                                wildcard = true;
+                            }
+                        }
+                    }
+                    // A wildcard returns the derived tables' columns.
+                    if wildcard {
+                        for table in &select.from {
+                            let factors = std::iter::once(&table.relation)
+                                .chain(table.joins.iter().map(|join| &join.relation));
+                            for factor in factors {
+                                if let TableFactor::Derived { subquery, .. } = factor {
+                                    self.convert_projection(&subquery.body);
                                 }
                             }
                         }
@@ -541,6 +550,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         converted_names: HashSet::new(),
         alias_literals: Vec::new(),
         alias_refs: Vec::new(),
+        projected: HashSet::new(),
     };
     let _ = statements.visit(&mut collector);
     let mut text: HashSet<Span> = collector.text.into_iter().collect();
@@ -1020,6 +1030,19 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn timestamp_rewrite_walks_nested_wildcards_once() {
+        let ts = "'2026-07-09T05:30:42+02:00'";
+        let utc = "'2026-07-09 03:30:42'";
+        let mut inner = format!("SELECT concat({ts}, '') AS since");
+        for depth in 0..40 {
+            inner = format!("SELECT *, *, * FROM ({inner}) d{depth}");
+        }
+        let sql = format!("SELECT num FROM blocks WHERE timestamp >= ({inner})");
+        let expected = sql.replacen(ts, utc, 1);
+        assert_eq!(convert_timestamp_literals_clickhouse(&sql, &[]), expected);
+    }
 
     #[test]
     fn timestamp_rewrite_follows_long_alias_chains() {
