@@ -211,6 +211,21 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
             }
         }
 
+        /// Operands of a comparison: a value compared with text stays text,
+        /// and one compared with anything else is read as a timestamp.
+        fn compare(&mut self, left: &Expr, right: &Expr) {
+            if self.is_text_column(left) {
+                self.keep(right);
+            } else if !Self::is_text_function(left) {
+                self.convert_to_timestamp(right);
+            }
+            if self.is_text_column(right) {
+                self.keep(left);
+            } else if !Self::is_text_function(right) {
+                self.convert_to_timestamp(left);
+            }
+        }
+
         fn keep(&mut self, expr: &Expr) {
             if let Some(span) = literal_span(expr) {
                 self.text.push(span);
@@ -307,6 +322,23 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                     {
                         self.convert_to_timestamp(expr);
                     }
+                    if [
+                        "equals",
+                        "notequals",
+                        "less",
+                        "greater",
+                        "lessorequals",
+                        "greaterorequals",
+                    ]
+                    .contains(&name.as_str())
+                        && let FunctionArguments::List(list) = &function.args
+                        && let [
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(left)),
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(right)),
+                        ] = list.args.as_slice()
+                    {
+                        self.compare(left, right);
+                    }
                     let is_text_function = CLICKHOUSE_TEXT_FUNCTIONS.contains(&name.as_str());
                     if is_text_function && let FunctionArguments::List(list) = &function.args {
                         for arg in &list.args {
@@ -339,16 +371,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                         | BinaryOperator::GtEq,
                     right,
                 } => {
-                    if self.is_text_column(left) {
-                        self.keep(right);
-                    } else if !Self::is_text_function(left) {
-                        self.convert_to_timestamp(right);
-                    }
-                    if self.is_text_column(right) {
-                        self.keep(left);
-                    } else if !Self::is_text_function(right) {
-                        self.convert_to_timestamp(left);
-                    }
+                    self.compare(left, right);
                 }
                 Expr::Between {
                     expr, low, high, ..
@@ -1025,6 +1048,14 @@ mod tests {
             (
                 format!("SELECT num FROM blocks WHERE timestamp IN (concat({ts}, ''))"),
                 format!("SELECT num FROM blocks WHERE timestamp IN (concat({utc}, ''))"),
+            ),
+            (
+                format!("SELECT num FROM blocks WHERE greater(timestamp, concat({ts}, ''))"),
+                format!("SELECT num FROM blocks WHERE greater(timestamp, concat({utc}, ''))"),
+            ),
+            (
+                format!("SELECT num FROM blocks WHERE equals(lower(hash), lower({ts}))"),
+                format!("SELECT num FROM blocks WHERE equals(lower(hash), lower({ts}))"),
             ),
             (
                 format!("SELECT num FROM blocks WHERE lower(hash) = lower({ts})"),
