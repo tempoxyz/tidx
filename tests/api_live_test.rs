@@ -673,7 +673,8 @@ async fn test_live_stream_closes_after_idle_timeout() {
         live_idle_timeout_secs: 1,
         ..Default::default()
     };
-    let mut app = make_test_service_with_config(pools, chain_id, broadcaster.clone(), &http_config).await;
+    let mut app =
+        make_test_service_with_config(pools, chain_id, broadcaster.clone(), &http_config).await;
 
     let response = app
         .call(
@@ -720,7 +721,8 @@ async fn test_live_stream_closes_after_max_duration() {
         live_max_duration_secs: 1,
         ..Default::default()
     };
-    let mut app = make_test_service_with_config(pools, chain_id, broadcaster.clone(), &http_config).await;
+    let mut app =
+        make_test_service_with_config(pools, chain_id, broadcaster.clone(), &http_config).await;
 
     let response = app
         .call(
