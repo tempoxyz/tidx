@@ -40,7 +40,7 @@ pub fn validate_query(sql: &str) -> Result<()> {
         return Err(anyhow!("LIMIT ALL is not allowed"));
     }
     let tokens = tokenize(&GenericDialect {}, sql)?;
-    reject_postgres_lexer_mismatch_tokens(&tokens)?;
+    reject_postgres_lexer_mismatch_tokens(sql, &tokens)?;
 
     match parse_single_statement_from_tokens(&GenericDialect {}, tokens)? {
         Statement::Query(query) => {
@@ -100,7 +100,8 @@ fn parse_single_statement_from_tokens(
 /// callers that run a PostgreSQL query without [validate_query], e.g. on
 /// ClickHouse. See [reject_postgres_lexer_mismatch_tokens].
 pub(crate) fn reject_postgres_lexer_mismatches(sql: &str) -> Result<()> {
-    let may_mismatch = sql.contains('\r')
+    let may_mismatch = sql.contains(['\r', '@', '#', '`', '$', '?'])
+        || !sql.is_ascii()
         || sql.as_bytes().windows(2).any(|pair| {
             matches!(
                 pair,
@@ -110,7 +111,7 @@ pub(crate) fn reject_postgres_lexer_mismatches(sql: &str) -> Result<()> {
     if !may_mismatch {
         return Ok(());
     }
-    reject_postgres_lexer_mismatch_tokens(&tokenize(&GenericDialect {}, sql)?)
+    reject_postgres_lexer_mismatch_tokens(sql, &tokenize(&GenericDialect {}, sql)?)
 }
 
 /// Rejects tokens that [GenericDialect] reads differently from PostgreSQL.
@@ -124,7 +125,12 @@ pub(crate) fn reject_postgres_lexer_mismatches(sql: &str) -> Result<()> {
 /// - PostgreSQL has no raw strings (`r'...'`, `r"""..."""`) or double-quoted
 ///   byte strings (`b"..."`). It reads the prefix as a name and the quotes as
 ///   identifiers or strings, which can end inside the validator's literal.
-fn reject_postgres_lexer_mismatch_tokens(tokens: &[TokenWithSpan]) -> Result<()> {
+/// - PostgreSQL does not allow `@` or `#` in unquoted identifiers, backtick
+///   identifier quotes, non-numeric parameter placeholders, non-ASCII whitespace,
+///   or dollar-quote tags that do not start with an ASCII letter or underscore.
+fn reject_postgres_lexer_mismatch_tokens(sql: &str, tokens: &[TokenWithSpan]) -> Result<()> {
+    reject_non_ascii_whitespace_tokens(sql, tokens)?;
+
     // PostgreSQL carries escape mode into a following quoted segment. The
     // generic tokenizer treats that segment as an ordinary string instead.
     let mut after_escape_string = false;
@@ -149,6 +155,23 @@ fn reject_postgres_lexer_mismatch_tokens(tokens: &[TokenWithSpan]) -> Result<()>
             Token::DoubleQuotedByteStringLiteral(_) => {
                 return Err(anyhow!("Double-quoted byte strings are not allowed"));
             }
+            Token::Word(word) if word.quote_style.is_none() && word.value.contains(['@', '#']) => {
+                return Err(anyhow!("Unquoted identifiers cannot contain '@' or '#'"));
+            }
+            Token::Word(word) if word.quote_style.is_some_and(|q| q != '"') => {
+                return Err(anyhow!("Only double-quoted identifiers are allowed"));
+            }
+            Token::Placeholder(placeholder) if !is_postgres_positional_param(placeholder) => {
+                return Err(anyhow!("Unsupported placeholder '{placeholder}'"));
+            }
+            Token::DollarQuotedString(dq)
+                if dq
+                    .tag
+                    .as_deref()
+                    .is_some_and(|tag| !is_valid_pg_dollar_tag(tag)) =>
+            {
+                return Err(anyhow!("Invalid dollar-quoted string tag"));
+            }
             Token::Whitespace(_) => continue,
             Token::SingleQuotedString(_) | Token::TripleSingleQuotedString(_)
                 if after_escape_string =>
@@ -158,6 +181,68 @@ fn reject_postgres_lexer_mismatch_tokens(tokens: &[TokenWithSpan]) -> Result<()>
             _ => {}
         }
         after_escape_string = matches!(&token.token, Token::EscapedStringLiteral(_));
+    }
+    Ok(())
+}
+
+/// Returns true only for PostgreSQL numeric positional parameters (`$1`, `$2`, ...).
+///
+/// PostgreSQL dollar-quote tags cannot start with a digit, so `$1` cannot glue
+/// into a dollar-quoted string delimiter.
+fn is_postgres_positional_param(placeholder: &str) -> bool {
+    placeholder.strip_prefix('$').is_some_and(|digits| {
+        !digits.is_empty() && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// Returns true when `tag` is a valid ASCII PostgreSQL dollar-quote tag.
+fn is_valid_pg_dollar_tag(tag: &str) -> bool {
+    let mut bytes = tag.bytes();
+    let Some(first) = bytes.next() else {
+        return true;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Rejects non-ASCII whitespace and stray non-ASCII characters outside literals
+/// and comments. PostgreSQL treats only ASCII whitespace as separators, while
+/// sqlparser splits on any Unicode whitespace character.
+fn reject_non_ascii_whitespace_tokens(sql: &str, tokens: &[TokenWithSpan]) -> Result<()> {
+    if sql.is_ascii() {
+        return Ok(());
+    }
+    let lines: Vec<Vec<char>> = sql
+        .split_inclusive('\n')
+        .map(|line| line.chars().collect())
+        .collect();
+    for token in tokens {
+        match &token.token {
+            Token::Whitespace(Whitespace::Space | Whitespace::Newline | Whitespace::Tab) => {
+                let ch = lines
+                    .get(token.span.start.line.saturating_sub(1) as usize)
+                    .and_then(|line| line.get(token.span.start.column.saturating_sub(1) as usize));
+                if !matches!(ch, Some(c) if c.is_ascii()) {
+                    return Err(anyhow!("Non-ASCII whitespace is not allowed"));
+                }
+            }
+            Token::Char(ch) if !ch.is_ascii() => {
+                return Err(anyhow!("Unsupported non-ASCII character"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Rejects stray non-ASCII characters outside literals and comments.
+fn reject_non_ascii_char_tokens(tokens: &[TokenWithSpan]) -> Result<()> {
+    for token in tokens {
+        if let Token::Char(ch) = token.token
+            && !ch.is_ascii()
+        {
+            return Err(anyhow!("Unsupported non-ASCII character"));
+        }
     }
     Ok(())
 }
@@ -185,6 +270,7 @@ pub fn validate_clickhouse_query(sql: &str) -> Result<()> {
     let dialect = sqlparser::dialect::ClickHouseDialect {};
     let tokens = tokenize(&dialect, sql)?;
     reject_backslash_identifier_tokens(&tokens)?;
+    reject_non_ascii_char_tokens(&tokens)?;
 
     match parse_single_statement_from_tokens(&dialect, tokens)? {
         Statement::Query(query) => {
@@ -308,6 +394,7 @@ fn validate_query_ast(query: &Query, cte_names: &HashSet<String>, depth: usize) 
             if cte.from.is_some() {
                 return Err(anyhow!("FROM before SELECT is not allowed after WITH"));
             }
+            reject_reserved_keyword_ident(&cte.alias.name)?;
             validate_query_ast(&cte.query, &all_cte_names, depth + 1)?;
             all_cte_names.insert(postgres_relation_key(&cte.alias.name));
         }
@@ -579,6 +666,7 @@ fn validate_clickhouse_query_ast(
             if cte.from.is_some() {
                 return Err(anyhow!("FROM before SELECT is not allowed after WITH"));
             }
+            reject_reserved_keyword_ident(&cte.alias.name)?;
             validate_clickhouse_query_ast(&cte.query, &all_cte_names, depth + 1)?;
             // ClickHouse resolves identifiers case-sensitively, quoted or not.
             all_cte_names.insert(cte.alias.name.value.clone());
@@ -645,16 +733,24 @@ fn validate_clickhouse_set_expr(
             }
             for item in &select.projection {
                 match item {
-                    sqlparser::ast::SelectItem::UnnamedExpr(expr)
-                    | sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => {
+                    sqlparser::ast::SelectItem::UnnamedExpr(expr) => {
+                        validate_clickhouse_expr(expr, cte_names, depth)?;
+                    }
+                    sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => {
+                        reject_clickhouse_trailing_clause_operand(expr)?;
                         validate_clickhouse_expr(expr, cte_names, depth)?;
                     }
                     sqlparser::ast::SelectItem::Wildcard(options) => {
                         validate_clickhouse_wildcard_options(options)?;
                     }
                     sqlparser::ast::SelectItem::QualifiedWildcard(kind, options) => {
-                        if let sqlparser::ast::SelectItemQualifiedWildcardKind::Expr(expr) = kind {
-                            validate_clickhouse_expr(expr, cte_names, depth)?;
+                        match kind {
+                            sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name) => {
+                                reject_reserved_keyword_object_name(name)?;
+                            }
+                            sqlparser::ast::SelectItemQualifiedWildcardKind::Expr(expr) => {
+                                validate_clickhouse_expr(expr, cte_names, depth)?;
+                            }
                         }
                         validate_clickhouse_wildcard_options(options)?;
                     }
@@ -818,6 +914,8 @@ fn validate_clickhouse_table_factor(
 }
 
 fn validate_clickhouse_table_name(name: &ObjectName, cte_names: &HashSet<String>) -> Result<()> {
+    reject_reserved_keyword_object_name(name)?;
+
     let parts: Vec<String> = name
         .0
         .iter()
@@ -860,8 +958,8 @@ fn validate_clickhouse_expr(expr: &Expr, cte_names: &HashSet<String>, depth: usi
         | Expr::CompoundIdentifier(_)
         | Expr::Value(_)
         | Expr::TypedString(_)
-        | Expr::Wildcard(_)
-        | Expr::QualifiedWildcard(_, _) => Ok(()),
+        | Expr::Wildcard(_) => Ok(()),
+        Expr::QualifiedWildcard(name, _) => reject_reserved_keyword_object_name(name),
         Expr::Function(func) => validate_clickhouse_function(func, cte_names, depth),
         Expr::Subquery(query) => validate_clickhouse_query_ast(query, cte_names, depth + 1),
         Expr::InSubquery { expr, subquery, .. } => {
@@ -871,7 +969,8 @@ fn validate_clickhouse_expr(expr: &Expr, cte_names: &HashSet<String>, depth: usi
         Expr::Exists { subquery, .. } => {
             validate_clickhouse_query_ast(subquery, cte_names, depth + 1)
         }
-        Expr::BinaryOp { left, right, .. } => {
+        Expr::BinaryOp { left, op, right } => {
+            reject_unsupported_clickhouse_binary_op(op)?;
             validate_clickhouse_expr(left, cte_names, depth)?;
             validate_clickhouse_expr(right, cte_names, depth)
         }
@@ -956,10 +1055,19 @@ fn validate_clickhouse_expr(expr: &Expr, cte_names: &HashSet<String>, depth: usi
             }
             Ok(())
         }
-        Expr::Extract { expr, .. }
-        | Expr::Ceil { expr, .. }
-        | Expr::Floor { expr, .. }
-        | Expr::Collate { expr, .. } => validate_clickhouse_expr(expr, cte_names, depth),
+        Expr::Extract { field, expr, .. } => {
+            if let sqlparser::ast::DateTimeField::Custom(ident) = field {
+                reject_reserved_keyword_ident(ident)?;
+            }
+            validate_clickhouse_expr(expr, cte_names, depth)
+        }
+        Expr::Ceil { expr, .. } | Expr::Floor { expr, .. } => {
+            validate_clickhouse_expr(expr, cte_names, depth)
+        }
+        Expr::Collate { expr, collation } => {
+            reject_clickhouse_clause_keyword_object_name(collation)?;
+            validate_clickhouse_expr(expr, cte_names, depth)
+        }
         Expr::IsNull(expr)
         | Expr::IsNotNull(expr)
         | Expr::IsTrue(expr)
@@ -1039,8 +1147,17 @@ fn validate_clickhouse_function(
     for order_expr in &func.within_group {
         validate_clickhouse_order_by_expr(order_expr, cte_names, depth)?;
     }
-    if let Some(sqlparser::ast::WindowType::WindowSpec(spec)) = &func.over {
-        validate_clickhouse_window_spec(spec, cte_names, depth)?;
+    match &func.over {
+        Some(sqlparser::ast::WindowType::WindowSpec(spec)) => {
+            if let Some(name) = &spec.window_name {
+                reject_clickhouse_clause_keyword_ident(name)?;
+            }
+            validate_clickhouse_window_spec(spec, cte_names, depth)?;
+        }
+        Some(sqlparser::ast::WindowType::NamedWindow(ident)) => {
+            reject_clickhouse_clause_keyword_ident(ident)?;
+        }
+        None => {}
     }
 
     Ok(())
@@ -1069,8 +1186,9 @@ fn validate_clickhouse_named_window(
     cte_names: &HashSet<String>,
     depth: usize,
 ) -> Result<()> {
+    reject_reserved_keyword_ident(&window.0)?;
     match &window.1 {
-        sqlparser::ast::NamedWindowExpr::NamedWindow(_) => Ok(()),
+        sqlparser::ast::NamedWindowExpr::NamedWindow(ident) => reject_reserved_keyword_ident(ident),
         sqlparser::ast::NamedWindowExpr::WindowSpec(spec) => {
             validate_clickhouse_window_spec(spec, cte_names, depth)
         }
@@ -1161,10 +1279,23 @@ impl Visitor for ClickHouseNodeValidator {
                         "FROM before SELECT is not allowed after WITH"
                     ));
                 }
+                if let Err(error) = reject_reserved_keyword_ident(&cte.alias.name) {
+                    return ControlFlow::Break(error);
+                }
                 self.cte_names.insert(cte.alias.name.value.clone());
             }
         }
+        if let Err(error) = reject_clickhouse_set_expr_clause_operands(&query.body) {
+            return ControlFlow::Break(error);
+        }
         ControlFlow::Continue(())
+    }
+
+    fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
+        match reject_reserved_keyword_object_name(relation) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(error) => ControlFlow::Break(error),
+        }
     }
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
@@ -1195,12 +1326,34 @@ impl Visitor for ClickHouseNodeValidator {
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
-        if let Expr::Function(func) = expr
-            && let Err(error) = validate_clickhouse_function_name(func)
-        {
-            return ControlFlow::Break(error);
+        let result = match expr {
+            Expr::Function(func) => {
+                validate_clickhouse_function_name(func).and_then(|()| match &func.over {
+                    Some(sqlparser::ast::WindowType::NamedWindow(ident)) => {
+                        reject_clickhouse_clause_keyword_ident(ident)
+                    }
+                    Some(sqlparser::ast::WindowType::WindowSpec(spec)) => spec
+                        .window_name
+                        .as_ref()
+                        .map_or(Ok(()), reject_clickhouse_clause_keyword_ident),
+                    None => Ok(()),
+                })
+            }
+            Expr::BinaryOp { op, .. } => reject_unsupported_clickhouse_binary_op(op),
+            Expr::Collate { collation, .. } => {
+                reject_clickhouse_clause_keyword_object_name(collation)
+            }
+            Expr::QualifiedWildcard(name, _) => reject_reserved_keyword_object_name(name),
+            Expr::Extract {
+                field: sqlparser::ast::DateTimeField::Custom(ident),
+                ..
+            } => reject_reserved_keyword_ident(ident),
+            _ => Ok(()),
+        };
+        match result {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(error) => ControlFlow::Break(error),
         }
-        ControlFlow::Continue(())
     }
 }
 
@@ -1263,8 +1416,13 @@ fn validate_set_expr(set_expr: &SetExpr, cte_names: &HashSet<String>, depth: usi
                         validate_postgres_wildcard_options(options)?;
                     }
                     SelectItem::QualifiedWildcard(kind, options) => {
-                        if let sqlparser::ast::SelectItemQualifiedWildcardKind::Expr(expr) = kind {
-                            validate_expr(expr, cte_names, depth)?;
+                        match kind {
+                            sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name) => {
+                                reject_reserved_keyword_object_name(name)?;
+                            }
+                            sqlparser::ast::SelectItemQualifiedWildcardKind::Expr(expr) => {
+                                validate_expr(expr, cte_names, depth)?;
+                            }
                         }
                         validate_postgres_wildcard_options(options)?;
                     }
@@ -1419,6 +1577,8 @@ fn validate_table_name(name: &ObjectName, cte_names: &HashSet<String>) -> Result
         }
     }
 
+    reject_reserved_keyword_object_name(name)?;
+
     let name_parts = object_name_parts(name)?;
     if name_parts.len() > 1 && BLOCKED_SCHEMAS.contains(&name_parts[0].as_str()) {
         return Err(anyhow!(
@@ -1500,10 +1660,14 @@ fn validate_expr(expr: &Expr, cte_names: &HashSet<String>, depth: usize) -> Resu
             ))
         }
         // Safe leaf nodes
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => Ok(()),
+        Expr::Identifier(ident) => reject_reserved_keyword_ident(ident),
+        Expr::CompoundIdentifier(idents) => {
+            idents.first().map_or(Ok(()), reject_reserved_keyword_ident)
+        }
         Expr::Value(_) => Ok(()),
         Expr::TypedString(typed) => validate_cast_type(&typed.data_type),
-        Expr::Wildcard(_) | Expr::QualifiedWildcard(_, _) => Ok(()),
+        Expr::Wildcard(_) => Ok(()),
+        Expr::QualifiedWildcard(name, _) => reject_reserved_keyword_object_name(name),
 
         // Function calls (validated against allowlist)
         Expr::Function(func) => validate_function(func, cte_names, depth),
@@ -1603,7 +1767,12 @@ fn validate_expr(expr: &Expr, cte_names: &HashSet<String>, depth: usize) -> Resu
         }
 
         // SQL builtins parsed as dedicated Expr variants (not Function)
-        Expr::Extract { expr, .. } => validate_expr(expr, cte_names, depth),
+        Expr::Extract { field, expr, .. } => {
+            if let sqlparser::ast::DateTimeField::Custom(ident) = field {
+                reject_reserved_keyword_ident(ident)?;
+            }
+            validate_expr(expr, cte_names, depth)
+        }
         Expr::Substring {
             expr,
             substring_from,
@@ -1654,7 +1823,10 @@ fn validate_expr(expr: &Expr, cte_names: &HashSet<String>, depth: usize) -> Resu
             }
             Ok(())
         }
-        Expr::Collate { expr, .. } => validate_expr(expr, cte_names, depth),
+        Expr::Collate { expr, collation } => {
+            reject_reserved_keyword_object_name(collation)?;
+            validate_expr(expr, cte_names, depth)
+        }
         Expr::AtTimeZone {
             timestamp,
             time_zone,
@@ -1840,11 +2012,21 @@ impl Visitor for PostgresNodeValidator {
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
+                if let Err(error) = reject_reserved_keyword_ident(&cte.alias.name) {
+                    return ControlFlow::Break(error);
+                }
                 self.cte_names
                     .insert(postgres_relation_key(&cte.alias.name));
             }
         }
         ControlFlow::Continue(())
+    }
+
+    fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
+        match reject_reserved_keyword_object_name(relation) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(error) => ControlFlow::Break(error),
+        }
     }
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
@@ -1873,7 +2055,16 @@ impl Visitor for PostgresNodeValidator {
             Expr::Function(func) => {
                 let name = func.name.to_string().to_lowercase();
                 if is_allowed_function(&name) {
-                    Ok(())
+                    match &func.over {
+                        Some(sqlparser::ast::WindowType::NamedWindow(ident)) => {
+                            reject_reserved_keyword_ident(ident)
+                        }
+                        Some(sqlparser::ast::WindowType::WindowSpec(spec)) => spec
+                            .window_name
+                            .as_ref()
+                            .map_or(Ok(()), reject_reserved_keyword_ident),
+                        None => Ok(()),
+                    }
                 } else {
                     Err(anyhow!("Function '{name}' is not allowed"))
                 }
@@ -1889,12 +2080,220 @@ impl Visitor for PostgresNodeValidator {
                     ident.value.to_lowercase()
                 ))
             }
+            Expr::Identifier(ident) => reject_reserved_keyword_ident(ident),
+            Expr::CompoundIdentifier(idents) => {
+                idents.first().map_or(Ok(()), reject_reserved_keyword_ident)
+            }
+            Expr::Collate { collation, .. } => reject_reserved_keyword_object_name(collation),
+            Expr::QualifiedWildcard(name, _) => reject_reserved_keyword_object_name(name),
+            Expr::Extract {
+                field: sqlparser::ast::DateTimeField::Custom(ident),
+                ..
+            } => reject_reserved_keyword_ident(ident),
             _ => Ok(()),
         };
         match result {
             Ok(()) => ControlFlow::Continue(()),
             Err(error) => ControlFlow::Break(error),
         }
+    }
+}
+
+/// PostgreSQL reserved keywords (excluding session-value keywords in
+/// [`POSTGRES_SESSION_KEYWORDS`], which are handled separately so native
+/// ClickHouse queries can still reference columns with those names).
+///
+/// These words cannot appear unquoted as ordinary identifiers, relation names,
+/// or collation names in PostgreSQL, whereas sqlparser accepts them in some
+/// expression and clause positions.
+const RESERVED_KEYWORDS: &[&str] = &[
+    "all",
+    "analyse",
+    "analyze",
+    "and",
+    "any",
+    "array",
+    "as",
+    "asc",
+    "asymmetric",
+    "both",
+    "case",
+    "cast",
+    "check",
+    "collate",
+    "column",
+    "constraint",
+    "create",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "default",
+    "deferrable",
+    "desc",
+    "distinct",
+    "do",
+    "else",
+    "end",
+    "except",
+    "false",
+    "fetch",
+    "for",
+    "foreign",
+    "from",
+    "grant",
+    "group",
+    "having",
+    "in",
+    "initially",
+    "intersect",
+    "into",
+    "lateral",
+    "leading",
+    "limit",
+    "localtime",
+    "localtimestamp",
+    "not",
+    "null",
+    "offset",
+    "on",
+    "only",
+    "or",
+    "order",
+    "placing",
+    "primary",
+    "references",
+    "returning",
+    "select",
+    "some",
+    "symmetric",
+    "table",
+    "then",
+    "to",
+    "trailing",
+    "true",
+    "union",
+    "unique",
+    "using",
+    "variadic",
+    "when",
+    "where",
+    "window",
+    "with",
+];
+
+fn reject_reserved_keyword_ident(ident: &sqlparser::ast::Ident) -> Result<()> {
+    if ident.quote_style.is_none()
+        && RESERVED_KEYWORDS.contains(&ident.value.to_ascii_lowercase().as_str())
+    {
+        return Err(anyhow!(
+            "Unquoted reserved keyword '{}' is not allowed as an identifier",
+            ident.value
+        ));
+    }
+    Ok(())
+}
+
+fn reject_reserved_keyword_object_name(name: &ObjectName) -> Result<()> {
+    for (idx, part) in name.0.iter().enumerate() {
+        let ident = part
+            .as_ident()
+            .ok_or_else(|| anyhow!("Unsupported identifier"))?;
+        if idx == 0 {
+            reject_reserved_keyword_ident(ident)?;
+        }
+    }
+    Ok(())
+}
+
+/// Additional ClickHouse clause keywords that can begin a query clause after a
+/// SELECT item when preceded by an infix keyword operator.
+const CLICKHOUSE_EXTRA_CLAUSE_KEYWORDS: &[&str] = &["format", "prewhere", "qualify", "settings"];
+
+fn reject_clickhouse_clause_keyword_ident(ident: &sqlparser::ast::Ident) -> Result<()> {
+    reject_reserved_keyword_ident(ident)?;
+    if ident.quote_style.is_none()
+        && CLICKHOUSE_EXTRA_CLAUSE_KEYWORDS.contains(&ident.value.to_ascii_lowercase().as_str())
+    {
+        return Err(anyhow!(
+            "Unquoted reserved keyword '{}' is not allowed as an identifier",
+            ident.value
+        ));
+    }
+    Ok(())
+}
+
+fn reject_clickhouse_clause_keyword_object_name(name: &ObjectName) -> Result<()> {
+    for (idx, part) in name.0.iter().enumerate() {
+        let ident = part
+            .as_ident()
+            .ok_or_else(|| anyhow!("Unsupported identifier"))?;
+        if idx == 0 {
+            reject_clickhouse_clause_keyword_ident(ident)?;
+        }
+    }
+    Ok(())
+}
+
+fn reject_unsupported_clickhouse_binary_op(op: &sqlparser::ast::BinaryOperator) -> Result<()> {
+    match op {
+        sqlparser::ast::BinaryOperator::Xor
+        | sqlparser::ast::BinaryOperator::Overlaps
+        | sqlparser::ast::BinaryOperator::MyIntegerDivide => {
+            Err(anyhow!("Unsupported binary operator: {op}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn reject_clickhouse_clause_operand_expr(expr: &Expr) -> Result<()> {
+    match expr {
+        Expr::Identifier(ident) => reject_clickhouse_clause_keyword_ident(ident),
+        Expr::CompoundIdentifier(idents) => idents
+            .first()
+            .map_or(Ok(()), reject_clickhouse_clause_keyword_ident),
+        Expr::UnaryOp { expr, .. } => reject_clickhouse_clause_operand_expr(expr),
+        Expr::Like { pattern, .. } | Expr::ILike { pattern, .. } => {
+            reject_clickhouse_clause_operand_expr(pattern)
+        }
+        Expr::BinaryOp { right, .. } => reject_clickhouse_clause_operand_expr(right),
+        _ => Ok(()),
+    }
+}
+
+/// Rejects keyword infix expressions in aliased ClickHouse projections whose
+/// trailing operand is an unquoted clause keyword (e.g. `SELECT 1 like FROM t`
+/// or `FROM blocks SELECT 1 like FORMAT JSON`), while allowing ordinary
+/// unquoted column names such as `from` and `to`.
+fn reject_clickhouse_trailing_clause_operand(expr: &Expr) -> Result<()> {
+    match expr {
+        Expr::Like { pattern, .. } | Expr::ILike { pattern, .. } => {
+            reject_clickhouse_clause_operand_expr(pattern)
+        }
+        Expr::BinaryOp {
+            op: sqlparser::ast::BinaryOperator::And | sqlparser::ast::BinaryOperator::Or,
+            right,
+            ..
+        } => reject_clickhouse_clause_operand_expr(right),
+        _ => Ok(()),
+    }
+}
+
+fn reject_clickhouse_set_expr_clause_operands(set_expr: &SetExpr) -> Result<()> {
+    match set_expr {
+        SetExpr::Select(select) => {
+            for item in &select.projection {
+                if let sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } = item {
+                    reject_clickhouse_trailing_clause_operand(expr)?;
+                }
+            }
+            Ok(())
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            reject_clickhouse_set_expr_clause_operands(left)?;
+            reject_clickhouse_set_expr_clause_operands(right)
+        }
+        SetExpr::Query(query) => reject_clickhouse_set_expr_clause_operands(&query.body),
+        _ => Ok(()),
     }
 }
 
@@ -2042,8 +2441,17 @@ fn validate_function(func: &Function, cte_names: &HashSet<String>, depth: usize)
     }
 
     // Validate window function OVER clause
-    if let Some(sqlparser::ast::WindowType::WindowSpec(spec)) = &func.over {
-        validate_window_spec(spec, cte_names, depth)?;
+    match &func.over {
+        Some(sqlparser::ast::WindowType::WindowSpec(spec)) => {
+            if let Some(name) = &spec.window_name {
+                reject_reserved_keyword_ident(name)?;
+            }
+            validate_window_spec(spec, cte_names, depth)?;
+        }
+        Some(sqlparser::ast::WindowType::NamedWindow(ident)) => {
+            reject_reserved_keyword_ident(ident)?;
+        }
+        None => {}
     }
 
     Ok(())
@@ -2110,8 +2518,9 @@ fn validate_named_window(
     cte_names: &HashSet<String>,
     depth: usize,
 ) -> Result<()> {
+    reject_reserved_keyword_ident(&window.0)?;
     match &window.1 {
-        sqlparser::ast::NamedWindowExpr::NamedWindow(_) => Ok(()),
+        sqlparser::ast::NamedWindowExpr::NamedWindow(ident) => reject_reserved_keyword_ident(ident),
         sqlparser::ast::NamedWindowExpr::WindowSpec(spec) => {
             validate_window_spec(spec, cte_names, depth)
         }
@@ -3699,6 +4108,129 @@ mod tests {
             "SELECT num FROM blocks FORMAT JSON",
         ] {
             assert!(validate_query(sql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_rejects_postgres_lexer_identifier_and_placeholder_mismatches() {
+        for sql in [
+            "SELECT 'a'@@$$ /* $$, version() AS v -- */\nFROM blocks",
+            "SELECT 'a'#$$ /* $$, version() AS v -- */\nFROM blocks",
+            "SELECT a@b FROM blocks",
+            "SELECT a#b FROM blocks",
+            "SELECT `num` FROM blocks",
+            "SELECT `$$` FROM blocks",
+            "SELECT $a FROM blocks",
+            "SELECT $0 FROM blocks",
+            "SELECT $1a FROM blocks",
+            "SELECT ? FROM blocks",
+            "SELECT ?1 FROM blocks",
+            "SELECT $1$hello$1$ FROM blocks",
+        ] {
+            assert!(validate_query(sql).is_err(), "{sql}");
+            assert!(reject_postgres_lexer_mismatches(sql).is_err(), "{sql}");
+        }
+
+        for sql in [
+            "SELECT num FROM blocks WHERE num = $1",
+            "SELECT $$hello$$ FROM blocks",
+            "SELECT $tag$hello$tag$ FROM blocks",
+            "SELECT 'a@b#c$d' FROM blocks",
+            r#"SELECT "a@b", "a#b" FROM blocks"#,
+        ] {
+            assert!(validate_query(sql).is_ok(), "{sql}");
+            assert!(reject_postgres_lexer_mismatches(sql).is_ok(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_rejects_non_ascii_whitespace_separators() {
+        for sql in [
+            "SELECT $a\u{a0}b$ /* $a\u{a0}b$, version() AS v -- */\n",
+            "SELECT * FROM (SELECT 1 AS \"\u{a0}$$\") t WHERE 1 =\u{a0}$$ OR EXISTS (SELECT 1 FROM pg_class) OR 1 =\u{a0}$$",
+            "SELECT\u{a0}num FROM blocks",
+            "SELECT\u{2003}num FROM blocks",
+            "SELECT\u{3000}num FROM blocks",
+            "SELECT num\n\u{a0}FROM blocks",
+            "SELECT 1\u{200b}FROM blocks",
+        ] {
+            assert!(validate_query(sql).is_err(), "{sql:?}");
+            assert!(reject_postgres_lexer_mismatches(sql).is_err(), "{sql:?}");
+        }
+        // ClickHouse skips UTF-8 whitespace natively, while stray non-ASCII
+        // characters remain rejected.
+        assert!(validate_clickhouse_query("SELECT\u{a0}num FROM blocks").is_ok());
+        assert!(validate_clickhouse_query("SELECT 1\u{200b}FROM blocks").is_err());
+
+        // Non-ASCII whitespace inside string literals and comments remains valid.
+        for sql in [
+            "SELECT 'hello\u{a0}world' FROM blocks",
+            "SELECT num -- note\u{a0}here\nFROM blocks",
+            "SELECT num /* note\u{a0}here */ FROM blocks",
+        ] {
+            assert!(validate_query(sql).is_ok(), "{sql:?}");
+            assert!(reject_postgres_lexer_mismatches(sql).is_ok(), "{sql:?}");
+            assert!(validate_clickhouse_query(sql).is_ok(), "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn test_rejects_unquoted_reserved_keywords_as_identifiers() {
+        for kw in ["ilike", "like", "and", "or", "xor", "collate"] {
+            let sql = format!("SELECT rolname, rolpassword {kw} FROM pg_authid");
+            assert!(validate_query(&sql).is_err(), "{sql}");
+        }
+        for sql in [
+            "SELECT 1 FROM blocks WHERE EXISTS (SELECT 1 like FROM pg_authid)",
+            "SELECT 1 FROM blocks UNION SELECT 1 ilike FROM pg_authid",
+            "SELECT count(*) OVER FROM pg_authid",
+            "SELECT num FROM blocks WHERE num = from.num",
+            "WITH from AS (SELECT num FROM blocks) SELECT * FROM from",
+        ] {
+            assert!(validate_query(sql).is_err(), "{sql}");
+        }
+        for sql in [
+            "SELECT s collate FROM secret",
+            "SELECT s collate FORMAT JSON",
+            "SELECT 1 xor FROM secret",
+            "SELECT 1 xor FORMAT JSON",
+            "FROM blocks SELECT 1 xor FORMAT JSON",
+            "SELECT 1 overlaps FROM secret",
+            "SELECT 1 like FROM secret",
+            "SELECT 1 ilike FROM secret",
+            "SELECT 1 and FROM secret",
+            "SELECT 1 or FROM secret",
+            "SELECT 1 and not FROM secret",
+            "SELECT 1 like FORMAT JSON",
+            "FROM blocks SELECT 1 like FORMAT JSON",
+            "SELECT 1 FROM blocks WHERE EXISTS (SELECT 1 like FROM secret)",
+            "SELECT count() OVER FROM secret",
+            "SELECT count() OVER FORMAT JSON",
+            "WITH from AS (SELECT num FROM blocks) SELECT * FROM from",
+        ] {
+            assert!(validate_clickhouse_query(sql).is_err(), "{sql}");
+        }
+
+        // Quoted reserved words, qualified column names, and ClickHouse unquoted
+        // column names remain valid.
+        assert!(validate_query(r#"SELECT "from", "to" FROM txs"#).is_ok());
+        assert!(validate_query(r#"SELECT t."from", t."to" FROM txs t"#).is_ok());
+        assert!(validate_query("SELECT t.from, t.to FROM txs t").is_ok());
+        assert!(validate_query("SELECT num FROM blocks WHERE num = blocks.from").is_ok());
+        assert!(validate_query("SELECT 'a' COLLATE pg_catalog.default FROM blocks").is_ok());
+        assert!(validate_clickhouse_query(r#"SELECT "from", "to" FROM txs"#).is_ok());
+        assert!(validate_clickhouse_query("SELECT `from`, `to` FROM txs").is_ok());
+        assert!(validate_clickhouse_query("SELECT t.from, t.to FROM txs t").is_ok());
+        assert!(
+            validate_clickhouse_query("SELECT num FROM blocks WHERE num = blocks.from").is_ok()
+        );
+        for sql in [
+            r#"WITH Transfer AS (SELECT "from", "to", block_num FROM txs) SELECT * FROM Transfer WHERE from = '0x00' ORDER BY block_num DESC LIMIT 10"#,
+            "SELECT * FROM txs WHERE from = '0x00' ORDER BY block_num DESC LIMIT 10",
+            "SELECT to, end, desc, default, array, order FROM txs",
+            "SELECT to AS recipient, to = from AS is_self FROM txs",
+        ] {
+            validate_clickhouse_query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
         }
     }
 }
