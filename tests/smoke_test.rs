@@ -1240,6 +1240,92 @@ async fn postgres_pool_reuses_clean_sessions_and_replaces_interrupted_prepares()
     }
 }
 
+/// Logs whose data is too short or malformed for the queried signature decode
+/// to NULL instead of failing every query that reads them.
+#[tokio::test]
+#[serial(db)]
+async fn test_query_malformed_abi_data_decodes_to_null() {
+    let db = TestDb::empty().await;
+    let block_num = 75_000_004_i64;
+    let conn = db.pool.get().await.unwrap();
+    conn.execute("DELETE FROM logs WHERE block_num = $1", &[&block_num])
+        .await
+        .unwrap();
+    let word = |n: u8| {
+        let mut w = vec![0_u8; 32];
+        w[31] = n;
+        w
+    };
+    let string_data = |payload: &[u8]| {
+        let mut data = word(32);
+        data.extend(word(payload.len() as u8));
+        let mut tail = payload.to_vec();
+        tail.resize(32, 0);
+        data.extend(tail);
+        data
+    };
+    let signature = "Named(string name, bool flag, int256 delta)";
+    let topic0 = EventSignature::parse(signature).unwrap().topic0.to_vec();
+    let well_formed = {
+        let mut data = word(96);
+        data.extend(word(1));
+        data.extend(vec![0xff; 32]);
+        data.extend(word(3));
+        let mut tail = b"abc".to_vec();
+        tail.resize(32, 0);
+        data.extend(tail);
+        data
+    };
+    let malformed: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        vec![0xff],
+        string_data(&[0xff]),
+        string_data(&[b'a', 0, b'b']),
+        // offset word past the end of the data
+        vec![0xff; 32],
+        // length word past the end of the data
+        [word(32), vec![0xff; 32]].concat(),
+    ];
+    let logs: Vec<_> = std::iter::once(well_formed)
+        .chain(malformed)
+        .enumerate()
+        .map(|(i, data)| tidx::types::LogRow {
+            block_num,
+            block_timestamp: chrono::Utc::now(),
+            log_idx: i as i32,
+            tx_hash: vec![0x78; 32],
+            address: vec![0x78; 20],
+            selector: Some(topic0.clone()),
+            topic0: Some(topic0.clone()),
+            data,
+            ..Default::default()
+        })
+        .collect();
+    tidx::sync::writer::write_logs(&db.pool, &logs)
+        .await
+        .unwrap();
+
+    let result = execute_query_postgres(
+        &db.pool,
+        "SELECT log_idx, name, flag, delta FROM Named WHERE block_num = 75000004 ORDER BY log_idx",
+        &[signature],
+        &default_options(),
+    )
+    .await
+    .expect("malformed logs must not fail the query");
+    let rows = serde_json::json!(result.rows);
+    assert_eq!(rows[0], serde_json::json!([0, "abc", true, "-1"]));
+    assert_eq!(rows.as_array().unwrap().len(), 7);
+    for row in &rows.as_array().unwrap()[1..] {
+        assert!(row[1].is_null(), "{row}");
+    }
+    // Empty data: every column is missing.
+    assert_eq!(rows[1], serde_json::json!([1, null, null, null]));
+    conn.execute("DELETE FROM logs WHERE block_num = $1", &[&block_num])
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 #[serial(db)]
 async fn test_query_blocks_postgres() {
