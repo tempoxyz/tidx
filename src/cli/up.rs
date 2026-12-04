@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Args as ClapArgs;
-use metrics_exporter_prometheus::PrometheusBuilder;
+use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
@@ -64,11 +64,25 @@ pub(crate) fn start_prometheus(config: &Config) -> Result<()> {
         let metrics_addr: SocketAddr =
             format!("{}:{}", config.http.bind, config.prometheus.port).parse()?;
         info!(addr = %metrics_addr, "Starting Prometheus metrics server");
-        PrometheusBuilder::new()
+        prometheus_builder()?
             .with_http_listener(metrics_addr)
             .install()?;
     }
     Ok(())
+}
+
+/// Bucket bounds in seconds for every `*_duration_seconds` histogram, so
+/// they export as Prometheus histograms (`_bucket` series) that
+/// `histogram_quantile` can read, rather than as summaries.
+const DURATION_BUCKETS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+];
+
+fn prometheus_builder() -> Result<PrometheusBuilder> {
+    Ok(PrometheusBuilder::new().set_buckets_for_metric(
+        Matcher::Suffix("_duration_seconds".to_string()),
+        DURATION_BUCKETS,
+    )?)
 }
 
 /// A shutdown channel that fires on SIGTERM or SIGINT.
@@ -788,6 +802,41 @@ async fn seed_metrics_from_db(pool: &tidx::db::Pool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duration_metrics_export_histogram_buckets() {
+        let recorder = prometheus_builder().unwrap().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            let latency = std::time::Duration::from_millis(7_000);
+            tidx::metrics::record_rpc_request("eth_getBlockByNumber", latency, true);
+            tidx::metrics::record_query_duration(latency);
+            tidx::metrics::record_clickhouse_query(latency, true);
+        });
+        let rendered = recorder.handle().render();
+
+        // The series the shipped latency alerts read with histogram_quantile.
+        for name in [
+            "tidx_rpc_request_duration_seconds",
+            "tidx_query_duration_seconds",
+            "tidx_clickhouse_query_duration_seconds",
+        ] {
+            assert!(
+                rendered.contains(&format!("# TYPE {name} histogram")),
+                "{name} is not a histogram:\n{rendered}"
+            );
+            for le in ["5", "10"] {
+                let bucket = rendered
+                    .lines()
+                    .find(|line| {
+                        line.starts_with(&format!("{name}_bucket{{"))
+                            && line.contains(&format!("le=\"{le}\""))
+                    })
+                    .unwrap_or_else(|| panic!("{name} has no le={le} bucket:\n{rendered}"));
+                let expected = if le == "5" { " 0" } else { " 1" };
+                assert!(bucket.ends_with(expected), "{bucket}");
+            }
+        }
+    }
 
     #[test]
     fn retry_delay_backs_off_until_cap() {
