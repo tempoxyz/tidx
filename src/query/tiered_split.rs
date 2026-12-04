@@ -508,18 +508,31 @@ fn literal_safe(kind: ColKind, expr: &Expr, range: bool) -> bool {
     }
 }
 
-/// Plain (optionally negated) numeric literal.
+/// Plain (optionally negated) integer literal within the 64-bit range.
+/// PostgreSQL reads decimals, exponents and larger integers as exact NUMERIC
+/// while ClickHouse reads them as Float64, so the arms would compare them
+/// differently.
 fn numeric_literal(expr: &Expr) -> bool {
-    match unwrap_nested(expr) {
-        Expr::Value(v) => matches!(v.value, Value::Number(..)),
+    let (negated, inner) = match unwrap_nested(expr) {
         Expr::UnaryOp {
             op: UnaryOperator::Minus,
             expr,
-        } => matches!(
-            unwrap_nested(expr),
-            Expr::Value(v) if matches!(v.value, Value::Number(..))
-        ),
-        _ => false,
+        } => (true, unwrap_nested(expr)),
+        other => (false, other),
+    };
+    let Expr::Value(v) = inner else {
+        return false;
+    };
+    let Value::Number(digits, false) = &v.value else {
+        return false;
+    };
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if negated {
+        format!("-{digits}").parse::<i64>().is_ok()
+    } else {
+        digits.parse::<u64>().is_ok()
     }
 }
 
@@ -1726,6 +1739,52 @@ mod tests {
         assert!(
             plan_ev(
                 &format!("SELECT block_num FROM memo WHERE sender = '{ADDR}' LIMIT 1"),
+                &sig
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn rejects_non_integer_numeric_literals() {
+        // PostgreSQL compares these as exact NUMERIC, ClickHouse as Float64.
+        for pred in [
+            "gas_used = 21000.0000000000000001",
+            "gas_used = 2.1e4",
+            "num > 18446744073709551616",
+            "num < -9223372036854775809",
+            "num IN (1, 2.5)",
+            "num BETWEEN 1 AND 1e3",
+            "num BETWEEN 0.5 AND 10",
+        ] {
+            assert!(
+                plan(&format!("SELECT num FROM blocks WHERE {pred} LIMIT 1")).is_none(),
+                "{pred}"
+            );
+        }
+        let sig = ["Transfer(address indexed from, address indexed to, uint256 value)"];
+        assert!(
+            plan_ev(
+                "SELECT block_num FROM transfer WHERE value = 100000000000000000000000 LIMIT 1",
+                &sig
+            )
+            .is_none()
+        );
+        // 64-bit integers still split.
+        for pred in [
+            "num = 18446744073709551615",
+            "num > -9223372036854775808",
+            "num IN (1, 2)",
+            "num BETWEEN 5 AND 10",
+        ] {
+            assert!(
+                plan(&format!("SELECT num FROM blocks WHERE {pred} LIMIT 1")).is_some(),
+                "{pred}"
+            );
+        }
+        assert!(
+            plan_ev(
+                "SELECT block_num FROM transfer WHERE value >= 1000 LIMIT 1",
                 &sig
             )
             .is_some()
