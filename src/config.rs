@@ -47,6 +47,16 @@ pub struct HttpConfig {
     /// Live query streams this process accepts at once (default: 20).
     #[serde(default = "default_max_live_connections")]
     pub max_live_connections: usize,
+
+    /// Idle timeout for live query streams in seconds (default: 300).
+    /// Streams that receive no new blocks within this window are closed.
+    #[serde(default = "default_live_idle_timeout_secs")]
+    pub live_idle_timeout_secs: u64,
+
+    /// Maximum lifetime for live query streams in seconds (default: 3600).
+    /// No stream lives longer than this, regardless of activity.
+    #[serde(default = "default_live_max_duration_secs")]
+    pub live_max_duration_secs: u64,
 }
 
 impl Default for HttpConfig {
@@ -58,6 +68,8 @@ impl Default for HttpConfig {
             trusted_cidrs: default_trusted_cidrs(),
             max_concurrent_queries: default_max_concurrent_queries(),
             max_live_connections: default_max_live_connections(),
+            live_idle_timeout_secs: default_live_idle_timeout_secs(),
+            live_max_duration_secs: default_live_max_duration_secs(),
         }
     }
 }
@@ -100,6 +112,14 @@ fn default_max_concurrent_queries() -> usize {
 
 fn default_max_live_connections() -> usize {
     20
+}
+
+fn default_live_idle_timeout_secs() -> u64 {
+    300
+}
+
+fn default_live_max_duration_secs() -> u64 {
+    3600
 }
 
 fn default_trusted_cidrs() -> Vec<String> {
@@ -939,6 +959,8 @@ mod tests {
         let http: HttpConfig = toml::from_str("port = 8080").unwrap();
         assert_eq!(http.max_concurrent_queries, 32);
         assert_eq!(http.max_live_connections, 20);
+        assert_eq!(http.live_idle_timeout_secs, 300);
+        assert_eq!(http.live_max_duration_secs, 3600);
         let pg: PostgresConfig = toml::from_str("url = \"postgres://u@h/db\"").unwrap();
         assert_eq!(pg.api_pool_size, None);
         assert_eq!(pg.api_pool_wait_ms, None);
