@@ -2205,14 +2205,34 @@ fn reject_reserved_keyword_object_name(name: &ObjectName) -> Result<()> {
     Ok(())
 }
 
-/// Additional ClickHouse clause keywords that can begin a query clause after a
-/// SELECT item when preceded by an infix keyword operator.
-const CLICKHOUSE_EXTRA_CLAUSE_KEYWORDS: &[&str] = &["format", "prewhere", "qualify", "settings"];
+/// ClickHouse keywords that can start a query clause after a SELECT item,
+/// where sqlparser may instead consume the keyword as an identifier operand
+/// of a preceding keyword operator (`LIKE`, `ILIKE`, `AND`, `OR`, `NOT`,
+/// `COLLATE`, or `OVER`).
+const CLICKHOUSE_CLAUSE_KEYWORDS: &[&str] = &[
+    "except",
+    "fetch",
+    "format",
+    "from",
+    "group",
+    "having",
+    "intersect",
+    "into",
+    "limit",
+    "offset",
+    "order",
+    "prewhere",
+    "qualify",
+    "settings",
+    "union",
+    "where",
+    "window",
+    "with",
+];
 
 fn reject_clickhouse_clause_keyword_ident(ident: &sqlparser::ast::Ident) -> Result<()> {
-    reject_reserved_keyword_ident(ident)?;
     if ident.quote_style.is_none()
-        && CLICKHOUSE_EXTRA_CLAUSE_KEYWORDS.contains(&ident.value.to_ascii_lowercase().as_str())
+        && CLICKHOUSE_CLAUSE_KEYWORDS.contains(&ident.value.to_ascii_lowercase().as_str())
     {
         return Err(anyhow!(
             "Unquoted reserved keyword '{}' is not allowed as an identifier",
@@ -2245,35 +2265,45 @@ fn reject_unsupported_clickhouse_binary_op(op: &sqlparser::ast::BinaryOperator) 
     }
 }
 
-fn reject_clickhouse_clause_operand_expr(expr: &Expr) -> Result<()> {
+fn reject_direct_clickhouse_clause_ident(expr: &Expr) -> Result<()> {
     match expr {
         Expr::Identifier(ident) => reject_clickhouse_clause_keyword_ident(ident),
         Expr::CompoundIdentifier(idents) => idents
             .first()
             .map_or(Ok(()), reject_clickhouse_clause_keyword_ident),
-        Expr::UnaryOp { expr, .. } => reject_clickhouse_clause_operand_expr(expr),
-        Expr::Like { pattern, .. } | Expr::ILike { pattern, .. } => {
-            reject_clickhouse_clause_operand_expr(pattern)
-        }
-        Expr::BinaryOp { right, .. } => reject_clickhouse_clause_operand_expr(right),
         _ => Ok(()),
     }
 }
 
-/// Rejects keyword infix expressions in aliased ClickHouse projections whose
-/// trailing operand is an unquoted clause keyword (e.g. `SELECT 1 like FROM t`
-/// or `FROM blocks SELECT 1 like FORMAT JSON`), while allowing ordinary
-/// unquoted column names such as `from` and `to`.
+/// Walks the trailing edge of an aliased ClickHouse projection expression and
+/// rejects an unquoted ClickHouse clause keyword (e.g. `FROM`, `FORMAT`,
+/// `WHERE`) appearing directly as the operand of a keyword operator (`LIKE`,
+/// `ILIKE`, `AND`, `OR`, `NOT`), while allowing ordinary column expressions
+/// such as `'0xab' = from OR '0xab' = to AS involved`.
 fn reject_clickhouse_trailing_clause_operand(expr: &Expr) -> Result<()> {
     match expr {
         Expr::Like { pattern, .. } | Expr::ILike { pattern, .. } => {
-            reject_clickhouse_clause_operand_expr(pattern)
+            reject_direct_clickhouse_clause_ident(pattern)?;
+            reject_clickhouse_trailing_clause_operand(pattern)
         }
         Expr::BinaryOp {
             op: sqlparser::ast::BinaryOperator::And | sqlparser::ast::BinaryOperator::Or,
             right,
             ..
-        } => reject_clickhouse_clause_operand_expr(right),
+        } => {
+            reject_direct_clickhouse_clause_ident(right)?;
+            reject_clickhouse_trailing_clause_operand(right)
+        }
+        Expr::UnaryOp {
+            op: sqlparser::ast::UnaryOperator::Not,
+            expr,
+        } => {
+            reject_direct_clickhouse_clause_ident(expr)?;
+            reject_clickhouse_trailing_clause_operand(expr)
+        }
+        Expr::BinaryOp { right, .. } => reject_clickhouse_trailing_clause_operand(right),
+        Expr::UnaryOp { expr, .. } => reject_clickhouse_trailing_clause_operand(expr),
+        Expr::Between { high, .. } => reject_clickhouse_trailing_clause_operand(high),
         _ => Ok(()),
     }
 }
@@ -4198,11 +4228,18 @@ mod tests {
             "SELECT 1 overlaps FROM secret",
             "SELECT 1 like FROM secret",
             "SELECT 1 ilike FROM secret",
+            "SELECT 1 NOT LIKE FROM secret",
             "SELECT 1 and FROM secret",
             "SELECT 1 or FROM secret",
             "SELECT 1 and not FROM secret",
+            "SELECT NOT FROM secret",
+            "SELECT NOT 1 like FROM secret",
+            "SELECT a + NOT FROM secret",
+            "SELECT 1 AND NOT 1 LIKE FROM secret",
+            "SELECT 1 BETWEEN 0 AND NOT FROM secret",
             "SELECT 1 like FORMAT JSON",
             "FROM blocks SELECT 1 like FORMAT JSON",
+            "FROM blocks SELECT NOT FORMAT JSON",
             "SELECT 1 FROM blocks WHERE EXISTS (SELECT 1 like FROM secret)",
             "SELECT count() OVER FROM secret",
             "SELECT count() OVER FORMAT JSON",
@@ -4229,6 +4266,12 @@ mod tests {
             "SELECT * FROM txs WHERE from = '0x00' ORDER BY block_num DESC LIMIT 10",
             "SELECT to, end, desc, default, array, order FROM txs",
             "SELECT to AS recipient, to = from AS is_self FROM txs",
+            "SELECT hash, '0xab' = from OR '0xab' = to AS involved FROM txs",
+            "SELECT hash, '0xab' = to OR '0xab' = from AS involved FROM txs",
+            "SELECT hash, NOT '0xab' = from AS not_from FROM txs",
+            "SELECT hash, NOT to = '0xab' AS not_to FROM txs",
+            "SELECT hash, '0xab' = from AND '0xcd' = end AS matched FROM txs",
+            "SELECT hash, NOT to AS flag FROM txs",
         ] {
             validate_clickhouse_query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
         }
