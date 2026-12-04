@@ -1301,6 +1301,55 @@ async fn test_query_logs_with_event_signature() {
     assert!(result.columns.contains(&"value".to_string()));
 }
 
+/// A static fixed array takes N inline words in the data section, so later
+/// params are read from after the whole array.
+#[tokio::test]
+#[serial(db)]
+async fn test_query_static_fixed_array_offsets_later_params() {
+    let db = TestDb::empty().await;
+    let signature = "Batch(uint256[2] items, uint256 amount, address who)";
+    let topic0 = EventSignature::parse(signature).unwrap().topic0.to_vec();
+    let block_num = 75_000_002_i64;
+    let mut data = vec![0_u8; 128];
+    data[31] = 1;
+    data[63] = 2;
+    data[95] = 3;
+    data[108..128].copy_from_slice(&[0x42; 20]);
+    let log = tidx::types::LogRow {
+        block_num,
+        block_timestamp: chrono::Utc::now(),
+        tx_hash: vec![0x76; 32],
+        address: vec![0x76; 20],
+        selector: Some(topic0.clone()),
+        topic0: Some(topic0),
+        data,
+        ..Default::default()
+    };
+    let conn = db.pool.get().await.unwrap();
+    conn.execute("DELETE FROM logs WHERE block_num = $1", &[&block_num])
+        .await
+        .unwrap();
+    tidx::sync::writer::write_logs(&db.pool, std::slice::from_ref(&log))
+        .await
+        .unwrap();
+
+    let result = execute_query_postgres(
+        &db.pool,
+        "SELECT amount, who FROM Batch WHERE block_num = 75000002",
+        &[signature],
+        &default_options(),
+    )
+    .await
+    .expect("fixed array query");
+    assert_eq!(
+        serde_json::json!(result.rows),
+        serde_json::json!([["3", format!("0x{}", "42".repeat(20))]])
+    );
+    conn.execute("DELETE FROM logs WHERE block_num = $1", &[&block_num])
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 #[serial(db)]
 async fn test_query_event_signature_with_user_cte() {
