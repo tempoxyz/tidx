@@ -52,9 +52,9 @@ use std::ops::ControlFlow;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 
 use sqlparser::ast::{
-    BinaryOperator, Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, LimitClause,
+    BinaryOperator, DataType, Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, LimitClause,
     ObjectNamePart, OrderByKind, Query, Select, SelectFlavor, SelectItem, SetExpr, Statement,
-    TableFactor, UnaryOperator, Value, visit_expressions,
+    TableFactor, TimezoneInfo, UnaryOperator, Value, visit_expressions,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -1339,7 +1339,8 @@ fn literal_i64(expr: &Expr) -> Option<i64> {
     }
 }
 
-/// Timestamp value of a `'…'` / `TIMESTAMP '…'` / `CAST('…' AS …)` literal.
+/// Timestamp value of a `'…'` / `TIMESTAMP '…'` / `CAST('…' AS …)` literal,
+/// as PostgreSQL reads it against a timestamptz column.
 fn literal_ts(expr: &Expr) -> Option<DateTime<Utc>> {
     match unwrap_nested(expr) {
         Expr::Value(v) => match &v.value {
@@ -1347,18 +1348,56 @@ fn literal_ts(expr: &Expr) -> Option<DateTime<Utc>> {
             _ => None,
         },
         Expr::TypedString(ts) => match &ts.value.value {
-            Value::SingleQuotedString(s) => parse_ts(s),
+            Value::SingleQuotedString(s) => typed_ts(&ts.data_type, s),
             _ => None,
         },
-        Expr::Cast { expr, .. } => literal_ts(expr),
+        Expr::Cast {
+            expr, data_type, ..
+        } => match unwrap_nested(expr) {
+            Expr::Value(v) => match &v.value {
+                Value::SingleQuotedString(s) => typed_ts(data_type, s),
+                _ => None,
+            },
+            // A typed value cast to timestamptz keeps its own reading.
+            inner if is_timestamptz(data_type) => literal_ts(inner),
+            _ => None,
+        },
         _ => None,
     }
+}
+
+/// A string read as `ty`. `timestamptz` keeps an explicit offset; PostgreSQL
+/// drops the offset from `timestamp` and `date` values, so those count only
+/// in their zone-less forms. Other types are not timestamps.
+fn typed_ts(ty: &DataType, s: &str) -> Option<DateTime<Utc>> {
+    match ty {
+        ty if is_timestamptz(ty) => parse_ts(s),
+        DataType::Timestamp(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => {
+            parse_zoneless_ts(s)
+        }
+        DataType::Date => {
+            let date = NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?;
+            Some(date.and_hms_opt(0, 0, 0)?.and_utc())
+        }
+        _ => None,
+    }
+}
+
+fn is_timestamptz(ty: &DataType) -> bool {
+    matches!(
+        ty,
+        DataType::Timestamp(_, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz)
+    )
 }
 
 fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
         return Some(dt.with_timezone(&Utc));
     }
+    parse_zoneless_ts(s)
+}
+
+fn parse_zoneless_ts(s: &str) -> Option<DateTime<Utc>> {
     for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
         if let Ok(naive) = NaiveDateTime::parse_from_str(s, fmt) {
             return Some(naive.and_utc());
@@ -1945,6 +1984,40 @@ mod tests {
             B,
             Some(bts),
         ));
+    }
+
+    #[test]
+    fn hot_confined_timestamp_literal_types() {
+        let bts = DateTime::parse_from_rfc3339("2026-06-10T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let c = |lit: &str| {
+            hot_window_confined(
+                &format!("SELECT * FROM logs WHERE block_timestamp >= {lit}"),
+                B,
+                Some(bts),
+            )
+        };
+        // The instant is at the boundary, the wall clock below it.
+        let ts = "'2026-06-09T23:00:00-02:00'";
+        // timestamptz (and untyped strings) keep the offset.
+        assert!(c(ts));
+        assert!(c(&format!("TIMESTAMPTZ {ts}")));
+        assert!(c(&format!("CAST({ts} AS TIMESTAMP WITH TIME ZONE)")));
+        assert!(c(&format!("{ts}::timestamptz")));
+        // timestamp and date drop it.
+        assert!(!c(&format!("TIMESTAMP {ts}")));
+        assert!(!c(&format!("{ts}::timestamp")));
+        assert!(!c(&format!("CAST({ts} AS TIMESTAMP WITHOUT TIME ZONE)")));
+        assert!(!c(&format!("DATE {ts}")));
+        assert!(!c(&format!("CAST(TIMESTAMP {ts} AS timestamptz)")));
+        // Zone-less forms of each type.
+        assert!(c("TIMESTAMP '2026-06-10 00:00:00'"));
+        assert!(c("'2026-06-10'::date"));
+        assert!(c("CAST(DATE '2026-06-11' AS timestamptz)"));
+        assert!(!c("DATE '2026-06-09'"));
+        // Non-timestamp casts are not timestamp literals.
+        assert!(!c("CAST('2026-06-15' AS text)"));
     }
 
     #[test]
