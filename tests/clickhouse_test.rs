@@ -21,6 +21,58 @@ use tidx::types::{BlockRow, LogRow, ReceiptRow, TxRow};
 
 const TEST_DB: &str = "tidx_test";
 
+/// Query errors keep ClickHouse's message but not its server version, and an
+/// unreachable instance's error leaves out the request URL.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn clickhouse_query_errors_leave_out_server_version_and_request_url() {
+    let ch = TestClickHouse::new("default").unwrap();
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse not available");
+        return;
+    }
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: ch.url,
+            database: Some(ch.database),
+            ..Default::default()
+        },
+        1,
+    )
+    .unwrap();
+    let err = engine
+        .query_user("SELECT nope", &[], 5000, 10)
+        .await
+        .expect_err("unknown identifier")
+        .to_string();
+    assert!(err.contains("UNKNOWN_IDENTIFIER"), "{err}");
+    assert!(!err.contains("version"), "{err}");
+
+    // Nothing listens on the port of a listener that was just dropped.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: format!("http://{addr}"),
+            database: Some("tidx_unreachable".to_string()),
+            ..Default::default()
+        },
+        1,
+    )
+    .unwrap();
+    let err = engine
+        .query_user("SELECT 1", &[], 5000, 10)
+        .await
+        .expect_err("unreachable instance")
+        .to_string();
+    assert!(err.starts_with("ClickHouse HTTP request failed"), "{err}");
+    assert!(!err.contains(&addr.port().to_string()), "{err}");
+    assert!(!err.contains("tidx_unreachable"), "{err}");
+}
+
 #[tokio::test]
 #[serial(clickhouse)]
 async fn wide_clickhouse_values_match_decimal_text_with_either_quoting_setting() {
