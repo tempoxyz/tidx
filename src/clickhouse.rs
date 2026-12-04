@@ -213,7 +213,7 @@ impl ClickHouseEngine {
     }
 
     fn prepare_query(sql: &str, signatures: &[&str]) -> Result<String> {
-        let sql = convert_timestamp_literals_clickhouse(sql);
+        let sql = convert_timestamp_literals_clickhouse(sql, signatures);
         apply_event_signature_ctes_clickhouse(&sql, signatures)
     }
 
