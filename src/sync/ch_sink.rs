@@ -565,6 +565,147 @@ impl ClickHouseSink {
         Ok(plans)
     }
 
+    /// A sink for another database on the same servers with the same
+    /// credentials, such as a per-org projection database.
+    pub(crate) fn for_database(&self, database: &str) -> Result<Self> {
+        if !is_valid_identifier(database) {
+            return Err(anyhow!("Invalid ClickHouse database name '{database}'"));
+        }
+        Ok(Self {
+            client: self.base_client.clone().with_database(database),
+            base_client: self.base_client.clone(),
+            database: database.to_string(),
+            replicated_database: self.replicated_database,
+            maintenance_lock: Arc::new(Mutex::new(())),
+        })
+    }
+
+    /// Run one statement outside any database context; names in it must be
+    /// database-qualified.
+    pub(crate) async fn execute_unscoped(&self, sql: &str) -> Result<()> {
+        self.base_client
+            .query(sql)
+            .execute()
+            .await
+            .map_err(|e| anyhow!("ClickHouse statement failed: {e}"))
+    }
+
+    /// Create this sink's database with copies of the base tables of
+    /// `source` (same columns, engine, indexes and projections).
+    pub(crate) async fn ensure_base_table_copies(&self, source: &str) -> Result<()> {
+        if !is_valid_identifier(source) {
+            return Err(anyhow!("Invalid ClickHouse database name '{source}'"));
+        }
+        self.execute_unscoped(&self.create_database_ddl()).await?;
+        for table in ["blocks", "txs", "logs", "receipts"] {
+            self.execute_unscoped(&format!(
+                "CREATE TABLE IF NOT EXISTS {}.{table} AS {source}.{table}",
+                self.database
+            ))
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Delete base-table rows from `block_num` onwards in a database that
+    /// holds only base tables (reorg support for per-org copies).
+    pub(crate) async fn delete_base_from(&self, block_num: u64) -> Result<()> {
+        for (table, column) in [
+            ("txs", "block_num"),
+            ("logs", "block_num"),
+            ("receipts", "block_num"),
+            ("blocks", "num"),
+        ] {
+            self.client
+                .query(&format!(
+                    "ALTER TABLE {table} DELETE WHERE {column} >= {block_num}"
+                ))
+                .with_option("mutations_sync", "1")
+                .execute()
+                .await
+                .map_err(|e| {
+                    anyhow!(
+                        "ClickHouse delete from {}.{table} failed: {e}",
+                        self.database
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Canonical base-table rows of the transactions `keys_sql` selects
+    /// (`block_num, tx_idx` pairs) within `[from, to]`, with their logs,
+    /// receipts and blocks.
+    pub(crate) async fn read_matching_archive_rows(
+        &self,
+        from: i64,
+        to: i64,
+        keys_sql: &str,
+    ) -> Result<ArchiveBatch> {
+        let range = format!("block_num >= {from} AND block_num <= {to}");
+        let blocks_sql = format!(
+            "SELECT num, hash, parent_hash, timestamp, timestamp_ms, gas_limit, gas_used, miner, \
+             extra_data, consensus_proposer FROM blocks FINAL \
+             WHERE num >= {from} AND num <= {to} AND num IN (SELECT block_num FROM ({keys_sql})) \
+             ORDER BY num"
+        );
+        let txs_sql = format!(
+            "SELECT block_num, block_timestamp, idx, hash, `type`, `from`, `to`, value, input, \
+             gas_limit, max_fee_per_gas, max_priority_fee_per_gas, gas_used, nonce_key, nonce, \
+             fee_token, fee_payer, calls, call_count, valid_before, valid_after, signature_type \
+             FROM txs FINAL WHERE {range} AND (block_num, idx) IN ({keys_sql}) \
+             ORDER BY block_num, idx"
+        );
+        let logs_sql = format!(
+            "SELECT block_num, block_timestamp, log_idx, tx_idx, tx_hash, address, selector, \
+             topic0, topic1, topic2, topic3, data, is_virtual_forward FROM logs FINAL \
+             WHERE {range} AND (block_num, tx_idx) IN ({keys_sql}) ORDER BY block_num, log_idx"
+        );
+        let receipts_sql = format!(
+            "SELECT block_num, block_timestamp, tx_idx, tx_hash, `from`, `to`, contract_address, \
+             gas_used, cumulative_gas_used, effective_gas_price, status, fee_payer, `type`, \
+             fee_token FROM receipts FINAL WHERE {range} AND (block_num, tx_idx) IN ({keys_sql}) \
+             ORDER BY block_num, tx_idx"
+        );
+        let (blocks, txs, logs, receipts) = tokio::try_join!(
+            self.fetch_archive_rows::<ChBlockWire>(&blocks_sql, "blocks"),
+            self.fetch_archive_rows::<ChTxWire>(&txs_sql, "txs"),
+            self.fetch_archive_rows::<ChLogWire>(&logs_sql, "logs"),
+            self.fetch_archive_rows::<ChReceiptWire>(&receipts_sql, "receipts"),
+        )?;
+        Ok(ArchiveBatch {
+            blocks: blocks
+                .into_iter()
+                .map(ChBlockWire::into_row)
+                .collect::<Result<_>>()?,
+            txs: txs
+                .into_iter()
+                .map(ChTxWire::into_row)
+                .collect::<Result<_>>()?,
+            logs: logs
+                .into_iter()
+                .map(ChLogWire::into_row)
+                .collect::<Result<_>>()?,
+            receipts: receipts
+                .into_iter()
+                .map(ChReceiptWire::into_row)
+                .collect::<Result<_>>()?,
+        })
+    }
+
+    /// Every log one contract emitted, in block order.
+    pub(crate) async fn logs_for_address(&self, address: &[u8]) -> Result<Vec<LogRow>> {
+        let sql = format!(
+            "SELECT block_num, block_timestamp, log_idx, tx_idx, tx_hash, address, selector,              topic0, topic1, topic2, topic3, data, is_virtual_forward FROM logs FINAL              WHERE address = '{}' ORDER BY block_num, log_idx",
+            hex_encode(address)
+        );
+        self.fetch_archive_rows::<ChLogWire>(&sql, "logs")
+            .await?
+            .into_iter()
+            .map(ChLogWire::into_row)
+            .collect()
+    }
+
     pub fn name(&self) -> &'static str {
         "clickhouse"
     }

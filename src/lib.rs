@@ -1,3 +1,4 @@
+pub mod address_rules;
 pub mod api;
 pub mod broadcast;
 pub mod clickhouse;

@@ -1,6 +1,7 @@
 mod filters;
 mod parser;
 mod router;
+pub mod scope;
 pub mod tag;
 mod tiered_split;
 mod validator;

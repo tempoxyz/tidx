@@ -22,6 +22,11 @@ pub const HARD_LIMIT_MAX: i64 = 10_000;
 /// Uses a reject-by-default approach: only explicitly allowed tables,
 /// functions, and expression types are permitted. Everything else is rejected.
 pub fn validate_query(sql: &str) -> Result<()> {
+    if super::scope::current() == super::scope::QueryScope::Aggregate {
+        return Err(anyhow!(
+            "This server answers only aggregate views: query them with engine=clickhouse"
+        ));
+    }
     if sql.len() > MAX_QUERY_LENGTH {
         return Err(anyhow!(
             "Query too large ({} bytes, max {})",
@@ -844,7 +849,7 @@ fn validate_clickhouse_table_name(name: &ObjectName, cte_names: &HashSet<String>
         .map(|ident| ident.value.clone())
         .unwrap_or_default();
     let bare_name = parts.last().cloned().unwrap_or_default();
-    if parts.len() == 1 && crate::clickhouse_schema::is_public_query_table(&exact_name) {
+    if parts.len() == 1 && super::scope::table_allowed(&exact_name, super::scope::current()) {
         return Ok(());
     }
     if parts.len() == 1 && cte_names.contains(&exact_name) {

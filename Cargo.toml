@@ -76,6 +76,9 @@ clickhouse = { version = "0.14", features = ["lz4", "chrono", "rustls-tls"] }
 # Hex encoding
 hex = "0.4"
 
+# Tenant access token verification (ES256)
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std", "pem"] }
+
 # Random
 rand = "0.9"
 url = "2.5.8"

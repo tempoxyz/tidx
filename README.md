@@ -226,11 +226,37 @@ password_env = "TIDX_PG_PASSWORD"
 │   ├── fdw_url             string    = url          ClickHouse URL as reachable from PostgreSQL (pg_clickhouse FDW)
 │   ├── repair_derived_on_startup bool = true        Repair historical derived-table gaps on startup
 │   └── replicated_database bool      = false        Create the database as ENGINE = Replicated with Replicated* table engines
-└── [retention]                                      Tiered storage (PostgreSQL hot window)
-    ├── pg_keep             string    (required)     Recent data kept in PostgreSQL, e.g. "30d" or "36h"
-    ├── prune_interval      string    = "1h"         How often the pruner runs
-    └── require_clickhouse  bool      = true         Only prune rows durably archived in ClickHouse
+├── [retention]                                      Tiered storage (PostgreSQL hot window)
+│   ├── pg_keep             string    (required)     Recent data kept in PostgreSQL, e.g. "30d" or "36h"
+│   ├── prune_interval      string    = "1h"         How often the pruner runs
+│   └── require_clickhouse  bool      = true         Only prune rows durably archived in ClickHouse
+└── [orgs]                                           Per-org projection for zone chains (TIP-1180)
+    ├── enabled             bool      = false        Track ZoneIdentity orgs and project each org's rows
+    ├── identity_address    string    = "0x1c00000000000000000000000000000000000003"  ZoneIdentity contract
+    └── clickhouse          bool      = false        Also project into one ClickHouse database per org
 ```
+
+### Per-org projection (zones)
+
+On a zone chain, `[chains.orgs]` makes tidx follow the ZoneIdentity predeploy and give each org a copy of only its own rows, readable only by that org's role:
+
+```toml
+[[chains]]
+name = "moderato-zone-internal"
+# ...
+[chains.orgs]
+enabled = true
+clickhouse = false   # true also projects into ClickHouse (needs [chains.clickhouse])
+```
+
+- **Identity.** `OrgCreated`, `OrgAdminUpdated`, `MemberAdded`, `MemberRemoved` and `ReaderUpdated` from `identity_address` are decoded from the indexed logs, in the same PostgreSQL transaction as each batch, and kept in the `zone_identity` schema: `orgs`, `members` (account is lowercase 0x hex), `readers` and `projection_state` (`live_through_block`: highest block the live projection has processed). The state is rebuilt from the stored events in block order, so backfill writing old blocks late and reorgs both converge.
+- **Projection.** A transaction concerns org *n* when a party is a member of *n* at its block: the sender, the recipient, the `from`/`to` of a TIP-20 `Transfer` or `TransferWithMemo`, a ZoneInbox deposit recipient (`DepositProcessed`, `VirtualDepositProcessed`) or a ZoneOutbox `WithdrawalRequested` sender. If a member of *n* sent it, it is copied into schema `org_<n>` whole, with its receipt and all its logs. Otherwise it is copied redacted: the tx row keeps hash, type, `from`, `to` (and `value` only when `to` is a member) with empty `input` and no calls, nonce, fees, fee payer or gas; the receipt keeps only its status; and only the logs that name a member of *n* are copied. So a transaction serving several orgs, such as a batch of deposits, shows each org only its own part. Block rows keep number, hashes and timestamps, with gas, miner, extra data and proposer zeroed, and receipts never carry cumulative gas. The org tables have the same columns as the public tables, so queries run unchanged with `search_path = org_<n>`. A transaction naming no member goes nowhere.
+- **Joining.** When an account is added, a checkpointed job (`zone_org_backfill`) copies the history already stored for it: from PostgreSQL into `org_<n>`, and from the ClickHouse archive into `<database>_org_<n>` when `clickhouse = true`. Later rows are projected live. `MemberRemoved` sets `removed_block`; rows already projected are never deleted, and later rows are not projected for that account.
+- **Reorgs.** Rolling back to a fork point deletes projected rows and identity events above it and rebuilds the identity state.
+- **Roles.** Each org gets `tidx_<slug>_org_<n>_ro` (slug: the chain name with `-` replaced by `_`): `LOGIN NOINHERIT`, no password, `USAGE` on `org_<n>` and `SELECT` on its tables (including future ones), `search_path = org_<n>`, and nothing on `public` or other orgs. `tidx_<slug>_identity_ro` reads `zone_identity` only. Map client certificates to them in `pg_ident.conf` (CN `org-<n>.<chain-name>` and `identity.<chain-name>`); the roles have no password.
+- **ClickHouse.** With `clickhouse = true`, each org also gets database `<database>_org_<n>` (base tables created `AS` the chain's own) and user `tidx_<slug>_org_<n>_ro IDENTIFIED WITH ssl_certificate CN 'org-<n>.<chain-name>'` with `SELECT` on that database only.
+
+Privileges the tidx writer needs: in PostgreSQL, `CREATEROLE` and `CREATE` on the database (it creates the schemas and roles; PostgreSQL 16+ gives it `ADMIN` on roles it creates). In ClickHouse, `CREATE DATABASE`, `CREATE TABLE`, `INSERT`, `SELECT` and `ALTER DELETE` on `<database>_org_*`, `CREATE USER`, and `SELECT ON <database>_org_*.* WITH GRANT OPTION`.
 
 ## CLI
 
@@ -1176,7 +1202,7 @@ One row per canonical `Transfer(address,address,uint256)` log, decoded at insert
 curl -G "https://indexer.testnet.tempo.xyz/query" \
   --data-urlencode "chainId=42431" \
   --data-urlencode "engine=clickhouse" \
-  --data-urlencode "sql=SELECT token, \`from\`, \`to\`, toString(amount) AS amount, tx_hash
+  --data-urlencode "sql=SELECT token, `from`, `to`, toString(amount) AS amount, tx_hash
     FROM token_transfers
     WHERE token = '0x20c000000000000000000000e65cb5a40b7885ae'
     ORDER BY block_num DESC, log_idx DESC
@@ -1259,3 +1285,43 @@ make clean             Stop services and clean
 ## Acknowledgments
 
 - [golden-axe](https://github.com/indexsupply/golden-axe): Inspiration for everything.
+
+
+## Tenant-scoped queries
+
+With `[chains.orgs]` projecting each org into its own schema, `/query` can serve org-scoped reads authorized by short-lived access tokens instead of database credentials:
+
+```toml
+[http.tenant_auth]
+issuer = "https://issuer.example"          # the token issuer (iss)
+jwks_url = "https://issuer.example/.well-known/jwks.json"
+require_token = false                       # true: refuse /query without a token
+```
+
+A request with `Authorization: Bearer <token>` (or `DPoP <token>`) must carry an RFC 9068 JWT access token (`typ: at+jwt`, ES256) from that issuer, unexpired, lifetime at most 10 minutes, with `aud = "tidx:<chain_id>:org:<org>"` matching the queried chain and its `org` claim. The token's `reader` claim (an address) must be a reader ZoneIdentity allows for the org: each query checks it first (`zone_identity.assert_reader`, or with sealed copies the reader's token in `org_<n>.readers`, see below), so a reader revoked on chain loses access at its next query. Such a request runs on the PostgreSQL engine in a read-only transaction after `SET LOCAL ROLE` to the org's role and `search_path = org_<org>, public`, so PostgreSQL itself confines it to that org's schema. The serving role is granted each org role with `SET` but not `INHERIT` (PostgreSQL 16+), so outside such a request it reads no org schema. Org roles cannot log in.
+
+
+
+
+## Sealed org copies
+
+`[chains.orgs.seal]` keeps every account address tidx stores sealed, so no plaintext address is at rest anywhere: not in the full-zone copy, not in an org's copy, not in ClickHouse, and not in a dump, replica, backup or archive of either. Each address is replaced by a one-way token made by OpenBao Transit, and the address itself is kept beside it encrypted by Transit under the same key. No key ever leaves OpenBao:
+
+```toml
+[chains.orgs.seal]
+transit_addr = "https://openbao:8200"
+transit_mount = "tidx-org-keys"            # one key per org: <key_prefix>org-<n>
+# zone_key = "<key_prefix>zone"            # the full-zone copy's key (this default)
+writer_auth_mount = "kubernetes"           # tidx sync's login: create keys, HMAC and encrypt under every key; decrypt the zone key only
+writer_auth_role = "tidx-<chain>-writer"
+key_token_url = "https://<issuer>/v1/token/key-service"  # internal: caller token -> 60s OpenBao token
+reader_auth_mount = "jwt-tidx-tenant"      # key-service tokens log in here
+reader_auth_role = "tidx-<chain>"          # policy: HMAC and decrypt on the token's org key only
+```
+
+- **Where tokens live:** the full-zone copy (`public` in PostgreSQL and the ClickHouse full-zone tables) and the ZoneIdentity state tidx keeps (`zone_identity`, `public.zone_identity_events`) hold tokens under the zone key; `public.address_vault` holds each address as Transit ciphertext under the zone key. Each org's copy (`org_<n>`) holds tokens under that org's own key; `org_<n>.address_book` holds each address as ciphertext under the org's key, and `org_<n>.readers` the tokens of the readers ZoneIdentity allows for the org.
+- **Writing:** tokens are the first 20 bytes of HMAC-SHA256 at key version 1, so they keep an address's shape and never change. Equal addresses match within a copy, and differ between the full-zone copy and every org. Rows are sealed under the zone key before PostgreSQL or ClickHouse receives them; orgs are classified by zone token, and the rows copied into an org are opened with the zone key and sealed again under the org's key. The vault and books are append-only (a reorg leaves them as they are).
+- **Reading:** a tenant query (`[http.tenant_auth]`) trades the caller's access token at the issuer's internal key-service exchange for a one-minute token OpenBao accepts for that org and chain, and logs in with it. Callers' own tokens never carry OpenBao's audience: OpenBao checks no DPoP proof, so a token a client holds must not log in there. With that login tidx makes the token of the request's reader under the org's key, and the org's session checks it against `org_<n>.readers` (rewritten whenever ZoneIdentity changes, so a revoked reader is refused at its next query). Address literals in its SQL (`'0x'` + 40 hex, or a 32-byte word holding one) become the org's tokens. Tokens in the result become addresses again from the org's book, decrypted with that login. Serve decrypts under one org's key per request, never the zone key.
+- **Who can open what:** the sync role can create keys, HMAC and encrypt under every key, and decrypt under the zone key only (to copy rows into orgs and rebuild their readers); it already reads every address from the chain's RPC. A break-glass operator role, configured in OpenBao rather than in tidx, may decrypt the zone key. Nothing else can turn a token back into an address, and deleting a key makes its tokens irreversible.
+- **Which slots are sealed:** see `src/address_rules.rs`, plus every address ZoneIdentity events and zone deposits, withdrawals and transfers name. Contract addresses, the zero address and `keep` addresses are left as they are. Turning sealing on for a database that already holds plaintext rows does not rewrite them: reindex into a fresh database.
+

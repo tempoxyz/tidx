@@ -130,6 +130,10 @@ jobs:
       # these deliberately. docker/local/docker-compose.yml defaults to latest.
       TEMPO_IMAGE: ghcr.io/tempoxyz/tempo@sha256:3af0f1e591b8693f30ba873c16d76d31ca4271393916cb778d9dd9cd65d1948c
       CLICKHOUSE_IMAGE: clickhouse/clickhouse-server@sha256:739e099abd1157390960a59e4532d21781d8fde57e6e4151cb920ea02c30b1ce
+      OPENBAO_IMAGE: ghcr.io/openbao/openbao@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9
+      # Dev-mode OpenBao from docker-compose; its fixed root token is test-only.
+      TIDX_TEST_BAO_ADDR: http://127.0.0.1:8200
+      TIDX_TEST_BAO_TOKEN: root
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
@@ -140,7 +144,9 @@ jobs:
 
       - name: Start PostgreSQL, ClickHouse and a Tempo dev node
         run: |
-          docker compose -f docker/local/docker-compose.yml up -d --wait postgres clickhouse
+          docker compose -f docker/local/docker-compose.yml up -d --wait postgres clickhouse openbao
+          docker compose -f docker/local/docker-compose.yml exec -T openbao \
+            bao secrets enable -path=tidx-org-keys transit
           docker compose -f docker/local/docker-compose.yml up -d tempo
           docker compose -f docker/local/docker-compose.yml exec -T postgres \
             psql -U tidx -d postgres -c "CREATE DATABASE tidx_test"
@@ -156,7 +162,7 @@ jobs:
 
       - name: Service logs on failure
         if: failure()
-        run: docker compose -f docker/local/docker-compose.yml logs --tail 200 postgres clickhouse tempo
+        run: docker compose -f docker/local/docker-compose.yml logs --tail 200 postgres clickhouse openbao tempo
 
   ci-gate:
     name: CI Gate

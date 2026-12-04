@@ -10,6 +10,8 @@ use crate::db::Pool;
 use crate::metrics;
 use crate::types::{BlockRow, LogRow, ReceiptRow, SyncState, TxRow};
 
+use super::orgs::{OrgBatch, OrgProjector};
+
 /// Margin around a batch's timestamps when deleting the rows it replaces.
 ///
 /// Stored rows of a block carry the timestamp of the version of that block that
@@ -394,7 +396,8 @@ pub async fn write_blocks(pool: &Pool, blocks: &[BlockRow]) -> Result<()> {
     if blocks.is_empty() {
         return Ok(());
     }
-    write_batch_inner(pool, blocks, &[], &[], &[], None, false).await
+    write_batch_inner(pool, blocks, &[], &[], &[], None, false, None).await?;
+    Ok(())
 }
 
 pub async fn write_txs(pool: &Pool, txs: &[TxRow]) -> Result<()> {
@@ -433,7 +436,61 @@ pub async fn write_batch(
     logs: &[LogRow],
     receipts: &[ReceiptRow],
 ) -> Result<()> {
-    write_batch_inner(pool, blocks, txs, logs, receipts, None, true).await
+    write_batch_inner(pool, blocks, txs, logs, receipts, None, true, None).await?;
+    Ok(())
+}
+
+/// Like [`write_batch`], and copies the batch's rows into per-org schemas in the
+/// same transaction when `orgs` is set. Returns the rows each org received.
+pub(crate) async fn write_batch_projected(
+    pool: &Pool,
+    blocks: &[BlockRow],
+    txs: &[TxRow],
+    logs: &[LogRow],
+    receipts: &[ReceiptRow],
+    application_name: Option<&str>,
+    orgs: Option<&OrgProjector>,
+) -> Result<Option<OrgBatch>> {
+    write_batch_inner(
+        pool,
+        blocks,
+        txs,
+        logs,
+        receipts,
+        application_name,
+        true,
+        orgs,
+    )
+    .await
+}
+
+/// Insert rows into the `blocks`, `txs`, `logs` and `receipts` tables that
+/// `search_path` resolves to inside `tx`, keeping rows already there.
+pub(crate) async fn insert_rows_in_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    blocks: &[BlockRow],
+    txs: &[TxRow],
+    logs: &[LogRow],
+    receipts: &[ReceiptRow],
+) -> Result<()> {
+    let block_columns = BlockColumns::new(blocks);
+    let tx_columns = TxColumns::new(txs);
+    let log_columns = LogColumns::new(logs);
+    let receipt_columns = ReceiptColumns::new(receipts);
+    let mut statements: Vec<Statement<'_>> = Vec::new();
+    if !blocks.is_empty() {
+        statements.push(execute(tx, INSERT_BLOCKS, block_columns.params()));
+    }
+    if !txs.is_empty() {
+        statements.push(execute(tx, INSERT_TXS, tx_columns.params()));
+    }
+    if !logs.is_empty() {
+        statements.push(execute(tx, INSERT_LOGS, log_columns.params()));
+    }
+    if !receipts.is_empty() {
+        statements.push(execute(tx, INSERT_RECEIPTS, receipt_columns.params()));
+    }
+    pipeline(statements).await
 }
 
 pub async fn write_batch_with_application_name(
@@ -452,8 +509,10 @@ pub async fn write_batch_with_application_name(
         receipts,
         Some(application_name),
         true,
+        None,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Rows are passed as one array per column and expanded with `unnest`, so a
@@ -465,6 +524,10 @@ pub async fn write_batch_with_application_name(
 /// The txs, logs and receipts stored for a block are replaced when the batch has
 /// rows of that kind for it, or, with `replace_children`, whenever the batch has
 /// the block.
+///
+/// With `orgs`, the batch is also projected into per-org schemas before the
+/// commit, and the rows each org received are returned.
+#[allow(clippy::too_many_arguments)]
 async fn write_batch_inner(
     pool: &Pool,
     blocks: &[BlockRow],
@@ -473,7 +536,8 @@ async fn write_batch_inner(
     receipts: &[ReceiptRow],
     application_name: Option<&str>,
     replace_children: bool,
-) -> Result<()> {
+    orgs: Option<&OrgProjector>,
+) -> Result<Option<OrgBatch>> {
     let start = Instant::now();
 
     let block_columns = BlockColumns::new(blocks);
@@ -543,7 +607,29 @@ async fn write_batch_inner(
         }
     }
     pipeline(statements).await?;
-    tx.commit().await?;
+    let projected = match orgs {
+        Some(orgs) => {
+            let projected = orgs
+                .project_in_tx(&tx, blocks, txs, logs, receipts, replace_children)
+                .await;
+            // Book entries written in this transaction are lost when it fails: tokens made
+            // for them must be made (and written) again.
+            match projected {
+                Ok(projected) => Some(projected),
+                Err(e) => {
+                    orgs.forget_tokens();
+                    return Err(e);
+                }
+            }
+        }
+        None => None,
+    };
+    if let Err(e) = tx.commit().await {
+        if let Some(orgs) = orgs {
+            orgs.forget_tokens();
+        }
+        return Err(e.into());
+    }
 
     // ── metrics ───────────────────────────────────────────────────────────
     let elapsed = start.elapsed();
@@ -585,7 +671,7 @@ async fn write_batch_inner(
         }
     }
 
-    Ok(())
+    Ok(projected)
 }
 
 pub async fn load_sync_state(pool: &Pool, chain_id: u64) -> Result<Option<SyncState>> {

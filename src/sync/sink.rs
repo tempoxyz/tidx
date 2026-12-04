@@ -1,6 +1,6 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
 use tracing::info;
 
 use crate::db::Pool;
@@ -9,6 +9,7 @@ use crate::metrics;
 use crate::types::{BlockRow, LogRow, ReceiptRow, TxRow};
 
 use super::ch_sink::{ClickHouseSink, batch_deduplication_seed, replay_deduplication_seed};
+use super::orgs::OrgProjector;
 use super::writer;
 
 /// Storage target for a decoded sync batch.
@@ -44,6 +45,7 @@ pub struct SinkSet {
     pool: Pool,
     ch: Option<ClickHouseSink>,
     partitions: PartitionCoverage,
+    orgs: Option<Arc<OrgProjector>>,
 }
 
 impl SinkSet {
@@ -52,12 +54,48 @@ impl SinkSet {
             pool,
             ch: None,
             partitions: PartitionCoverage::default(),
+            orgs: None,
         }
     }
 
     pub fn with_clickhouse(mut self, ch: ClickHouseSink) -> Self {
         self.ch = Some(ch);
         self
+    }
+
+    /// Project every batch written to PostgreSQL into per-org schemas
+    /// (TIP-1180, `[chains.orgs]`).
+    pub fn with_orgs(mut self, orgs: Arc<OrgProjector>) -> Self {
+        self.orgs = Some(orgs);
+        self
+    }
+
+    /// The org projector, if org projection is enabled.
+    pub fn orgs(&self) -> Option<&Arc<OrgProjector>> {
+        self.orgs.as_ref()
+    }
+
+    /// Rows fetched from the chain in the form every full-zone table stores them: with
+    /// `[chains.orgs.seal]`, each address in a sealed slot replaced by its zone token (see
+    /// `crate::sync::org_seal`), so neither PostgreSQL nor ClickHouse ever receives the plaintext.
+    #[allow(clippy::type_complexity)]
+    async fn stored_rows<'a>(
+        &self,
+        txs: &'a [TxRow],
+        logs: &'a [LogRow],
+        receipts: &'a [ReceiptRow],
+    ) -> Result<(Cow<'a, [TxRow]>, Cow<'a, [LogRow]>, Cow<'a, [ReceiptRow]>)> {
+        if let Some(orgs) = &self.orgs
+            && let Some((txs, logs, receipts)) =
+                orgs.seal_zone_rows(&self.pool, txs, logs, receipts).await?
+        {
+            return Ok((Cow::Owned(txs), Cow::Owned(logs), Cow::Owned(receipts)));
+        }
+        Ok((
+            Cow::Borrowed(txs),
+            Cow::Borrowed(logs),
+            Cow::Borrowed(receipts),
+        ))
     }
 
     /// Access the underlying PG pool for read operations (sync state, gap detection, etc.)
@@ -113,6 +151,8 @@ impl SinkSet {
     }
 
     pub async fn write_txs(&self, txs: &[TxRow]) -> Result<()> {
+        let (txs, _, _) = self.stored_rows(txs, &[], &[]).await?;
+        let txs = &*txs;
         self.ensure_partitions(txs.iter().map(|t| t.block_timestamp))
             .await?;
         if let Some(ch) = &self.ch {
@@ -124,6 +164,8 @@ impl SinkSet {
     }
 
     pub async fn write_logs(&self, logs: &[LogRow]) -> Result<()> {
+        let (_, logs, _) = self.stored_rows(&[], logs, &[]).await?;
+        let logs = &*logs;
         self.ensure_partitions(logs.iter().map(|l| l.block_timestamp))
             .await?;
         if let Some(ch) = &self.ch {
@@ -135,6 +177,8 @@ impl SinkSet {
     }
 
     pub async fn write_receipts(&self, receipts: &[ReceiptRow]) -> Result<()> {
+        let (_, _, receipts) = self.stored_rows(&[], &[], receipts).await?;
+        let receipts = &*receipts;
         self.ensure_partitions(receipts.iter().map(|r| r.block_timestamp))
             .await?;
         if let Some(ch) = &self.ch {
@@ -188,15 +232,22 @@ impl SinkSet {
         let ch = self.ch.as_ref().ok_or_else(|| {
             anyhow::anyhow!("ClickHouse archive backfill requested without an active sink")
         })?;
+        let (txs, logs, receipts) = self.stored_rows(txs, logs, receipts).await?;
         let (mut blocks, mut txs, mut logs, mut receipts) = (
             blocks.to_vec(),
-            txs.to_vec(),
-            logs.to_vec(),
-            receipts.to_vec(),
+            txs.into_owned(),
+            logs.into_owned(),
+            receipts.into_owned(),
         );
         let repair_blocks =
             filter_clickhouse_rows(ch, &mut blocks, &mut txs, &mut logs, &mut receipts).await?;
-        write_filtered_clickhouse_batch(ch, &blocks, &txs, &logs, &receipts, &repair_blocks).await
+        write_filtered_clickhouse_batch(ch, &blocks, &txs, &logs, &receipts, &repair_blocks)
+            .await?;
+        if let Some(orgs) = &self.orgs {
+            orgs.project_clickhouse_only(&self.pool, &blocks, &txs, &logs, &receipts)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Hydrate a PostgreSQL block range from the canonical ClickHouse archive.
@@ -218,8 +269,15 @@ impl SinkSet {
             );
         }
 
-        self.write_all_postgres(&batch.blocks, &batch.txs, &batch.logs, &batch.receipts)
-            .await
+        self.write_all_stored(
+            &batch.blocks,
+            &batch.txs,
+            &batch.logs,
+            &batch.receipts,
+            Some("tidx postgres hot backfill"),
+            WriteTarget::Postgres,
+        )
+        .await
     }
 
     pub async fn write_all_with_application_name(
@@ -250,6 +308,21 @@ impl SinkSet {
         application_name: Option<&str>,
         target: WriteTarget,
     ) -> Result<()> {
+        let (txs, logs, receipts) = self.stored_rows(txs, logs, receipts).await?;
+        self.write_all_stored(blocks, &txs, &logs, &receipts, application_name, target)
+            .await
+    }
+
+    /// Writes rows exactly as given, which must already be in their stored form.
+    async fn write_all_stored(
+        &self,
+        blocks: &[BlockRow],
+        txs: &[TxRow],
+        logs: &[LogRow],
+        receipts: &[ReceiptRow],
+        application_name: Option<&str>,
+        target: WriteTarget,
+    ) -> Result<()> {
         if target != WriteTarget::ClickHouse {
             self.ensure_partitions(
                 blocks
@@ -263,39 +336,47 @@ impl SinkSet {
         }
 
         let write_postgres = || async {
-            if let Some(application_name) = application_name {
-                writer::write_batch_with_application_name(
-                    &self.pool,
-                    blocks,
-                    txs,
-                    logs,
-                    receipts,
-                    application_name,
-                )
-                .await
-            } else {
-                writer::write_batch(&self.pool, blocks, txs, logs, receipts).await
-            }
+            writer::write_batch_projected(
+                &self.pool,
+                blocks,
+                txs,
+                logs,
+                receipts,
+                application_name,
+                self.orgs.as_deref(),
+            )
+            .await
         };
 
-        match (target, &self.ch) {
+        let projected = match (target, &self.ch) {
             (WriteTarget::All, Some(ch)) => {
                 let seed = batch_deduplication_seed(blocks);
-                tokio::try_join!(
+                let (projected, ()) = tokio::try_join!(
                     write_postgres(),
                     write_clickhouse_batch(ch, blocks, txs, logs, receipts, seed.as_deref())
                 )?;
+                projected
             }
-            (WriteTarget::All | WriteTarget::Postgres, _) => {
-                write_postgres().await?;
-            }
+            (WriteTarget::All | WriteTarget::Postgres, _) => write_postgres().await?,
             (WriteTarget::ClickHouse, Some(ch)) => {
                 let seed = batch_deduplication_seed(blocks);
                 write_clickhouse_batch(ch, blocks, txs, logs, receipts, seed.as_deref()).await?;
+                if let Some(orgs) = &self.orgs {
+                    orgs.project_clickhouse_only(&self.pool, blocks, txs, logs, receipts)
+                        .await?;
+                }
+                None
             }
             (WriteTarget::ClickHouse, None) => {
                 anyhow::bail!("ClickHouse archive backfill requested without an active sink");
             }
+        };
+        // Hot-window hydration (`Postgres`) reads rows the archive write
+        // already projected into ClickHouse.
+        if target == WriteTarget::All
+            && let (Some(orgs), Some(projected)) = (&self.orgs, projected)
+        {
+            orgs.write_clickhouse(&projected).await?;
         }
         Ok(())
     }
@@ -303,15 +384,19 @@ impl SinkSet {
     /// Delete all data from a given block number onwards (reorg support).
     /// Returns the number of blocks deleted from PostgreSQL.
     pub async fn delete_from(&self, block_num: u64) -> Result<u64> {
-        if let Some(ch) = &self.ch {
+        let deleted = if let Some(ch) = &self.ch {
             let (deleted, ()) = tokio::try_join!(
                 writer::delete_blocks_from(&self.pool, block_num),
                 ch.delete_from(block_num),
             )?;
-            Ok(deleted)
+            deleted
         } else {
-            writer::delete_blocks_from(&self.pool, block_num).await
+            writer::delete_blocks_from(&self.pool, block_num).await?
+        };
+        if let Some(orgs) = &self.orgs {
+            orgs.rollback_from(&self.pool, block_num).await?;
         }
+        Ok(deleted)
     }
 
     /// Automatically backfill ClickHouse from PostgreSQL if CH is behind.

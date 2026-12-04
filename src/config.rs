@@ -47,6 +47,15 @@ pub struct HttpConfig {
     /// Live query streams this process accepts at once (default: 20).
     #[serde(default = "default_max_live_connections")]
     pub max_live_connections: usize,
+
+    /// What `/query` may read: `full` (default) or `aggregate`, only the aggregate views
+    /// that withhold cells under `MIN_GROUP_SIZE` accounts (see `crate::query::scope`).
+    #[serde(default)]
+    pub query_scope: crate::query::scope::QueryScope,
+
+    /// Tenant-scoped queries with access tokens (see `crate::api::tenant_auth`). Off when absent.
+    #[serde(default)]
+    pub tenant_auth: Option<crate::api::tenant_auth::TenantAuthConfig>,
 }
 
 impl Default for HttpConfig {
@@ -58,6 +67,8 @@ impl Default for HttpConfig {
             trusted_cidrs: default_trusted_cidrs(),
             max_concurrent_queries: default_max_concurrent_queries(),
             max_live_connections: default_max_live_connections(),
+            query_scope: crate::query::scope::QueryScope::default(),
+            tenant_auth: None,
         }
     }
 }
@@ -162,6 +173,68 @@ pub struct ChainConfig {
     /// rest once durable in ClickHouse. Requires `[chains.clickhouse]` enabled.
     #[serde(default)]
     pub retention: Option<RetentionConfig>,
+
+    /// Per-org projection for zone chains (TIP-1180): track ZoneIdentity
+    /// orgs and copy each org's rows into its own schema, readable only by
+    /// that org's role.
+    #[serde(default)]
+    pub orgs: Option<OrgsConfig>,
+}
+
+/// ZoneIdentity predeploy address on every zone.
+pub const DEFAULT_ZONE_IDENTITY_ADDRESS: &str = "0x1c00000000000000000000000000000000000003";
+
+/// Per-org projection settings (`[chains.orgs]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrgsConfig {
+    /// Track ZoneIdentity events and project each org's rows (default: false).
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// ZoneIdentity contract address (default: the zone predeploy 0x1c00...03).
+    #[serde(default = "default_zone_identity_address")]
+    pub identity_address: String,
+
+    /// Also project into one ClickHouse database per org (default: false).
+    /// Requires `[chains.clickhouse]` enabled.
+    #[serde(default)]
+    pub clickhouse: bool,
+
+    /// Seal account addresses with keys in OpenBao Transit: the full-zone copy under the zone
+    /// key, each org's copy under that org's key (see `crate::sync::org_seal`). Off when absent.
+    #[serde(default)]
+    pub seal: Option<crate::sync::org_seal::SealConfig>,
+}
+
+impl Default for OrgsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            identity_address: default_zone_identity_address(),
+            clickhouse: false,
+            seal: None,
+        }
+    }
+}
+
+impl OrgsConfig {
+    /// The identity contract address as 20 bytes.
+    pub fn identity_address_bytes(&self) -> Result<[u8; 20]> {
+        let raw = self.identity_address.trim();
+        let hex_part = raw
+            .strip_prefix("0x")
+            .or_else(|| raw.strip_prefix("0X"))
+            .unwrap_or(raw);
+        let bytes = hex::decode(hex_part)
+            .with_context(|| format!("Invalid orgs.identity_address: '{raw}'"))?;
+        bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("orgs.identity_address must be 20 bytes: '{raw}'"))
+    }
+}
+
+fn default_zone_identity_address() -> String {
+    DEFAULT_ZONE_IDENTITY_ADDRESS.to_string()
 }
 
 /// Tiered-storage retention settings (Postgres hot window).
@@ -519,6 +592,17 @@ impl ChainConfig {
 
     /// PostgreSQL role the API pool connects as, when `postgres.api_url` is set
     /// and names a user. Does not resolve the API password.
+    /// Org projection settings when `[chains.orgs]` is enabled.
+    pub fn orgs_enabled(&self) -> Option<&OrgsConfig> {
+        self.orgs.as_ref().filter(|orgs| orgs.enabled)
+    }
+
+    /// Name used in this chain's org roles: the chain name with '-' replaced
+    /// by '_' (`moderato-zone-internal` -> `moderato_zone_internal`).
+    pub fn slug(&self) -> String {
+        self.name.replace('-', "_")
+    }
+
     pub fn api_pg_role(&self) -> Result<Option<String>> {
         let Some(api_url) = self.postgres()?.api_url else {
             return Ok(None);
@@ -603,6 +687,25 @@ impl Config {
                     "chain '{}': [chains.retention] requires [chains.clickhouse] with enabled = true \
                      (pruned data must remain queryable in the ClickHouse archive). \
                      Set retention.require_clickhouse = false to run a rolling window without an archive",
+                    chain.name
+                );
+            }
+            if let Some(orgs) = chain.orgs_enabled() {
+                orgs.identity_address_bytes()
+                    .with_context(|| format!("chain '{}': invalid [chains.orgs]", chain.name))?;
+                anyhow::ensure!(
+                    !chain.name.is_empty()
+                        && chain
+                            .name
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+                    "chain '{}': [chains.orgs] needs a chain name of lowercase letters, digits and '-'",
+                    chain.name
+                );
+                let ch_enabled = chain.clickhouse.as_ref().is_some_and(|c| c.enabled);
+                anyhow::ensure!(
+                    ch_enabled || !orgs.clickhouse,
+                    "chain '{}': orgs.clickhouse = true requires [chains.clickhouse] with enabled = true",
                     chain.name
                 );
             }
@@ -779,6 +882,7 @@ mod tests {
             trust_rpc: false,
             clickhouse: None,
             retention: None,
+            orgs: None,
         }
     }
 
@@ -791,6 +895,34 @@ mod tests {
             api_pool_size: None,
             api_pool_wait_ms: None,
         }
+    }
+
+    #[test]
+    fn test_orgs_section_defaults() {
+        let toml_str = r#"
+            name = "moderato-zone-internal"
+            chain_id = 1
+            rpc_url = "http://localhost:8545"
+
+            [orgs]
+            enabled = true
+        "#;
+        let config: ChainConfig = toml::from_str(toml_str).unwrap();
+        let orgs = config.orgs_enabled().unwrap();
+        assert_eq!(orgs.identity_address, DEFAULT_ZONE_IDENTITY_ADDRESS);
+        assert!(!orgs.clickhouse);
+        assert_eq!(orgs.identity_address_bytes().unwrap()[0], 0x1c);
+        assert_eq!(config.slug(), "moderato_zone_internal");
+
+        let disabled: ChainConfig = toml::from_str(
+            r#"
+            name = "test"
+            chain_id = 1
+            rpc_url = "http://localhost:8545"
+        "#,
+        )
+        .unwrap();
+        assert!(disabled.orgs_enabled().is_none());
     }
 
     #[test]
