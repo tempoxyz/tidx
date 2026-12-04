@@ -406,6 +406,73 @@ async fn test_pruner_rolling_window_without_clickhouse() {
     assert_eq!(state.pruned_below, 20);
 }
 
+/// A prune round that stopped between DETACH and DROP leaves a standalone
+/// table on the partition grid; the next round drops it, and the week can be
+/// partitioned again.
+#[tokio::test]
+#[serial(db)]
+async fn test_pruner_drops_partitions_left_detached() {
+    let db = TestDb::empty().await;
+    db.truncate_all().await;
+
+    let old_ts = Utc::now() - Duration::weeks(10);
+    seed_range(&db.pool, 1..=20, old_ts).await;
+    seed_range(&db.pool, 21..=40, Utc::now()).await;
+    set_state(&db.pool, 40, 2000).await;
+    set_hot_boundary(&db.pool, CHAIN_ID, 20, Some(old_ts))
+        .await
+        .unwrap();
+
+    let week = tidx::db::partitions::week_index(old_ts);
+    let logs_partition = tidx::db::partitions::partition_name("logs", week);
+    let conn = db.pool.get().await.unwrap();
+    conn.execute(
+        &format!("ALTER TABLE logs DETACH PARTITION {logs_partition}"),
+        &[],
+    )
+    .await
+    .unwrap();
+    let detached = || async {
+        conn.query(
+            "SELECT c.relname FROM pg_class c
+             WHERE c.relkind = 'r' AND c.relname ~ '^(blocks|txs|logs|receipts)_p[0-9]{8}$'
+               AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid)",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(detached().await, vec![logs_partition.clone()]);
+
+    let sinks = SinkSet::new(db.pool.clone());
+    Pruner::new(sinks, CHAIN_ID, &retention(false))
+        .unwrap()
+        .tick()
+        .await
+        .unwrap();
+
+    assert!(
+        detached().await.is_empty(),
+        "detached partition was not dropped"
+    );
+    assert_eq!(pg_block_range(&db.pool).await, (Some(21), Some(40)));
+
+    // The week's name is free again, so writes for it get a real partition.
+    ensure_partitions_covering(&db.pool, old_ts, old_ts)
+        .await
+        .unwrap();
+    let logs_partitions = list_partitions(&db.pool, "logs").await.unwrap();
+    assert!(
+        logs_partitions
+            .iter()
+            .any(|(name, _)| *name == logs_partition),
+        "{logs_partition} is not attached to logs"
+    );
+}
+
 #[tokio::test]
 #[serial(db)]
 async fn test_hot_boundary_can_move_backwards_after_restore() {
