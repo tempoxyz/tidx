@@ -361,6 +361,54 @@ async fn test_degraded_split_preserves_null_selector() {
     assert_eq!(rows[1].1.as_str(), Some("0xdddddddd"));
 }
 
+/// The boundary block is the last cold block: a split-ineligible query whose
+/// lower bound includes it must read the archive, not hot-only PostgreSQL.
+#[tokio::test]
+#[serial(db)]
+async fn test_bound_at_boundary_block_reads_archive() {
+    let Some((_ch, db, engine)) = setup_tiered_store().await else {
+        return;
+    };
+
+    let base_ts = Utc::now() - Duration::seconds(30);
+    let hot: Vec<_> = (11..=20)
+        .map(|n| make_block(n, base_ts + Duration::seconds(n)))
+        .collect();
+    write_blocks(&db.pool, &hot).await.expect("PG blocks");
+
+    for (sql, expected) in [
+        (
+            "SELECT DISTINCT num FROM blocks WHERE num >= 10 ORDER BY num LIMIT 3",
+            vec![10, 11, 12],
+        ),
+        ("SELECT DISTINCT num FROM blocks WHERE num = 10", vec![10]),
+        (
+            "SELECT DISTINCT num FROM blocks WHERE num IN (10, 11) ORDER BY num",
+            vec![10, 11],
+        ),
+    ] {
+        let result = execute_query_tiered(
+            &db.pool,
+            Some(&engine),
+            CHAIN_ID,
+            sql,
+            &[],
+            &QueryOptions {
+                timeout_ms: 10_000,
+                limit: 100,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+        let nums: Vec<i64> = result
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().expect("num is an integer"))
+            .collect();
+        assert_eq!(nums, expected, "{sql}");
+    }
+}
+
 /// ClickHouse rejects backslashes in quoted identifiers, so a split query
 /// with one has no cold arm. A descending page the hot arm fills must still
 /// be served from PostgreSQL.
