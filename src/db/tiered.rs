@@ -482,7 +482,12 @@ fn bootstrap_ddl(target: &FdwTarget, api: Option<(&str, Option<&FdwTarget>)>) ->
         // drops earlier grants.
         let role = sql_ident(role);
         ddl.push(format!("GRANT USAGE ON SCHEMA ch TO {role}"));
-        ddl.push(format!("GRANT SELECT ON ALL TABLES IN SCHEMA ch TO {role}"));
+        let tables = TABLES
+            .iter()
+            .map(|t| format!("ch.{}", t.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        ddl.push(format!("GRANT SELECT ON {tables} TO {role}"));
     }
     ddl
 }
@@ -702,9 +707,9 @@ mod tests {
             .unwrap();
         let api = ddl.iter().position(|s| s.contains("\"tidx_api\"")).unwrap();
         assert!(drop < api, "API mapping must follow the CASCADE drop");
-        assert!(
-            ddl.contains(&"GRANT SELECT ON ALL TABLES IN SCHEMA ch TO \"tidx_api\"".to_string())
-        );
+        assert!(ddl.contains(
+            &"GRANT SELECT ON ch.blocks, ch.txs, ch.logs, ch.receipts TO \"tidx_api\"".to_string()
+        ));
     }
 
     #[test]
