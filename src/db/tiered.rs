@@ -287,8 +287,15 @@ fn boundary_check_sql(t: &Table, boundary: i64, boundary_ts: Option<DateTime<Utc
 /// at/below it. With `boundary <= 0` (nothing pruned) the view is hot-only.
 /// With `invoker`, `security_invoker` makes the cold arm use the querying
 /// role's user mapping; otherwise PostgreSQL uses the view owner's (the
-/// writer's ClickHouse user). Set only when a separate API role is mapped.
+/// writer's ClickHouse user). Set only when a separate API role is mapped;
+/// the option needs PostgreSQL 15+, so owner-mode views omit it (replacing a
+/// view without it resets it).
 fn tiered_view_sql(t: &Table, boundary: i64, invoker: bool) -> String {
+    let with = if invoker {
+        " WITH (security_invoker = true)"
+    } else {
+        ""
+    };
     let hot_cols: Vec<String> = t.cols.iter().map(hot_expr).collect();
     let hot_select = t
         .cols
@@ -300,14 +307,14 @@ fn tiered_view_sql(t: &Table, boundary: i64, invoker: bool) -> String {
 
     if boundary <= 0 {
         return format!(
-            "CREATE OR REPLACE VIEW tiered.{name} WITH (security_invoker = {invoker}) AS\nSELECT {hot_select}\nFROM public.{name}",
+            "CREATE OR REPLACE VIEW tiered.{name}{with} AS\nSELECT {hot_select}\nFROM public.{name}",
             name = t.name,
         );
     }
 
     let cold_cols: Vec<String> = t.cols.iter().map(|c| format!("\"{}\"", c.name)).collect();
     format!(
-        "CREATE OR REPLACE VIEW tiered.{name} WITH (security_invoker = {invoker}) AS\n\
+        "CREATE OR REPLACE VIEW tiered.{name}{with} AS\n\
          SELECT {hot_select}\nFROM public.{name}\nWHERE \"{bcol}\" > {boundary}\n\
          UNION ALL\n\
          SELECT {cold_cols}\nFROM ch.{name}\nWHERE \"{bcol}\" <= {boundary}",
@@ -316,6 +323,9 @@ fn tiered_view_sql(t: &Table, boundary: i64, invoker: bool) -> String {
         cold_cols = cold_cols.join(", "),
     )
 }
+
+/// Serializes bootstrap and boundary refresh, which both replace the views.
+const DDL_LOCK: &str = "SELECT pg_advisory_xact_lock(hashtext('tidx_tiered'))";
 
 /// Hot-tier boundary plus the sync tip, read together from `sync_state`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -410,7 +420,8 @@ pub async fn bootstrap(
     };
     // Views are built in the same transaction as the server they read, so a
     // failure never leaves them missing or in the wrong security mode.
-    let mut ddl = bootstrap_ddl(target, api);
+    let mut ddl = vec![DDL_LOCK.to_string()];
+    ddl.extend(bootstrap_ddl(target, api));
     ddl.extend(refresh_ddl(boundary, boundary_ts, api.is_some()));
     conn.batch_execute(&ddl.join(";\n"))
         .await
@@ -497,8 +508,12 @@ async fn refresh(pool: &Pool, chain_id: u64) -> Result<i64> {
         boundary_ts,
         ..
     } = fetch_prune_boundary(pool, chain_id).await?;
-    let conn = pool.get().await?;
-    let invoker = conn
+    let mut conn = pool.get().await?;
+    let tx = conn.transaction().await?;
+    // Read the mode under the lock so a concurrent bootstrap can't change it
+    // between the read and the rewrite.
+    tx.batch_execute(DDL_LOCK).await?;
+    let invoker = tx
         .query_opt(
             "SELECT coalesce('security_invoker=true' = ANY(c.reloptions), false) \
              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -507,8 +522,9 @@ async fn refresh(pool: &Pool, chain_id: u64) -> Result<i64> {
         )
         .await?
         .is_some_and(|row| row.get(0));
-    conn.batch_execute(&refresh_ddl(boundary, boundary_ts, invoker).join(";\n"))
+    tx.batch_execute(&refresh_ddl(boundary, boundary_ts, invoker).join(";\n"))
         .await?;
+    tx.commit().await?;
     debug!(chain_id, boundary, "Tiered boundary refreshed");
     Ok(boundary)
 }
@@ -561,7 +577,8 @@ mod tests {
     #[test]
     fn test_tiered_view_hot_only_when_nothing_pruned() {
         let sql = tiered_view_sql(&BLOCKS, 0, false);
-        assert!(sql.contains("WITH (security_invoker = false)"));
+        assert!(sql.starts_with("CREATE OR REPLACE VIEW tiered.blocks AS\n"));
+        assert!(!sql.contains("security_invoker"));
         assert!(!sql.contains("UNION ALL"));
         assert!(sql.contains("FROM public.blocks"));
         assert!(sql.contains("'0x' || encode(\"hash\", 'hex') AS \"hash\""));
