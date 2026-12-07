@@ -381,6 +381,12 @@ pub async fn bootstrap(
     api: Option<(&str, Option<&FdwTarget>)>,
     chain_id: u64,
 ) -> Result<i64> {
+    // Read before taking a connection: it takes its own from the pool.
+    let PruneBoundary {
+        boundary,
+        boundary_ts,
+        ..
+    } = fetch_prune_boundary(pool, chain_id).await?;
     let conn = pool.get().await?;
     let current_user: String = conn
         .query_one("SELECT current_user::text", &[])
@@ -404,11 +410,6 @@ pub async fn bootstrap(
     };
     // Views are built in the same transaction as the server they read, so a
     // failure never leaves them missing or in the wrong security mode.
-    let PruneBoundary {
-        boundary,
-        boundary_ts,
-        ..
-    } = fetch_prune_boundary(pool, chain_id).await?;
     let mut ddl = bootstrap_ddl(target, api);
     ddl.extend(refresh_ddl(boundary, boundary_ts, api.is_some()));
     conn.batch_execute(&ddl.join(";\n"))
