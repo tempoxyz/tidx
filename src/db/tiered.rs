@@ -516,17 +516,21 @@ async fn refresh(pool: &Pool, chain_id: u64) -> Result<i64> {
     let mut conn = pool.get().await?;
     let tx = conn.transaction().await?;
     // Read the mode under the lock so a concurrent bootstrap can't change it
-    // between the read and the rewrite.
+    // between the read and the rewrite. A separate role's mapping on the
+    // server also means invoker mode, so views rewritten without the option
+    // (e.g. by an older tidx) are restored on the next refresh.
     tx.batch_execute(DDL_LOCK).await?;
-    let invoker = tx
-        .query_opt(
-            "SELECT coalesce('security_invoker=true' = ANY(c.reloptions), false) \
+    let invoker: bool = tx
+        .query_one(
+            "SELECT coalesce((SELECT 'security_invoker=true' = ANY(c.reloptions) \
              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = 'tiered' AND c.relname = $1::text",
-            &[&TABLES[0].name],
+             WHERE n.nspname = 'tiered' AND c.relname = $1::text), false) \
+             OR EXISTS (SELECT 1 FROM pg_user_mappings \
+             WHERE srvname = $2::text AND usename NOT IN (current_user::text, 'public'))",
+            &[&TABLES[0].name, &SERVER],
         )
         .await?
-        .is_some_and(|row| row.get(0));
+        .get(0);
     tx.batch_execute(&refresh_ddl(boundary, boundary_ts, invoker).join(";\n"))
         .await?;
     tx.commit().await?;

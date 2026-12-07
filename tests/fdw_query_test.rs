@@ -227,6 +227,18 @@ async fn test_fdw_api_role_needs_its_own_user_mapping() {
     let invoker_after_bootstrap = view_is_invoker(&db).await;
     refresh_boundary(&db.pool, CHAIN_ID).await.unwrap();
     let invoker_after_refresh = view_is_invoker(&db).await;
+    // A view rewritten without the option (as an older tidx does) is restored
+    // on refresh while the API role's mapping exists.
+    db.pool
+        .get()
+        .await
+        .unwrap()
+        .batch_execute("ALTER VIEW tiered.blocks RESET (security_invoker)")
+        .await
+        .unwrap();
+    let invoker_after_reset = view_is_invoker(&db).await;
+    refresh_boundary(&db.pool, CHAIN_ID).await.unwrap();
+    let invoker_restored = view_is_invoker(&db).await;
 
     // Without credentials the API role gets no mapping: its reads fail rather
     // than run through the writer's mapping.
@@ -251,6 +263,7 @@ async fn test_fdw_api_role_needs_its_own_user_mapping() {
     assert_eq!(with_mapping.expect("API role FDW query failed"), 0);
     assert!(granted, "bootstrap must grant the API role SELECT on ch.*");
     assert!(invoker_after_bootstrap && invoker_after_refresh);
+    assert!(!invoker_after_reset && invoker_restored);
     let err = without_credentials.expect_err("API role must not read without credentials");
     assert!(
         format!("{err:?}").contains("user mapping not found"),
