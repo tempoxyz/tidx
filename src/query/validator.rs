@@ -127,7 +127,20 @@ fn reject_postgres_lexer_mismatch_tokens(sql: &str, tokens: &[TokenWithSpan]) ->
         !c.is_ascii() || (c.is_ascii_control() && !matches!(c, '\t' | '\n' | '\r'))
     }
     let mut quoted_unusual = 0usize;
+    let mut previous_operator: Option<String> = None;
     for token in tokens {
+        // PostgreSQL reads a run of operator characters as one operator when
+        // it holds any of ~ ! @ # % ^ & | ` ?, where sqlparser may split it
+        // (`&-` is one PostgreSQL operator, two sqlparser tokens).
+        let operator = is_postgres_operator_token(&token.token).then(|| token.token.to_string());
+        if let (Some(prev), Some(op)) = (&previous_operator, &operator)
+            && format!("{prev}{op}").contains(['~', '!', '@', '#', '%', '^', '&', '|', '`', '?'])
+        {
+            return Err(anyhow!(
+                "Separate the operators '{prev}' and '{op}' with a space"
+            ));
+        }
+        previous_operator = operator;
         match &token.token {
             Token::Word(word) => match word.quote_style {
                 None if is_plain_postgres_name(&word.value) => {}
@@ -172,6 +185,20 @@ fn reject_postgres_lexer_mismatch_tokens(sql: &str, tokens: &[TokenWithSpan]) ->
             | Token::Arrow
             | Token::LongArrow
             | Token::RArrow
+            | Token::Ampersand
+            | Token::Pipe
+            | Token::Caret
+            | Token::ShiftLeft
+            | Token::ShiftRight
+            | Token::Tilde
+            | Token::TildeAsterisk
+            | Token::ExclamationMarkTilde
+            | Token::ExclamationMarkTildeAsterisk
+            | Token::DoubleTilde
+            | Token::ExclamationMarkDoubleTilde
+            | Token::AtArrow
+            | Token::ArrowAt
+            | Token::Overlap
             | Token::EOF => {}
             other => return Err(anyhow!("SQL token '{other}' is not allowed")),
         }
@@ -185,6 +212,42 @@ fn reject_postgres_lexer_mismatch_tokens(sql: &str, tokens: &[TokenWithSpan]) ->
         ));
     }
     Ok(())
+}
+
+/// Allowed tokens that PostgreSQL lexes as (part of) an operator.
+fn is_postgres_operator_token(token: &Token) -> bool {
+    matches!(
+        token,
+        Token::Eq
+            | Token::Neq
+            | Token::Lt
+            | Token::Gt
+            | Token::LtEq
+            | Token::GtEq
+            | Token::Plus
+            | Token::Minus
+            | Token::Mul
+            | Token::Div
+            | Token::Mod
+            | Token::StringConcat
+            | Token::Arrow
+            | Token::LongArrow
+            | Token::RArrow
+            | Token::Ampersand
+            | Token::Pipe
+            | Token::Caret
+            | Token::ShiftLeft
+            | Token::ShiftRight
+            | Token::Tilde
+            | Token::TildeAsterisk
+            | Token::ExclamationMarkTilde
+            | Token::ExclamationMarkTildeAsterisk
+            | Token::DoubleTilde
+            | Token::ExclamationMarkDoubleTilde
+            | Token::AtArrow
+            | Token::ArrowAt
+            | Token::Overlap
+    )
 }
 
 /// An unquoted name PostgreSQL reads as the same one name sqlparser does:
@@ -2740,6 +2803,35 @@ mod tests {
                 "{sql:?}: {error}"
             );
             assert!(reject_postgres_lexer_mismatches(sql).is_err(), "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn test_operators_postgres_lexes_the_same() {
+        for sql in [
+            "SELECT num & 1, num | 2, num ^ 3, num << 1, num >> 1, ~num FROM blocks",
+            "SELECT num FROM blocks WHERE miner ~ 'a' OR miner ~* 'b' OR miner !~ 'c'",
+            "SELECT num FROM blocks WHERE miner !~* 'd' AND miner ~~ 'e' AND miner !~~ 'f'",
+            "SELECT num FROM blocks WHERE '{1}'::int[] @> '{1}' AND '{1}'::int[] <@ '{1}'",
+            "SELECT num FROM blocks WHERE '{1}'::int[] && '{1}'",
+            "SELECT num FROM blocks WHERE num>-1 AND num<=-1 AND num=-1",
+            "SELECT num & -1 FROM blocks",
+        ] {
+            assert!(
+                validate_query(sql).is_ok(),
+                "{sql}: {:?}",
+                validate_query(sql)
+            );
+        }
+        // PostgreSQL reads these runs as one operator; sqlparser splits them.
+        for sql in [
+            "SELECT num &-1 FROM blocks",
+            "SELECT num |-1 FROM blocks",
+            "SELECT num %-1 FROM blocks",
+            "SELECT num FROM blocks WHERE miner ~-'a'",
+        ] {
+            assert!(validate_query(sql).is_err(), "{sql}");
+            assert!(reject_postgres_lexer_mismatches(sql).is_err(), "{sql}");
         }
     }
 

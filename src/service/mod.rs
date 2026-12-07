@@ -253,6 +253,9 @@ impl PostgresQuery {
     pub fn new(sql: &str, signatures: &[&str], options: &QueryOptions) -> Result<Self> {
         let sql = apply_event_signature_ctes_postgres(sql, signatures)?;
 
+        // Validate query (after CTE wrapping so signature-derived table names are valid)
+        validate_query(&sql)?;
+
         // Add LIMIT if not present (AST-based detection to avoid string matching bypass)
         let sql = append_limit_if_missing(&sql, options.limit);
 
@@ -260,10 +263,11 @@ impl PostgresQuery {
         // Only replace hex values (40+ chars), not short '0x' prefixes used in concat()
         let sql = crate::query::convert_hex_literals_postgres(&sql);
 
-        // Validate exactly the text PostgreSQL runs, after every rewrite (CTE
-        // wrapping, LIMIT, hex literals), so no rewrite can change what the
-        // validator saw.
-        validate_query(&sql)?;
+        // Check that the rewrites (LIMIT, hex literals) left nothing that
+        // PostgreSQL lexes differently from the validator. The full check ran
+        // above: the appended LIMIT comes from the caller's options and may
+        // exceed the cap on user-written limits.
+        crate::query::reject_postgres_lexer_mismatches(&sql)?;
 
         Ok(Self { sql })
     }
@@ -930,9 +934,10 @@ pub async fn execute_query_postgres_via_clickhouse(
     let limit = options.limit;
     let sql = prepare_blocking(sql, signatures, move |sql, signatures| {
         let sql = apply_event_signature_ctes_tiered(sql, signatures)?;
-        // Validate the text that runs, after the LIMIT rewrite.
-        let sql = append_limit_if_missing(&sql, limit);
         validate_query(&sql)?;
+        // Check the text that runs after the LIMIT rewrite, too.
+        let sql = append_limit_if_missing(&sql, limit);
+        crate::query::reject_postgres_lexer_mismatches(&sql)?;
         Ok(sql)
     })
     .await?;
@@ -1984,6 +1989,21 @@ mod tests {
         assert!(query.sql().contains("'\\xabab"), "{}", query.sql());
         assert!(query.sql().ends_with("\nLIMIT 10000"), "{}", query.sql());
         assert!(PostgresQuery::new("SELECT num FROM blocks -- c", &[], &options).is_err());
+
+        // The caller's limit may exceed the cap on limits users write.
+        let options = QueryOptions {
+            limit: HARD_LIMIT_MAX * 5,
+            ..QueryOptions::default()
+        };
+        let query = PostgresQuery::new("SELECT num FROM blocks", &[], &options).unwrap();
+        assert!(
+            query.sql().ends_with(
+                "
+LIMIT 50000"
+            ),
+            "{}",
+            query.sql()
+        );
     }
 
     #[test]
