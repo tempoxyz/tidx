@@ -260,6 +260,150 @@ async fn test_fdw_api_role_needs_its_own_user_mapping() {
     assert!(!invoker_without_api);
 }
 
+const API_CH_USER: &str = "tidx_test_fdw_reader";
+const API_CH_PASSWORD: &str = "reader-secret";
+
+/// Cold `tiered.*` reads by the API role reach ClickHouse as `clickhouse.api_user`,
+/// not through the view owner's (writer's) mapping.
+#[tokio::test]
+#[serial(db)]
+async fn test_tiered_cold_reads_use_api_clickhouse_user() {
+    let Some((db, ch)) = setup().await else {
+        return;
+    };
+    create_api_role(&db).await;
+    let fdw_url =
+        std::env::var("TIDX_TEST_FDW_URL").unwrap_or_else(|_| "http://clickhouse:8123".into());
+    let writer = FdwTarget::new(&fdw_url, CH_DB.to_string(), None, None).unwrap();
+    let api_target = |password: &str| {
+        FdwTarget::new(
+            &fdw_url,
+            CH_DB.to_string(),
+            Some(API_CH_USER.into()),
+            Some(password.into()),
+        )
+        .unwrap()
+    };
+    let zero = format!("0x{}", "00".repeat(32));
+
+    // Fallible body so cleanup always runs before any assertion.
+    let result = async {
+        ch.query_raw(&format!(
+            "CREATE USER OR REPLACE {API_CH_USER} IDENTIFIED BY '{API_CH_PASSWORD}'"
+        ))
+        .await?;
+        ch.query_raw(&format!("GRANT SELECT ON {CH_DB}.* TO {API_CH_USER}"))
+            .await?;
+        // One cold row below the prune boundary, so the view has a ClickHouse arm.
+        ch.insert_mock_log(
+            5,
+            0,
+            0,
+            &zero,
+            &zero[..42],
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            "0x",
+        )
+        .await?;
+        db.pool
+            .get()
+            .await?
+            .batch_execute(&format!(
+                "INSERT INTO sync_state (chain_id, pruned_below) VALUES ({CHAIN_ID}, 10)
+                 ON CONFLICT (chain_id) DO UPDATE SET pruned_below = 10, pruned_below_ts = NULL"
+            ))
+            .await?;
+
+        // query_log outlives earlier runs, so count only this test's reads.
+        let api_user_reads = || async {
+            ch.query_raw("SYSTEM FLUSH LOGS").await?;
+            anyhow::Ok(
+                ch.query_raw(&format!(
+                    "SELECT count() FROM system.query_log \
+                     WHERE type = 'QueryFinish' AND user = '{API_CH_USER}' \
+                     AND has(tables, '{CH_DB}.logs')"
+                ))
+                .await?
+                .trim()
+                .parse::<u64>()?,
+            )
+        };
+
+        let boundary = bootstrap(
+            &db.pool,
+            &writer,
+            Some((API_ROLE, Some(&api_target(API_CH_PASSWORD)))),
+            CHAIN_ID,
+        )
+        .await?;
+        let before = api_user_reads().await?;
+        let cold = count_tiered_as_api_role(&db).await;
+        let reads_as_api_user = api_user_reads().await? - before;
+
+        // A wrong API password must fail: the writer's mapping never stands in.
+        bootstrap(
+            &db.pool,
+            &writer,
+            Some((API_ROLE, Some(&api_target("wrong")))),
+            CHAIN_ID,
+        )
+        .await?;
+        let wrong_password = count_tiered_as_api_role(&db).await;
+        anyhow::Ok((boundary, cold, reads_as_api_user, wrong_password))
+    }
+    .await;
+    teardown(&db).await;
+    drop_api_role(&db).await;
+    db.pool
+        .get()
+        .await
+        .unwrap()
+        .batch_execute(&format!(
+            "DELETE FROM sync_state WHERE chain_id = {CHAIN_ID}"
+        ))
+        .await
+        .unwrap();
+    ch.query_raw(&format!("DROP USER IF EXISTS {API_CH_USER}"))
+        .await
+        .unwrap();
+
+    let (boundary, cold, reads_as_api_user, wrong_password) = result.expect("test setup failed");
+    assert_eq!(boundary, 10);
+    assert_eq!(cold.expect("API role tiered read failed"), 1);
+    assert!(
+        reads_as_api_user > 0,
+        "the cold read must reach ClickHouse as {API_CH_USER}"
+    );
+    let err = wrong_password.expect_err("a wrong API password must not fall back to the writer");
+    assert!(
+        format!("{err:?}").contains(API_CH_USER),
+        "unexpected error: {err:?}"
+    );
+}
+
+/// Count cold `tiered.logs` rows as the API role, with only the grants an
+/// operator gives it (`public.*` and `tiered.*`); bootstrap grants `ch.*`.
+async fn count_tiered_as_api_role(db: &TestDb) -> Result<i64, tokio_postgres::Error> {
+    let mut conn = db.pool.get().await.unwrap();
+    let tx = conn.transaction().await?;
+    tx.batch_execute(&format!(
+        "GRANT USAGE ON SCHEMA tiered TO {API_ROLE};
+         GRANT SELECT ON public.logs, tiered.logs TO {API_ROLE};
+         SET LOCAL ROLE {API_ROLE}"
+    ))
+    .await?;
+    let count = tx
+        .query_one(
+            "SELECT count(*) FROM tiered.logs WHERE block_num <= 10",
+            &[],
+        )
+        .await?;
+    Ok(count.get(0))
+}
+
 /// Whether the API role may read `ch.logs`, from bootstrap's grants alone.
 async fn api_role_can_select_ch(db: &TestDb) -> bool {
     let conn = db.pool.get().await.unwrap();
