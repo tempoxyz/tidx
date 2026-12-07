@@ -132,7 +132,9 @@ fn reject_postgres_lexer_mismatch_tokens(sql: &str, tokens: &[TokenWithSpan]) ->
         // PostgreSQL reads a run of operator characters as one operator when
         // it holds any of ~ ! @ # % ^ & | ` ?, where sqlparser may split it
         // (`&-` is one PostgreSQL operator, two sqlparser tokens).
-        let operator = is_postgres_operator_token(&token.token).then(|| token.token.to_string());
+        // Use the source text: sqlparser formats `!=` as `<>`.
+        let operator = is_postgres_operator_token(&token.token)
+            .then(|| source_text(sql, &token.span).unwrap_or_else(|| token.token.to_string()));
         if let (Some(prev), Some(op)) = (&previous_operator, &operator)
             && format!("{prev}{op}").contains(['~', '!', '@', '#', '%', '^', '&', '|', '`', '?'])
         {
@@ -214,6 +216,34 @@ fn reject_postgres_lexer_mismatch_tokens(sql: &str, tokens: &[TokenWithSpan]) ->
         ));
     }
     Ok(())
+}
+
+/// The text of `sql` that `span` covers (1-based lines and character columns).
+fn source_text(sql: &str, span: &sqlparser::tokenizer::Span) -> Option<String> {
+    let offset = |line: u64, column: u64| {
+        let mut current = 1u64;
+        let mut start = 0usize;
+        if line > 1 {
+            for (i, b) in sql.bytes().enumerate() {
+                if b == b'\n' {
+                    current += 1;
+                    if current == line {
+                        start = i + 1;
+                        break;
+                    }
+                }
+            }
+            if current != line {
+                return None;
+            }
+        }
+        let rest = &sql[start..];
+        let skip = usize::try_from(column.checked_sub(1)?).ok()?;
+        Some(start + rest.char_indices().nth(skip).map_or(rest.len(), |(i, _)| i))
+    };
+    let start = offset(span.start.line, span.start.column)?;
+    let end = offset(span.end.line, span.end.column)?;
+    sql.get(start..end).map(str::to_owned)
 }
 
 /// Allowed tokens that PostgreSQL lexes as (part of) an operator.
@@ -2820,6 +2850,7 @@ mod tests {
             "SELECT num FROM blocks WHERE '{1}'::int[] && '{1}'",
             "SELECT '{\"a\":[1]}'::jsonb #> '{a,0}', '{\"a\":[1]}'::jsonb #>> '{a,0}' FROM blocks",
             "SELECT num FROM blocks WHERE num>-1 AND num<=-1 AND num=-1",
+            "SELECT num FROM blocks WHERE num != -1 AND num<>-1",
             "SELECT num & -1 FROM blocks",
         ] {
             assert!(
@@ -2835,6 +2866,8 @@ mod tests {
             "SELECT num %-1 FROM blocks",
             "SELECT num FROM blocks WHERE miner ~-'a'",
             "SELECT '{}'::jsonb #>-'{a}' FROM blocks",
+            "SELECT num FROM blocks WHERE num!=-1",
+            "SELECT num\nFROM blocks\r\nWHERE 'é' = 'é' AND num!=-1",
         ] {
             assert!(validate_query(sql).is_err(), "{sql}");
             assert!(reject_postgres_lexer_mismatches(sql).is_err(), "{sql}");
