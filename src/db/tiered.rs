@@ -33,7 +33,7 @@
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 use tokio_postgres::types::Type;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::Pool;
 
@@ -285,9 +285,10 @@ fn boundary_check_sql(t: &Table, boundary: i64, boundary_ts: Option<DateTime<Utc
 
 /// Tiered view DDL: normalized hot PG arm above the boundary, cold FDW arm
 /// at/below it. With `boundary <= 0` (nothing pruned) the view is hot-only.
-/// `security_invoker` makes the cold arm use the querying role's user mapping:
-/// otherwise PostgreSQL uses the view owner's (the writer's ClickHouse user).
-fn tiered_view_sql(t: &Table, boundary: i64) -> String {
+/// With `invoker`, `security_invoker` makes the cold arm use the querying
+/// role's user mapping; otherwise PostgreSQL uses the view owner's (the
+/// writer's ClickHouse user). Set only when a separate API role is mapped.
+fn tiered_view_sql(t: &Table, boundary: i64, invoker: bool) -> String {
     let hot_cols: Vec<String> = t.cols.iter().map(hot_expr).collect();
     let hot_select = t
         .cols
@@ -299,14 +300,14 @@ fn tiered_view_sql(t: &Table, boundary: i64) -> String {
 
     if boundary <= 0 {
         return format!(
-            "CREATE OR REPLACE VIEW tiered.{name} WITH (security_invoker = true) AS\nSELECT {hot_select}\nFROM public.{name}",
+            "CREATE OR REPLACE VIEW tiered.{name} WITH (security_invoker = {invoker}) AS\nSELECT {hot_select}\nFROM public.{name}",
             name = t.name,
         );
     }
 
     let cold_cols: Vec<String> = t.cols.iter().map(|c| format!("\"{}\"", c.name)).collect();
     format!(
-        "CREATE OR REPLACE VIEW tiered.{name} WITH (security_invoker = true) AS\n\
+        "CREATE OR REPLACE VIEW tiered.{name} WITH (security_invoker = {invoker}) AS\n\
          SELECT {hot_select}\nFROM public.{name}\nWHERE \"{bcol}\" > {boundary}\n\
          UNION ALL\n\
          SELECT {cold_cols}\nFROM ch.{name}\nWHERE \"{bcol}\" <= {boundary}",
@@ -364,7 +365,9 @@ pub async fn is_bootstrapped(pool: &Pool) -> Result<bool> {
 ///
 /// `api` is the PostgreSQL role of a separate API pool (from
 /// `postgres.api_url`) and the target whose ClickHouse user and password its
-/// mapping carries (`clickhouse.api_user`, falling back to `user`). PostgreSQL
+/// mapping carries (`clickhouse.api_user`, falling back to `user`). With no
+/// target the role gets no mapping, so its cold reads fail rather than run as
+/// the writer. PostgreSQL
 /// resolves a foreign table's user mapping for the querying role, so that role
 /// needs its own mapping to read `ch.*` and `tiered.*`; the bootstrapping role
 /// owns the server and may create it. The server options come from `target`.
@@ -375,28 +378,91 @@ pub async fn is_bootstrapped(pool: &Pool) -> Result<bool> {
 pub async fn bootstrap(
     pool: &Pool,
     target: &FdwTarget,
-    api: Option<(&str, &FdwTarget)>,
+    api: Option<(&str, Option<&FdwTarget>)>,
     chain_id: u64,
 ) -> Result<i64> {
-    let ddl = bootstrap_ddl(target, api);
-
     let conn = pool.get().await?;
+    let current_user: String = conn
+        .query_one("SELECT current_user::text", &[])
+        .await?
+        .get(0);
+    // The bootstrapping role keeps its own (writer) mapping, so an API pool
+    // connecting as the same role reads ClickHouse as the writer.
+    let api = match api {
+        Some((role, api_target)) if role == current_user => {
+            if api_target.is_some_and(|t| t.user != target.user) {
+                warn!(
+                    role,
+                    api_clickhouse_user = api_target.map(|t| t.user.as_str()),
+                    "postgres.api_url connects as the indexer's own role; its tiered reads \
+                     use the indexer's ClickHouse user, not clickhouse.api_user"
+                );
+            }
+            None
+        }
+        api => api,
+    };
+    let ddl = bootstrap_ddl(target, api.and_then(|(role, t)| t.map(|t| (role, t))));
     conn.batch_execute(&ddl.join(";\n"))
         .await
         .context("tiered bootstrap DDL failed (is the pg_clickhouse extension available?)")?;
     drop(conn);
 
-    let boundary = refresh_boundary(pool, chain_id).await?;
+    let boundary = refresh(pool, chain_id, Some(api.is_some())).await?;
     info!(
         chain_id,
         boundary,
         host = %target.host,
         database = %target.database,
         api_role = api.map(|(role, _)| role),
-        api_clickhouse_user = api.map(|(_, t)| t.user.as_str()),
+        api_clickhouse_user = api.and_then(|(_, t)| t).map(|t| t.user.as_str()),
         "Tiered storage bootstrapped (ch.* foreign tables + tiered.* views)"
     );
+    if let Some((role, Some(_))) = api {
+        probe_api_mapping(pool, role).await;
+    }
     Ok(boundary)
+}
+
+/// Check that the API role's mapping logs in to ClickHouse, when the
+/// bootstrapping role may `SET ROLE` to it. A failure is logged, not fatal:
+/// the API role's cold reads fail, the indexer's keep working.
+async fn probe_api_mapping(pool: &Pool, role: &str) {
+    let result = async {
+        let mut conn = pool.get().await?;
+        let tx = conn.transaction().await?;
+        let can_set: bool = tx
+            .query_one(
+                "SELECT pg_has_role(current_user, $1::text, 'MEMBER')",
+                &[&role],
+            )
+            .await?
+            .get(0);
+        if !can_set {
+            return Ok(false);
+        }
+        tx.batch_execute(&format!(
+            "SET LOCAL ROLE {role}; SELECT 1 FROM ch.{table} LIMIT 1",
+            role = sql_ident(role),
+            table = TABLES[0].name,
+        ))
+        .await?;
+        anyhow::Ok(true)
+    }
+    .await;
+    match result {
+        Ok(true) => debug!(role, "API role reads ClickHouse through its user mapping"),
+        Ok(false) => debug!(
+            role,
+            "Cannot SET ROLE to the API role; skipping mapping probe"
+        ),
+        Err(e) => warn!(
+            role,
+            error = %e,
+            "API role cannot read ch.* through its user mapping; its tiered cold reads will fail \
+             (does clickhouse.api_user exist on the fdw_url host, and does the role have SELECT?)"
+        ),
+    }
 }
 
 /// Bootstrap DDL, executed as one implicit transaction so a failure leaves
@@ -443,6 +509,12 @@ fn bootstrap_ddl(target: &FdwTarget, api: Option<(&str, &FdwTarget)>) -> Vec<Str
 /// Rebake the boundary constraints and tiered views at the current hot-tier
 /// boundary. No-op (returns -1) when not bootstrapped.
 pub async fn refresh_boundary(pool: &Pool, chain_id: u64) -> Result<i64> {
+    refresh(pool, chain_id, None).await
+}
+
+/// `invoker` sets the views' `security_invoker`; `None` keeps the current
+/// views' setting.
+async fn refresh(pool: &Pool, chain_id: u64, invoker: Option<bool>) -> Result<i64> {
     if !is_bootstrapped(pool).await? {
         debug!(
             chain_id,
@@ -460,9 +532,20 @@ pub async fn refresh_boundary(pool: &Pool, chain_id: u64) -> Result<i64> {
         .iter()
         .map(|t| boundary_check_sql(t, boundary, boundary_ts))
         .collect();
-    ddl.extend(TABLES.iter().map(|t| tiered_view_sql(t, boundary)));
-
     let conn = pool.get().await?;
+    let invoker = match invoker {
+        Some(invoker) => invoker,
+        None => conn
+            .query_opt(
+                "SELECT coalesce('security_invoker=true' = ANY(c.reloptions), false) \
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = 'tiered' AND c.relname = $1::text",
+                &[&TABLES[0].name],
+            )
+            .await?
+            .is_some_and(|row| row.get(0)),
+    };
+    ddl.extend(TABLES.iter().map(|t| tiered_view_sql(t, boundary, invoker)));
     conn.batch_execute(&ddl.join(";\n")).await?;
     debug!(chain_id, boundary, "Tiered boundary refreshed");
     Ok(boundary)
@@ -505,7 +588,8 @@ mod tests {
 
     #[test]
     fn test_tiered_view_hot_only_when_nothing_pruned() {
-        let sql = tiered_view_sql(&BLOCKS, 0);
+        let sql = tiered_view_sql(&BLOCKS, 0, false);
+        assert!(sql.contains("WITH (security_invoker = false)"));
         assert!(!sql.contains("UNION ALL"));
         assert!(sql.contains("FROM public.blocks"));
         assert!(sql.contains("'0x' || encode(\"hash\", 'hex') AS \"hash\""));
@@ -513,7 +597,7 @@ mod tests {
 
     #[test]
     fn test_tiered_view_splits_at_boundary() {
-        let sql = tiered_view_sql(&LOGS, 12345);
+        let sql = tiered_view_sql(&LOGS, 12345, true);
         assert!(
             sql.starts_with("CREATE OR REPLACE VIEW tiered.logs WITH (security_invoker = true) AS")
         );
@@ -528,14 +612,14 @@ mod tests {
 
     #[test]
     fn test_blocks_view_uses_num_boundary() {
-        let sql = tiered_view_sql(&BLOCKS, 77);
+        let sql = tiered_view_sql(&BLOCKS, 77, false);
         assert!(sql.contains("WHERE \"num\" > 77"));
         assert!(sql.contains("WHERE \"num\" <= 77"));
     }
 
     #[test]
     fn test_txs_view_normalizes_jsonb_and_reserved_names() {
-        let sql = tiered_view_sql(&TXS, 10);
+        let sql = tiered_view_sql(&TXS, 10, false);
         assert!(sql.contains("\"calls\"::text AS \"calls\""));
         assert!(sql.contains("'0x' || encode(\"from\", 'hex') AS \"from\""));
     }

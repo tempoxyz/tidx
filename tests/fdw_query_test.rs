@@ -12,7 +12,7 @@ use common::clickhouse::TestClickHouse;
 use common::testdb::TestDb;
 use serial_test::serial;
 
-use tidx::db::tiered::{FdwTarget, bootstrap};
+use tidx::db::tiered::{FdwTarget, bootstrap, refresh_boundary};
 use tidx::query::EventSignature;
 use tidx::service::{QueryOptions, execute_query_postgres_via_clickhouse};
 
@@ -221,8 +221,23 @@ async fn test_fdw_api_role_needs_its_own_user_mapping() {
     let fdw_url =
         std::env::var("TIDX_TEST_FDW_URL").unwrap_or_else(|_| "http://clickhouse:8123".into());
     let target = FdwTarget::new(&fdw_url, CH_DB.to_string(), None, None).unwrap();
-    let rebootstrap = bootstrap(&db.pool, &target, Some((API_ROLE, &target)), CHAIN_ID).await;
+    let rebootstrap = bootstrap(&db.pool, &target, Some((API_ROLE, Some(&target))), CHAIN_ID).await;
     let with_mapping = count_as_api_role(&db).await;
+    let invoker_after_bootstrap = view_is_invoker(&db).await;
+    refresh_boundary(&db.pool, CHAIN_ID).await.unwrap();
+    let invoker_after_refresh = view_is_invoker(&db).await;
+
+    // Without credentials the API role gets no mapping: its reads fail rather
+    // than run through the writer's mapping.
+    bootstrap(&db.pool, &target, Some((API_ROLE, None)), CHAIN_ID)
+        .await
+        .unwrap();
+    let without_credentials = count_as_api_role(&db).await;
+    let invoker_without_credentials = view_is_invoker(&db).await;
+
+    // No separate API role: views keep the owner's mapping.
+    bootstrap(&db.pool, &target, None, CHAIN_ID).await.unwrap();
+    let invoker_without_api = view_is_invoker(&db).await;
     teardown(&db).await;
     drop_api_role(&db).await;
 
@@ -233,4 +248,24 @@ async fn test_fdw_api_role_needs_its_own_user_mapping() {
     );
     rebootstrap.expect("bootstrap with API role failed");
     assert_eq!(with_mapping.expect("API role FDW query failed"), 0);
+    assert!(invoker_after_bootstrap && invoker_after_refresh);
+    let err = without_credentials.expect_err("API role must not read without credentials");
+    assert!(
+        format!("{err:?}").contains("user mapping not found"),
+        "unexpected error: {err:?}"
+    );
+    assert!(invoker_without_credentials);
+    assert!(!invoker_without_api);
+}
+
+/// Whether `tiered.blocks` runs with the querying role's privileges and mapping.
+async fn view_is_invoker(db: &TestDb) -> bool {
+    let conn = db.pool.get().await.unwrap();
+    conn.query_one(
+        "SELECT coalesce('security_invoker=true' = ANY(c.reloptions), false)          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace          WHERE n.nspname = 'tiered' AND c.relname = 'blocks'",
+        &[],
+    )
+    .await
+    .unwrap()
+    .get(0)
 }

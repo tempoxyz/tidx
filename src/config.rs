@@ -297,7 +297,10 @@ pub struct ClickHouseConfig {
     /// `max_execution_time`, `max_result_bytes` and others on every
     /// request), so use `readonly = 2` or SELECT-only grants, not
     /// `readonly = 1`. Falls back to `user` and `password_env` when unset. `tidx up`
-    /// and `tidx sync` keep using `user`, which view management needs.
+    /// and `tidx sync` keep using `user`, which view management needs, but
+    /// `tidx up` also writes this user into the tiered-storage user mapping of
+    /// the role named in `postgres.api_url`, so it needs `api_password_env` too.
+    /// The user must exist on the `fdw_url` host.
     #[serde(default)]
     pub api_user: Option<String>,
 

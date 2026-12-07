@@ -451,26 +451,40 @@ fn spawn_sync_engine(
                                     );
                                     // The API role's mapping carries the API
                                     // ClickHouse user (read-only in production),
-                                    // not the writer.
-                                    let api = chain.api_pg_role().and_then(|role| {
+                                    // never the writer: without its credentials
+                                    // the role gets no mapping.
+                                    let api = chain.api_pg_role().map(|role| {
                                         role.map(|role| {
-                                            let (user, password) = ch_config.api_credentials()?;
-                                            let api_target = db::tiered::FdwTarget::new(
-                                                fdw_url,
-                                                database.clone(),
-                                                user,
-                                                password,
-                                            )?;
-                                            anyhow::Ok((role, api_target))
+                                            let api_target = ch_config
+                                                .api_credentials()
+                                                .and_then(|(user, password)| {
+                                                    db::tiered::FdwTarget::new(
+                                                        fdw_url,
+                                                        database.clone(),
+                                                        user,
+                                                        password,
+                                                    )
+                                                })
+                                                .inspect_err(|e| {
+                                                    warn!(
+                                                        error = %e,
+                                                        chain = %chain.name,
+                                                        role = %role,
+                                                        "No ClickHouse credentials for the API role; \
+                                                         its tiered cold reads will fail"
+                                                    );
+                                                })
+                                                .ok();
+                                            (role, api_target)
                                         })
-                                        .transpose()
                                     });
                                     let result = match (target, api) {
                                         (Ok(target), Ok(api)) => {
                                             db::tiered::bootstrap(
                                                 throttled_pool.inner(),
                                                 &target,
-                                                api.as_ref().map(|(role, t)| (role.as_str(), t)),
+                                                api.as_ref()
+                                                    .map(|(role, t)| (role.as_str(), t.as_ref())),
                                                 chain.chain_id,
                                             )
                                             .await
