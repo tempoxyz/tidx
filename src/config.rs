@@ -300,7 +300,9 @@ pub struct ClickHouseConfig {
     /// and `tidx sync` keep using `user`, which view management needs, but
     /// `tidx up` also writes this user into the tiered-storage user mapping of
     /// the role named in `postgres.api_url`, so it needs `api_password_env` too.
-    /// The user must exist on the `fdw_url` host.
+    /// The user must exist on the `fdw_url` host. The tiered views then run with
+    /// that role's privileges: `tidx up` grants it `ch.*`; it needs SELECT on the
+    /// `public` tables and `tiered.*` views already.
     #[serde(default)]
     pub api_user: Option<String>,
 

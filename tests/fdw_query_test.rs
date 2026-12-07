@@ -222,6 +222,7 @@ async fn test_fdw_api_role_needs_its_own_user_mapping() {
         std::env::var("TIDX_TEST_FDW_URL").unwrap_or_else(|_| "http://clickhouse:8123".into());
     let target = FdwTarget::new(&fdw_url, CH_DB.to_string(), None, None).unwrap();
     let rebootstrap = bootstrap(&db.pool, &target, Some((API_ROLE, Some(&target))), CHAIN_ID).await;
+    let granted = api_role_can_select_ch(&db).await;
     let with_mapping = count_as_api_role(&db).await;
     let invoker_after_bootstrap = view_is_invoker(&db).await;
     refresh_boundary(&db.pool, CHAIN_ID).await.unwrap();
@@ -248,6 +249,7 @@ async fn test_fdw_api_role_needs_its_own_user_mapping() {
     );
     rebootstrap.expect("bootstrap with API role failed");
     assert_eq!(with_mapping.expect("API role FDW query failed"), 0);
+    assert!(granted, "bootstrap must grant the API role SELECT on ch.*");
     assert!(invoker_after_bootstrap && invoker_after_refresh);
     let err = without_credentials.expect_err("API role must not read without credentials");
     assert!(
@@ -256,6 +258,18 @@ async fn test_fdw_api_role_needs_its_own_user_mapping() {
     );
     assert!(invoker_without_credentials);
     assert!(!invoker_without_api);
+}
+
+/// Whether the API role may read `ch.logs`, from bootstrap's grants alone.
+async fn api_role_can_select_ch(db: &TestDb) -> bool {
+    let conn = db.pool.get().await.unwrap();
+    conn.query_one(
+        &format!("SELECT has_table_privilege('{API_ROLE}', 'ch.logs', 'SELECT')"),
+        &[],
+    )
+    .await
+    .unwrap()
+    .get(0)
 }
 
 /// Whether `tiered.blocks` runs with the querying role's privileges and mapping.
