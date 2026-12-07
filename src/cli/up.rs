@@ -449,12 +449,28 @@ fn spawn_sync_engine(
                                         ch_config.user.clone(),
                                         ch_password.clone(),
                                     );
-                                    let result = match (target, chain.api_pg_role()) {
-                                        (Ok(target), Ok(api_role)) => {
+                                    // The API role's mapping carries the API
+                                    // ClickHouse user (read-only in production),
+                                    // not the writer.
+                                    let api = chain.api_pg_role().and_then(|role| {
+                                        role.map(|role| {
+                                            let (user, password) = ch_config.api_credentials()?;
+                                            let api_target = db::tiered::FdwTarget::new(
+                                                fdw_url,
+                                                database.clone(),
+                                                user,
+                                                password,
+                                            )?;
+                                            anyhow::Ok((role, api_target))
+                                        })
+                                        .transpose()
+                                    });
+                                    let result = match (target, api) {
+                                        (Ok(target), Ok(api)) => {
                                             db::tiered::bootstrap(
                                                 throttled_pool.inner(),
                                                 &target,
-                                                api_role.as_deref(),
+                                                api.as_ref().map(|(role, t)| (role.as_str(), t)),
                                                 chain.chain_id,
                                             )
                                             .await

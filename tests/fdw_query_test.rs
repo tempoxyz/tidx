@@ -221,7 +221,7 @@ async fn test_fdw_api_role_needs_its_own_user_mapping() {
     let fdw_url =
         std::env::var("TIDX_TEST_FDW_URL").unwrap_or_else(|_| "http://clickhouse:8123".into());
     let target = FdwTarget::new(&fdw_url, CH_DB.to_string(), None, None).unwrap();
-    let rebootstrap = bootstrap(&db.pool, &target, Some(API_ROLE), CHAIN_ID).await;
+    let rebootstrap = bootstrap(&db.pool, &target, Some((API_ROLE, &target)), CHAIN_ID).await;
     let with_mapping = count_as_api_role(&db).await;
     teardown(&db).await;
     drop_api_role(&db).await;
