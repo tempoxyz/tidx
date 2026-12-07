@@ -253,15 +253,17 @@ impl PostgresQuery {
     pub fn new(sql: &str, signatures: &[&str], options: &QueryOptions) -> Result<Self> {
         let sql = apply_event_signature_ctes_postgres(sql, signatures)?;
 
-        // Validate query (after CTE wrapping so signature-derived table names are valid)
-        validate_query(&sql)?;
-
         // Add LIMIT if not present (AST-based detection to avoid string matching bypass)
         let sql = append_limit_if_missing(&sql, options.limit);
 
         // Convert '0x...' hex literals to '\x...' bytea literals for PostgreSQL
         // Only replace hex values (40+ chars), not short '0x' prefixes used in concat()
         let sql = crate::query::convert_hex_literals_postgres(&sql);
+
+        // Validate exactly the text PostgreSQL runs, after every rewrite (CTE
+        // wrapping, LIMIT, hex literals), so no rewrite can change what the
+        // validator saw.
+        validate_query(&sql)?;
 
         Ok(Self { sql })
     }
@@ -928,8 +930,10 @@ pub async fn execute_query_postgres_via_clickhouse(
     let limit = options.limit;
     let sql = prepare_blocking(sql, signatures, move |sql, signatures| {
         let sql = apply_event_signature_ctes_tiered(sql, signatures)?;
+        // Validate the text that runs, after the LIMIT rewrite.
+        let sql = append_limit_if_missing(&sql, limit);
         validate_query(&sql)?;
-        Ok(append_limit_if_missing(&sql, limit))
+        Ok(sql)
     })
     .await?;
 
@@ -1965,6 +1969,21 @@ mod tests {
         let options = QueryOptions::default();
         assert_eq!(options.timeout_ms, 5000);
         assert_eq!(options.limit, 10000);
+    }
+
+    #[test]
+    fn test_postgres_query_validates_the_rewritten_sql() {
+        let options = QueryOptions::default();
+        let hash = format!("'0x{}'", "ab".repeat(32));
+        let query = PostgresQuery::new(
+            &format!("SELECT num FROM blocks WHERE hash = {hash}"),
+            &[],
+            &options,
+        )
+        .unwrap();
+        assert!(query.sql().contains("'\\xabab"), "{}", query.sql());
+        assert!(query.sql().ends_with("\nLIMIT 10000"), "{}", query.sql());
+        assert!(PostgresQuery::new("SELECT num FROM blocks -- c", &[], &options).is_err());
     }
 
     #[test]
