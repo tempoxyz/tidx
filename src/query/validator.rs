@@ -199,6 +199,8 @@ fn reject_postgres_lexer_mismatch_tokens(sql: &str, tokens: &[TokenWithSpan]) ->
             | Token::AtArrow
             | Token::ArrowAt
             | Token::Overlap
+            | Token::HashArrow
+            | Token::HashLongArrow
             | Token::EOF => {}
             other => return Err(anyhow!("SQL token '{other}' is not allowed")),
         }
@@ -247,6 +249,8 @@ fn is_postgres_operator_token(token: &Token) -> bool {
             | Token::AtArrow
             | Token::ArrowAt
             | Token::Overlap
+            | Token::HashArrow
+            | Token::HashLongArrow
     )
 }
 
@@ -2814,6 +2818,7 @@ mod tests {
             "SELECT num FROM blocks WHERE miner !~* 'd' AND miner ~~ 'e' AND miner !~~ 'f'",
             "SELECT num FROM blocks WHERE '{1}'::int[] @> '{1}' AND '{1}'::int[] <@ '{1}'",
             "SELECT num FROM blocks WHERE '{1}'::int[] && '{1}'",
+            "SELECT '{\"a\":[1]}'::jsonb #> '{a,0}', '{\"a\":[1]}'::jsonb #>> '{a,0}' FROM blocks",
             "SELECT num FROM blocks WHERE num>-1 AND num<=-1 AND num=-1",
             "SELECT num & -1 FROM blocks",
         ] {
@@ -2829,6 +2834,7 @@ mod tests {
             "SELECT num |-1 FROM blocks",
             "SELECT num %-1 FROM blocks",
             "SELECT num FROM blocks WHERE miner ~-'a'",
+            "SELECT '{}'::jsonb #>-'{a}' FROM blocks",
         ] {
             assert!(validate_query(sql).is_err(), "{sql}");
             assert!(reject_postgres_lexer_mismatches(sql).is_err(), "{sql}");
