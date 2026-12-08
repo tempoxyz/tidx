@@ -1165,18 +1165,20 @@ async fn with_request_deadline<T>(
     REQUEST_DEADLINE.scope(deadline, Box::pin(fut)).await
 }
 
-/// Run a split's hot arm with its pool waits ending
-/// `TIERED_COLD_MIN_TIMEOUT_MS` before the request's shared deadline, so a
-/// busy pool still leaves the archive fallback time to run.
+/// Run a split's hot arm with its pool waits ending before the request's
+/// shared deadline, so a busy pool still leaves the archive fallback time to
+/// run. The reserve is `TIERED_COLD_MIN_TIMEOUT_MS`, or half the time left
+/// when that is shorter, so short request budgets still give the hot arm a
+/// chance to run.
 async fn reserve_for_degrade<T>(fut: impl std::future::Future<Output = T>) -> T {
-    let reserve = std::time::Duration::from_millis(TIERED_COLD_MIN_TIMEOUT_MS);
     match REQUEST_DEADLINE.try_with(|deadline| *deadline) {
         Ok(deadline) => {
-            let hot_deadline = deadline
-                .checked_sub(reserve)
-                .unwrap_or(deadline)
-                .max(tokio::time::Instant::now().min(deadline));
-            REQUEST_DEADLINE.scope(hot_deadline, Box::pin(fut)).await
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let reserve =
+                std::time::Duration::from_millis(TIERED_COLD_MIN_TIMEOUT_MS).min(remaining / 2);
+            REQUEST_DEADLINE
+                .scope(deadline - reserve, Box::pin(fut))
+                .await
         }
         Err(_) => fut.await,
     }
@@ -1833,6 +1835,32 @@ mod tests {
             remaining,
             std::time::Duration::from_millis(TIERED_COLD_MIN_TIMEOUT_MS)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hot_arm_keeps_half_of_a_short_request_budget() {
+        let options = QueryOptions {
+            timeout_ms: 200,
+            ..QueryOptions::default()
+        };
+        let (ran, remaining) = with_request_deadline(&options, async {
+            let ran = reserve_for_degrade(within_query_timeout(&options, async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                Ok(())
+            }))
+            .await;
+            let waited = reserve_for_degrade(within_query_timeout(&options, async {
+                std::future::pending::<Result<()>>().await
+            }))
+            .await;
+            assert!(waited.is_err());
+            let remaining = REQUEST_DEADLINE
+                .with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
+            (ran, remaining)
+        })
+        .await;
+        assert!(ran.is_ok());
+        assert_eq!(remaining, std::time::Duration::from_millis(75));
     }
 
     #[tokio::test(start_paused = true)]
