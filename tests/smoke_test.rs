@@ -21,6 +21,7 @@ async fn test_sync_single_block() {
     tempo.wait_for_ready().await.expect("Tempo node not ready");
 
     let db = TestDb::empty().await;
+    db.truncate_all().await;
 
     // Wait for block 5
     let target_block = 5u64;
