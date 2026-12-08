@@ -121,8 +121,9 @@ pub async fn drop_partition(pool: &Pool, table: &str, name: &str) -> Result<()> 
 ///
 /// A table the prune round would have dropped (its whole week is before
 /// `cutoff` and every block in it is at or below `pruned_below`, so already
-/// archived) is dropped, as is one whose week already lost a sibling table
-/// (the week is incomplete, and hydration refills it once it reads as a gap).
+/// archived) is dropped. So is any `blocks` leftover, and any other leftover
+/// whose week already lost a table: gap detection reads blocks only, so a
+/// missing blocks partition is what makes hydration refill the whole week.
 /// Any other leftover still holds rows retention must keep, and its name
 /// blocks the week's partition from being recreated, so it is attached back to
 /// its parent with the week's bounds. A table that fails
@@ -174,11 +175,8 @@ pub async fn drop_detached_partitions(
                 .await?
                 .try_get(0)?;
             let archived = max.is_none_or(|max| max >= 0 && max as u64 <= pruned_below);
-            // Re-attaching is only sound while the whole week is still there:
-            // the prune round drops blocks last, so a blocks leftover whose
-            // txs/logs/receipts are gone would bring back a week of blocks
-            // without their rows, which gap detection (blocks only) never
-            // repairs. Dropping it instead leaves a gap that hydration refills.
+            // A txs/logs/receipts leftover is only re-attached while every
+            // table of its week is still there.
             let siblings: Vec<String> = PARTITIONED_TABLES
                 .iter()
                 .map(|t| partition_name(t, week))
@@ -194,7 +192,11 @@ pub async fn drop_detached_partitions(
                 .await?
                 .try_get(0)?;
             let whole_week = present == siblings.len() as i64;
-            if (week_start(week + 1) <= cutoff && archived) || !whole_week {
+            // A blocks leftover is never re-attached: sibling tables existing
+            // doesn't mean they hold the week (a hydration attempt can recreate
+            // them empty), and gap detection reads blocks only. Dropping it
+            // leaves a gap that hydration refills across all four tables.
+            if table == "blocks" || (week_start(week + 1) <= cutoff && archived) || !whole_week {
                 conn.execute(&format!("DROP TABLE IF EXISTS public.\"{name}\""), &[])
                     .await?;
                 return Ok::<_, anyhow::Error>(true);
