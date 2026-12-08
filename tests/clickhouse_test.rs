@@ -928,6 +928,72 @@ async fn test_role_granted_cte() {
     assert_eq!(data.unwrap().len(), 1);
 }
 
+/// A static fixed array takes N inline words in the data section, so later
+/// params are read from after the whole array.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_static_fixed_array_cte_offsets_later_params() {
+    let ch =
+        TestClickHouse::new("tidx_test_fixed_array").expect("Failed to create ClickHouse client");
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse not available");
+        return;
+    }
+    ch.reset_database().await.expect("Failed to reset database");
+    ch.create_mock_logs_table()
+        .await
+        .expect("Failed to create logs table");
+
+    let signature = "Batch(uint256[2] items, uint256 amount, address who)";
+    let selector = format!(
+        "0x{}",
+        EventSignature::parse(signature).unwrap().topic0_hex()
+    );
+    let zero = format!("0x{}", "00".repeat(32));
+    let word = |n: u8| format!("{}{n:02x}", "00".repeat(31));
+    let data = format!(
+        "0x{}{}{}{}{}",
+        word(1),
+        word(2),
+        word(3),
+        "00".repeat(12),
+        "42".repeat(20)
+    );
+    ch.insert_mock_log(
+        1,
+        0,
+        0,
+        &zero,
+        "0x1111111111111111111111111111111111111111",
+        &selector,
+        &zero,
+        &zero,
+        &zero,
+        &data,
+    )
+    .await
+    .expect("Failed to insert log");
+
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: ch.url.clone(),
+            database: Some(ch.database.clone()),
+            ..Default::default()
+        },
+        4217,
+    )
+    .expect("Failed to create engine");
+    let result = engine
+        .query_user("SELECT amount, who FROM Batch", &[signature], 5_000, 100)
+        .await
+        .expect("fixed array query");
+    assert_eq!(
+        serde_json::json!(result.rows),
+        serde_json::json!([["3", format!("0x{}", "42".repeat(20))]])
+    );
+}
+
 #[tokio::test]
 #[serial(clickhouse)]
 async fn test_fixed_bytes_cte_returns_declared_width() {
