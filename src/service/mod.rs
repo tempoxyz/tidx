@@ -492,7 +492,7 @@ pub async fn execute_query_tiered(
     {
         Some(result) => Ok(result),
         None => {
-            let hot = crate::query::hot_window_confinement(sql, boundary, boundary_ts);
+            let hot = crate::query::hot_window_confinement(sql, boundary, boundary_ts, signatures);
             let hot_on_pg = match &hot {
                 Some(hw) => clickhouse.is_none() || !hot_query_prefers_clickhouse(hw, tip),
                 None => false,
