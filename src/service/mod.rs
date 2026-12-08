@@ -678,21 +678,30 @@ async fn try_execute_tiered_split(
             timeout_ms,
             limit: options.limit,
         };
-        let (cold, hot) = tokio::join!(
-            ch.query_user_with_settings(
-                &cold_sql,
-                signatures,
-                timeout_ms,
-                eff_limit.max(1),
-                CH_QUERY_SETTINGS,
-            ),
-            reserve_for_degrade(execute_query_postgres(
-                pool,
-                &hot_sql,
-                signatures,
-                &hot_options
-            )),
+        let cold_query = ch.query_user_with_settings(
+            &cold_sql,
+            signatures,
+            timeout_ms,
+            eff_limit.max(1),
+            CH_QUERY_SETTINGS,
         );
+        let hot_query = reserve_for_degrade(execute_query_postgres(
+            pool,
+            &hot_sql,
+            signatures,
+            &hot_options,
+        ));
+        let (mut cold_query, mut hot_query) = (Box::pin(cold_query), Box::pin(hot_query));
+        // Handle the hot arm as soon as it settles, so a hot failure degrades
+        // to the archive at once instead of first waiting out the cold arm.
+        let cold_done = tokio::select! {
+            hot = &mut hot_query => Err(hot),
+            cold = &mut cold_query => Ok(cold),
+        };
+        let (cold, hot) = match cold_done {
+            Ok(cold) => (Some(cold), hot_query.await),
+            Err(hot) => (None, hot),
+        };
         let hot = match hot {
             Ok(hot) => hot,
             Err(e) if is_retryable_hot_postgres_failure(&e) => {
@@ -709,6 +718,10 @@ async fn try_execute_tiered_split(
                 .map(Some);
             }
             Err(e) => return Err(e),
+        };
+        let cold = match cold {
+            Some(cold) => cold,
+            None => cold_query.await,
         };
         let mut cold_raw = cold?;
         normalize_cold_result(&mut cold_raw, &plan.selector_null_cols);
