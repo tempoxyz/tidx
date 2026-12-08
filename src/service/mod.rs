@@ -1160,13 +1160,19 @@ async fn within_query_timeout<T>(
     let deadline = REQUEST_DEADLINE
         .try_with(|shared| (*shared).min(own))
         .unwrap_or(own);
+    let timed_out = || {
+        Err(anyhow::Error::new(PostgresQueryFailure::Unavailable {
+            message: "Query timeout".to_string(),
+        }))
+    };
+    // Already past the deadline: don't start the step at all, so a pool
+    // checkout never takes a connection only to drop it mid-recycle.
+    if deadline <= tokio::time::Instant::now() {
+        return timed_out();
+    }
     tokio::time::timeout_at(deadline, step)
         .await
-        .unwrap_or_else(|_| {
-            Err(anyhow::Error::new(PostgresQueryFailure::Unavailable {
-                message: "Query timeout".to_string(),
-            }))
-        })
+        .unwrap_or_else(|_| timed_out())
 }
 
 /// Run prepared SQL on PostgreSQL and stream the result rows into a
@@ -1741,6 +1747,26 @@ mod tests {
     use crate::query::EventSignature;
     use insta::assert_snapshot;
     use serde_json::{Value as J, json};
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_request_deadline_skips_the_step() {
+        let options = QueryOptions {
+            timeout_ms: 1_000,
+            ..QueryOptions::default()
+        };
+        let polled = std::sync::atomic::AtomicBool::new(false);
+        let result = with_request_deadline(&options, async {
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+            within_query_timeout(&options, async {
+                polled.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(!polled.load(std::sync::atomic::Ordering::SeqCst));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn prepare_drain_deadline_also_bounds_unanswered_cancellation() {

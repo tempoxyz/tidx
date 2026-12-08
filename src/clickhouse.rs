@@ -157,6 +157,12 @@ impl ClickHouseEngine {
         self.execute_prepared_query(&sql, None).await
     }
 
+    /// Execute SQL exactly as given, without timestamp-literal conversion or
+    /// event CTEs: for statements wrapping a body that is already prepared.
+    pub async fn execute_prepared(&self, sql: &str) -> Result<QueryResult> {
+        self.execute_prepared_query(sql, None).await
+    }
+
     /// Execute a public user query after applying signature rewrites, SQL
     /// validation, caller-provided timeout limits, and the per-query memory
     /// cap.

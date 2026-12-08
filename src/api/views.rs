@@ -11,8 +11,27 @@ use std::net::{IpAddr, SocketAddr};
 use super::{ADMIN_MUTATION_HEADER, ApiError, AppState};
 use crate::clickhouse::QueryResult;
 use crate::query::{
-    EventSignature, apply_event_signature_ctes_clickhouse, validate_clickhouse_query,
+    EventSignature, apply_event_signature_ctes_clickhouse, convert_timestamp_literals_clickhouse,
+    validate_clickhouse_query,
 };
+
+/// Prepare a view's SELECT body once, the way a ClickHouse query is prepared
+/// (timestamp literals, then event CTEs), so the table, the materialized view
+/// and the backfill all run the same body rather than each wrapper being
+/// converted on its own.
+fn prepare_view_sql(sql: &str, signature: Option<&str>) -> Result<String, ApiError> {
+    let signatures: Vec<&str> = signature.into_iter().collect();
+    let sql = convert_timestamp_literals_clickhouse(sql, &signatures);
+    let sql = if signatures.is_empty() {
+        sql
+    } else {
+        apply_event_signature_ctes_clickhouse(&sql, &signatures)
+            .map_err(|e| ApiError::BadRequest(format!("Invalid view SQL: {e}")))?
+    };
+    validate_clickhouse_query(&sql)
+        .map_err(|e| ApiError::BadRequest(format!("Unsafe view SQL: {e}")))?;
+    Ok(sql)
+}
 
 fn require_admin_mutation(
     headers: &HeaderMap,
@@ -305,15 +324,12 @@ pub async fn create_view(
     let order_by = req.order_by.join(", ");
 
     // If signature provided, generate event CTEs and merge them with any user CTEs.
-    let sql = if signature.is_some() {
-        let sig = req.signature.as_deref().expect("signature parsed above");
-        apply_event_signature_ctes_clickhouse(&req.sql, &[sig])
-            .map_err(|e| ApiError::BadRequest(format!("Invalid view SQL: {e}")))?
-    } else {
-        req.sql.clone()
-    };
-    validate_clickhouse_query(&sql)
-        .map_err(|e| ApiError::BadRequest(format!("Unsafe view SQL: {e}")))?;
+    let sql = prepare_view_sql(
+        &req.sql,
+        signature
+            .is_some()
+            .then(|| req.signature.as_deref().expect("signature parsed above")),
+    )?;
 
     // 1. Ensure database exists
     let create_db = format!("CREATE DATABASE IF NOT EXISTS {}", database);
@@ -328,7 +344,7 @@ pub async fn create_view(
         database, table_name, req.engine, order_by, sql
     );
     clickhouse
-        .query(&create_table, &[])
+        .execute_prepared(&create_table)
         .await
         .map_err(|e| ApiError::QueryError(format!("Failed to create table: {}", e)))?;
 
@@ -338,14 +354,14 @@ pub async fn create_view(
         database, mv_name, database, table_name, sql
     );
     clickhouse
-        .query(&create_mv, &[])
+        .execute_prepared(&create_mv)
         .await
         .map_err(|e| ApiError::QueryError(format!("Failed to create materialized view: {}", e)))?;
 
     // 4. Backfill existing data
     let backfill = format!("INSERT INTO {}.{} {}", database, table_name, sql);
     clickhouse
-        .query(&backfill, &[])
+        .execute_prepared(&backfill)
         .await
         .map_err(|e| ApiError::QueryError(format!("Failed to backfill: {}", e)))?;
 
@@ -517,6 +533,17 @@ mod tests {
     use std::net::IpAddr;
     use std::sync::{Arc, RwLock as StdRwLock};
     use tokio::sync::{RwLock, Semaphore};
+
+    #[test]
+    fn view_sql_is_prepared_once_for_every_wrapper() {
+        let body = "SELECT '2026-07-09T03:30:42+00:00' AS label, count() AS n FROM blocks WHERE timestamp > '2026-07-09T03:30:42+00:00'";
+        let sql = prepare_view_sql(body, None).unwrap();
+        assert_eq!(
+            sql,
+            "SELECT '2026-07-09T03:30:42+00:00' AS label, count() AS n FROM blocks WHERE timestamp > '2026-07-09 03:30:42'"
+        );
+        assert!(prepare_view_sql(&format!("{body}{}", " ".repeat(70_000)), None).is_err());
+    }
 
     #[test]
     fn test_valid_view_name() {
