@@ -39,6 +39,9 @@ use super::Pool;
 
 /// FDW server name (one ClickHouse archive per chain database).
 const SERVER: &str = "tidx_clickhouse";
+/// Comment bootstrap sets on the server when the views use security_invoker,
+/// so refresh keeps that mode.
+const INVOKER_MARKER: &str = "tidx: security_invoker views";
 
 /// How a hot (PostgreSQL-native) column is normalized to the cold
 /// (ClickHouse text) representation exposed by the tiered views.
@@ -488,6 +491,7 @@ fn bootstrap_ddl(target: &FdwTarget, api: Option<(&str, Option<&FdwTarget>)>) ->
             .collect::<Vec<_>>()
             .join(", ");
         ddl.push(format!("GRANT SELECT ON {tables} TO {role}"));
+        ddl.push(format!("COMMENT ON SERVER {SERVER} IS '{INVOKER_MARKER}'"));
     }
     ddl
 }
@@ -516,21 +520,18 @@ async fn refresh(pool: &Pool, chain_id: u64) -> Result<i64> {
     let mut conn = pool.get().await?;
     let tx = conn.transaction().await?;
     // Read the mode under the lock so a concurrent bootstrap can't change it
-    // between the read and the rewrite. A separate role's mapping on the
-    // server also means invoker mode, so views rewritten without the option
-    // (e.g. by an older tidx) are restored on the next refresh.
+    // between the read and the rewrite. It comes from the server's marker,
+    // not the views, so views rewritten without the option (e.g. by an older
+    // tidx) are restored; an older bootstrap recreates the server unmarked.
     tx.batch_execute(DDL_LOCK).await?;
-    let invoker: bool = tx
-        .query_one(
-            "SELECT coalesce((SELECT 'security_invoker=true' = ANY(c.reloptions) \
-             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = 'tiered' AND c.relname = $1::text), false) \
-             OR EXISTS (SELECT 1 FROM pg_user_mappings \
-             WHERE srvname = $2::text AND usename NOT IN (current_user::text, 'public'))",
-            &[&TABLES[0].name, &SERVER],
+    let invoker = tx
+        .query_opt(
+            "SELECT coalesce(obj_description(oid, 'pg_foreign_server') = $1::text, false) \
+             FROM pg_foreign_server WHERE srvname = $2::text",
+            &[&INVOKER_MARKER, &SERVER],
         )
         .await?
-        .get(0);
+        .is_some_and(|row| row.get(0));
     tx.batch_execute(&refresh_ddl(boundary, boundary_ts, invoker).join(";\n"))
         .await?;
     tx.commit().await?;

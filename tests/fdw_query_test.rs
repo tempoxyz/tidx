@@ -228,7 +228,7 @@ async fn test_fdw_api_role_needs_its_own_user_mapping() {
     refresh_boundary(&db.pool, CHAIN_ID).await.unwrap();
     let invoker_after_refresh = view_is_invoker(&db).await;
     // A view rewritten without the option (as an older tidx does) is restored
-    // on refresh while the API role's mapping exists.
+    // on refresh.
     db.pool
         .get()
         .await
@@ -247,6 +247,21 @@ async fn test_fdw_api_role_needs_its_own_user_mapping() {
         .unwrap();
     let without_credentials = count_as_api_role(&db).await;
     let invoker_without_credentials = view_is_invoker(&db).await;
+    // An older tidx's bootstrap leaves an API-role mapping but an unmarked
+    // server: refresh keeps owner mode.
+    bootstrap(&db.pool, &target, None, CHAIN_ID).await.unwrap();
+    db.pool
+        .get()
+        .await
+        .unwrap()
+        .batch_execute(&format!(
+            "CREATE USER MAPPING FOR {API_ROLE} SERVER tidx_clickhouse \
+             OPTIONS (user 'default', password '')"
+        ))
+        .await
+        .unwrap();
+    refresh_boundary(&db.pool, CHAIN_ID).await.unwrap();
+    let invoker_legacy_mapping = view_is_invoker(&db).await;
 
     // No separate API role: views keep the owner's mapping.
     bootstrap(&db.pool, &target, None, CHAIN_ID).await.unwrap();
@@ -270,6 +285,7 @@ async fn test_fdw_api_role_needs_its_own_user_mapping() {
         "unexpected error: {err:?}"
     );
     assert!(invoker_without_credentials);
+    assert!(!invoker_legacy_mapping);
     assert!(!invoker_without_api);
 }
 
