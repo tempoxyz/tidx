@@ -1875,10 +1875,7 @@ async fn test_query_rejects_postgres_lexer_mismatches() {
     )
     .await
     .unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "Carriage return inside a '--' comment is not allowed"
-    );
+    assert_eq!(err.to_string(), "SQL comments are not allowed");
 
     // PostgreSQL has no raw strings: it reads `r` as a column and the quotes
     // as identifiers, so the call runs.
@@ -1891,17 +1888,13 @@ async fn test_query_rejects_postgres_lexer_mismatches() {
     )
     .await
     .unwrap_err();
-    assert_eq!(err.to_string(), "Raw string literals are not allowed");
+    assert!(err.to_string().ends_with("is not allowed"), "{err}");
 
-    // A `\r\n` line ending ends the comment in both lexers.
-    let result = execute_query_postgres(
-        &db.pool,
-        "SELECT count(*) AS n -- all blocks\r\nFROM blocks",
-        &[],
-        &opts,
-    )
-    .await
-    .expect("CRLF comment query failed");
+    // `\r\n` line endings outside comments are fine.
+    let result =
+        execute_query_postgres(&db.pool, "SELECT count(*) AS n\r\nFROM blocks", &[], &opts)
+            .await
+            .expect("CRLF query failed");
     assert_eq!(result.columns, ["n"]);
     assert_eq!(result.row_count, 1);
 }

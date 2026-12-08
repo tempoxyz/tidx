@@ -100,89 +100,220 @@ fn parse_single_statement_from_tokens(
 /// callers that run a PostgreSQL query without [validate_query], e.g. on
 /// ClickHouse. See [reject_postgres_lexer_mismatch_tokens].
 pub(crate) fn reject_postgres_lexer_mismatches(sql: &str) -> Result<()> {
-    let may_mismatch = sql.contains(['\r', '@', '#', '`', '$', '?'])
-        || !sql.is_ascii()
-        || sql.as_bytes().windows(2).any(|pair| {
-            matches!(
-                pair,
-                [b'r' | b'R', b'\'' | b'"'] | [b'b' | b'B', b'"'] | [b'e' | b'E', b'\'']
-            )
-        });
-    if !may_mismatch {
-        return Ok(());
-    }
     reject_postgres_lexer_mismatch_tokens(sql, &tokenize(&GenericDialect {}, sql)?)
 }
 
-/// Rejects tokens that [GenericDialect] reads differently from PostgreSQL.
+/// Accepts only tokens that [GenericDialect] and PostgreSQL lex the same way.
 ///
-/// The validator checks the tokens it reads, while PostgreSQL runs the raw
-/// text, so text that one side reads as a comment or literal and the other as
-/// code would run unvalidated:
+/// The validator checks the tokens it reads, while PostgreSQL runs the text
+/// itself, so any token the two lexers split differently (a comment that ends
+/// earlier on one side, a literal prefix one side doesn't have, a character
+/// one side reads as whitespace and the other as part of a name) would run
+/// unvalidated. Rather than listing known mismatches, this accepts only:
 ///
-/// - PostgreSQL ends a `--` comment at `\r` as well as `\n`, the validator only
-///   at `\n`. A `\r\n` line ending is accepted: both end the comment there.
-/// - PostgreSQL has no raw strings (`r'...'`, `r"""..."""`) or double-quoted
-///   byte strings (`b"..."`). It reads the prefix as a name and the quotes as
-///   identifiers or strings, which can end inside the validator's literal.
-/// - PostgreSQL does not allow `@` or `#` in unquoted identifiers, backtick
-///   identifier quotes, non-numeric parameter placeholders, non-ASCII whitespace,
-///   or dollar-quote tags that do not start with an ASCII letter or underscore.
+/// - unquoted ASCII names (`[A-Za-z_][A-Za-z0-9_$]*`) and double-quoted names,
+/// - plain decimal numbers, `'...'` strings, and `B'...'` / `X'...'` bit
+///   strings whose contents are bits or hex digits,
+/// - `$n` placeholders (bound by the live query path),
+/// - space, tab and newline, and common operators and punctuation.
+///
+/// Everything else is rejected, including every comment, `E'...'`, `U&'...'`,
+/// `N'...'`, dollar-quoted, raw and byte strings, and token kinds a future
+/// sqlparser adds. Non-ASCII and control characters other than tab, `\r` and
+/// `\n` may appear only inside a quoted string or name.
 fn reject_postgres_lexer_mismatch_tokens(sql: &str, tokens: &[TokenWithSpan]) -> Result<()> {
-    reject_non_ascii_whitespace_tokens(sql, tokens)?;
-
-    // PostgreSQL carries escape mode into a following quoted segment. The
-    // generic tokenizer treats that segment as an ordinary string instead.
-    let mut after_escape_string = false;
+    // Characters that only a quoted string or name may hold.
+    fn unusual(c: char) -> bool {
+        !c.is_ascii() || (c.is_ascii_control() && !matches!(c, '\t' | '\n' | '\r'))
+    }
+    let mut quoted_unusual = 0usize;
+    let mut previous_operator: Option<String> = None;
+    let mut cursor = SourceCursor::new(sql);
     for token in tokens {
-        match &token.token {
-            Token::Whitespace(Whitespace::SingleLineComment { comment, .. })
-                if comment
-                    .strip_suffix("\r\n")
-                    .unwrap_or(comment)
-                    .contains('\r') =>
-            {
-                return Err(anyhow!(
-                    "Carriage return inside a '--' comment is not allowed"
-                ));
-            }
-            Token::SingleQuotedRawStringLiteral(_)
-            | Token::DoubleQuotedRawStringLiteral(_)
-            | Token::TripleSingleQuotedRawStringLiteral(_)
-            | Token::TripleDoubleQuotedRawStringLiteral(_) => {
-                return Err(anyhow!("Raw string literals are not allowed"));
-            }
-            Token::DoubleQuotedByteStringLiteral(_) => {
-                return Err(anyhow!("Double-quoted byte strings are not allowed"));
-            }
-            Token::Word(word) if word.quote_style.is_none() && word.value.contains(['@', '#']) => {
-                return Err(anyhow!("Unquoted identifiers cannot contain '@' or '#'"));
-            }
-            Token::Word(word) if word.quote_style.is_some_and(|q| q != '"') => {
-                return Err(anyhow!("Only double-quoted identifiers are allowed"));
-            }
-            Token::Placeholder(placeholder) if !is_postgres_positional_param(placeholder) => {
-                return Err(anyhow!("Unsupported placeholder '{placeholder}'"));
-            }
-            Token::DollarQuotedString(dq)
-                if dq
-                    .tag
-                    .as_deref()
-                    .is_some_and(|tag| !is_valid_pg_dollar_tag(tag)) =>
-            {
-                return Err(anyhow!("Invalid dollar-quoted string tag"));
-            }
-            Token::Whitespace(_) => continue,
-            Token::SingleQuotedString(_) | Token::TripleSingleQuotedString(_)
-                if after_escape_string =>
-            {
-                return Err(anyhow!("Use one literal for a PostgreSQL escape string"));
-            }
-            _ => {}
+        // PostgreSQL reads a run of operator characters as one operator when
+        // it holds any of ~ ! @ # % ^ & | ` ?, where sqlparser may split it
+        // (`&-` is one PostgreSQL operator, two sqlparser tokens).
+        // sqlparser formats `!=` as `<>`, so read how the query spells it.
+        let operator = is_postgres_operator_token(&token.token).then(|| match token.token {
+            Token::Neq if cursor.starts_with_at(&token.span.start, '!') => "!=".to_owned(),
+            _ => token.token.to_string(),
+        });
+        if let (Some(prev), Some(op)) = (&previous_operator, &operator)
+            && format!("{prev}{op}").contains(['~', '!', '@', '#', '%', '^', '&', '|', '`', '?'])
+        {
+            return Err(anyhow!(
+                "Separate the operators '{prev}' and '{op}' with a space"
+            ));
         }
-        after_escape_string = matches!(&token.token, Token::EscapedStringLiteral(_));
+        previous_operator = operator;
+        match &token.token {
+            Token::Word(word) => match word.quote_style {
+                None if is_plain_postgres_name(&word.value) => {}
+                Some('"') => quoted_unusual += word.value.chars().filter(|&c| unusual(c)).count(),
+                _ => return Err(anyhow!("Name '{word}' is not allowed")),
+            },
+            Token::Number(n, false) if is_plain_postgres_number(n) => {}
+            Token::SingleQuotedString(s) => {
+                quoted_unusual += s.chars().filter(|&c| unusual(c)).count();
+            }
+            Token::SingleQuotedByteStringLiteral(bits)
+                if bits.chars().all(|c| matches!(c, '0' | '1')) => {}
+            Token::HexStringLiteral(hex) if hex.chars().all(|c| c.is_ascii_hexdigit()) => {}
+            Token::Placeholder(p) if is_postgres_positional_param(p) => {}
+            Token::Whitespace(Whitespace::Space | Whitespace::Tab | Whitespace::Newline) => {}
+            Token::Whitespace(
+                Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_),
+            ) => {
+                return Err(anyhow!("SQL comments are not allowed"));
+            }
+            Token::Comma
+            | Token::Eq
+            | Token::Neq
+            | Token::Lt
+            | Token::Gt
+            | Token::LtEq
+            | Token::GtEq
+            | Token::Plus
+            | Token::Minus
+            | Token::Mul
+            | Token::Div
+            | Token::Mod
+            | Token::StringConcat
+            | Token::LParen
+            | Token::RParen
+            | Token::Period
+            | Token::Colon
+            | Token::DoubleColon
+            | Token::SemiColon
+            | Token::LBracket
+            | Token::RBracket
+            | Token::Arrow
+            | Token::LongArrow
+            | Token::RArrow
+            | Token::Ampersand
+            | Token::Pipe
+            | Token::Caret
+            | Token::ShiftLeft
+            | Token::ShiftRight
+            | Token::Tilde
+            | Token::TildeAsterisk
+            | Token::ExclamationMarkTilde
+            | Token::ExclamationMarkTildeAsterisk
+            | Token::DoubleTilde
+            | Token::ExclamationMarkDoubleTilde
+            | Token::AtArrow
+            | Token::ArrowAt
+            | Token::Overlap
+            | Token::HashArrow
+            | Token::HashLongArrow
+            | Token::EOF => {}
+            other => return Err(anyhow!("SQL token '{other}' is not allowed")),
+        }
+    }
+    // Every such character must sit inside a quoted string or name. Spaces
+    // such as U+00A0 are whitespace to sqlparser but part of a name to
+    // PostgreSQL, and leave no trace in the whitespace tokens.
+    if sql.chars().filter(|&c| unusual(c)).count() != quoted_unusual {
+        return Err(anyhow!(
+            "Non-ASCII and control characters are only allowed inside quoted strings and names"
+        ));
     }
     Ok(())
+}
+
+/// Finds the source position of token locations, which arrive in order, in one
+/// forward pass over the query.
+struct SourceCursor<'a> {
+    sql: &'a str,
+    offset: usize,
+    line: u64,
+    column: u64,
+}
+
+impl<'a> SourceCursor<'a> {
+    fn new(sql: &'a str) -> Self {
+        Self {
+            sql,
+            offset: 0,
+            line: 1,
+            column: 1,
+        }
+    }
+
+    /// Whether the query has `c` at `location` (1-based line and character
+    /// column). Locations must not go backwards between calls.
+    fn starts_with_at(&mut self, location: &sqlparser::tokenizer::Location, c: char) -> bool {
+        while (self.line, self.column) < (location.line, location.column) {
+            let Some(next) = self.sql[self.offset..].chars().next() else {
+                return false;
+            };
+            self.offset += next.len_utf8();
+            if next == '\n' {
+                self.line += 1;
+                self.column = 1;
+            } else {
+                self.column += 1;
+            }
+        }
+        (self.line, self.column) == (location.line, location.column)
+            && self.sql[self.offset..].starts_with(c)
+    }
+}
+
+/// Allowed tokens that PostgreSQL lexes as (part of) an operator.
+fn is_postgres_operator_token(token: &Token) -> bool {
+    matches!(
+        token,
+        Token::Eq
+            | Token::Neq
+            | Token::Lt
+            | Token::Gt
+            | Token::LtEq
+            | Token::GtEq
+            | Token::Plus
+            | Token::Minus
+            | Token::Mul
+            | Token::Div
+            | Token::Mod
+            | Token::StringConcat
+            | Token::Arrow
+            | Token::LongArrow
+            | Token::RArrow
+            | Token::Ampersand
+            | Token::Pipe
+            | Token::Caret
+            | Token::ShiftLeft
+            | Token::ShiftRight
+            | Token::Tilde
+            | Token::TildeAsterisk
+            | Token::ExclamationMarkTilde
+            | Token::ExclamationMarkTildeAsterisk
+            | Token::DoubleTilde
+            | Token::ExclamationMarkDoubleTilde
+            | Token::AtArrow
+            | Token::ArrowAt
+            | Token::Overlap
+            | Token::HashArrow
+            | Token::HashLongArrow
+    )
+}
+
+/// An unquoted name PostgreSQL reads as the same one name sqlparser does:
+/// sqlparser also accepts `#`, `@` and non-ASCII letters in names, which
+/// PostgreSQL reads as operators or as part of a longer name.
+fn is_plain_postgres_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+/// A decimal number PostgreSQL reads as the same single number.
+fn is_plain_postgres_number(n: &str) -> bool {
+    !n.is_empty()
+        && n.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
 }
 
 /// Returns true only for PostgreSQL numeric positional parameters (`$1`, `$2`, ...).
@@ -193,54 +324,6 @@ fn is_postgres_positional_param(placeholder: &str) -> bool {
     placeholder.strip_prefix('$').is_some_and(|digits| {
         !digits.is_empty() && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit())
     })
-}
-
-/// Returns true when `tag` is a valid ASCII PostgreSQL dollar-quote tag.
-fn is_valid_pg_dollar_tag(tag: &str) -> bool {
-    let mut bytes = tag.bytes();
-    let Some(first) = bytes.next() else {
-        return true;
-    };
-    (first.is_ascii_alphabetic() || first == b'_')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-/// Rejects non-ASCII whitespace and stray non-ASCII characters outside literals
-/// and comments. PostgreSQL treats only ASCII whitespace as separators, while
-/// sqlparser splits on any Unicode whitespace character.
-fn reject_non_ascii_whitespace_tokens(sql: &str, tokens: &[TokenWithSpan]) -> Result<()> {
-    if sql.is_ascii() {
-        return Ok(());
-    }
-    let mut chars = sql.chars().peekable();
-    let mut line = 1u64;
-    let mut col = 1u64;
-    for token in tokens {
-        match &token.token {
-            Token::Whitespace(Whitespace::Space | Whitespace::Newline | Whitespace::Tab) => {
-                let target = (token.span.start.line, token.span.start.column);
-                while (line, col) < target {
-                    let Some(c) = chars.next() else {
-                        break;
-                    };
-                    if c == '\n' {
-                        line += 1;
-                        col = 1;
-                    } else {
-                        col += 1;
-                    }
-                }
-                if !matches!(chars.peek(), Some(c) if (line, col) == target && c.is_ascii()) {
-                    return Err(anyhow!("Non-ASCII whitespace is not allowed"));
-                }
-            }
-            Token::Char(ch) if !ch.is_ascii() => {
-                return Err(anyhow!("Unsupported non-ASCII character"));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 /// Rejects stray non-ASCII characters outside literals and comments.
@@ -2678,7 +2761,7 @@ mod tests {
         ] {
             assert_eq!(
                 validate_query(sql).unwrap_err().to_string(),
-                "Carriage return inside a '--' comment is not allowed",
+                "SQL comments are not allowed",
                 "{sql:?}"
             );
         }
@@ -2695,31 +2778,153 @@ mod tests {
             "SELECT R'x' FROM blocks",
             "SELECT r\"x\" FROM blocks",
         ] {
-            assert_eq!(
+            for error in [
                 validate_query(sql).unwrap_err().to_string(),
-                "Raw string literals are not allowed",
-                "{sql}"
-            );
-            assert_eq!(
                 reject_postgres_lexer_mismatches(sql)
                     .unwrap_err()
                     .to_string(),
-                "Raw string literals are not allowed",
-                "{sql}"
-            );
+            ] {
+                assert!(error.ends_with("is not allowed"), "{sql}: {error}");
+            }
         }
-        assert_eq!(
-            validate_query("SELECT b\"x\" FROM blocks")
-                .unwrap_err()
-                .to_string(),
-            "Double-quoted byte strings are not allowed"
-        );
+        assert!(validate_query("SELECT b\"x\" FROM blocks").is_err());
         // Names that start with r or b stay names.
         assert!(
             validate_query("SELECT r.num, b.hash FROM blocks r JOIN blocks b ON r.num = b.num")
                 .is_ok()
         );
         assert!(validate_query("SELECT B'1' AS bits, 'r' AS s FROM blocks").is_ok());
+    }
+
+    #[test]
+    fn test_rejects_comments() {
+        for sql in [
+            "SELECT num -- block number\r\nFROM blocks",
+            "SELECT num FROM blocks /* \r */",
+            "SELECT num FROM blocks -- trailing",
+            "SELECT 1 /* a /* b */ , current_user */",
+        ] {
+            assert_eq!(
+                validate_query(sql).unwrap_err().to_string(),
+                "SQL comments are not allowed",
+                "{sql:?}"
+            );
+        }
+    }
+
+    /// Input sqlparser and PostgreSQL lex differently, none of which the
+    /// earlier denylist caught.
+    #[test]
+    fn test_rejects_postgres_lexer_mismatch_allowlist() {
+        for sql in [
+            // U+00A0 is whitespace to sqlparser, part of a name to PostgreSQL.
+            "SELECT num\u{a0}AS x FROM blocks",
+            "SELECT num AS caf\u{e9} FROM blocks",
+            // Form feed and other control characters outside literals.
+            "SELECT num\u{c}FROM blocks",
+            "SELECT num\u{b}FROM blocks",
+            // `#` and `@` are name characters to sqlparser, operators to PostgreSQL.
+            "SELECT a#b FROM blocks",
+            "SELECT @a FROM blocks",
+            // Literal forms whose escaping rules differ or that PostgreSQL lacks.
+            "SELECT E'a\\'' FROM blocks",
+            "SELECT U&'d' FROM blocks",
+            "SELECT N'a' FROM blocks",
+            "SELECT $$a$$ FROM blocks",
+            "SELECT $tag$a$tag$ FROM blocks",
+            "SELECT X'zz' FROM blocks",
+            "SELECT B'12' FROM blocks",
+            // Names and operators PostgreSQL doesn't have.
+            "SELECT \u{60}num\u{60} FROM blocks",
+            "SELECT num FROM blocks WHERE num == 1",
+            "SELECT 1L FROM blocks",
+            "SELECT ? FROM blocks",
+        ] {
+            let error = match validate_query(sql) {
+                Ok(()) => panic!("accepted: {sql:?}"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                error.ends_with("is not allowed")
+                    || error.starts_with("Non-ASCII and control characters")
+                    || error.starts_with("SQL parse error"),
+                "{sql:?}: {error}"
+            );
+            assert!(reject_postgres_lexer_mismatches(sql).is_err(), "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn test_operators_postgres_lexes_the_same() {
+        for sql in [
+            "SELECT num & 1, num | 2, num ^ 3, num << 1, num >> 1, ~num FROM blocks",
+            "SELECT num FROM blocks WHERE miner ~ 'a' OR miner ~* 'b' OR miner !~ 'c'",
+            "SELECT num FROM blocks WHERE miner !~* 'd' AND miner ~~ 'e' AND miner !~~ 'f'",
+            "SELECT num FROM blocks WHERE '{1}'::int[] @> '{1}' AND '{1}'::int[] <@ '{1}'",
+            "SELECT num FROM blocks WHERE '{1}'::int[] && '{1}'",
+            "SELECT '{\"a\":[1]}'::jsonb #> '{a,0}', '{\"a\":[1]}'::jsonb #>> '{a,0}' FROM blocks",
+            "SELECT num FROM blocks WHERE num>-1 AND num<=-1 AND num=-1",
+            "SELECT num FROM blocks WHERE num != -1 AND num<>-1",
+            "SELECT num & -1 FROM blocks",
+        ] {
+            assert!(
+                validate_query(sql).is_ok(),
+                "{sql}: {:?}",
+                validate_query(sql)
+            );
+        }
+        // PostgreSQL reads these runs as one operator; sqlparser splits them.
+        for sql in [
+            "SELECT num &-1 FROM blocks",
+            "SELECT num |-1 FROM blocks",
+            "SELECT num %-1 FROM blocks",
+            "SELECT num FROM blocks WHERE miner ~-'a'",
+            "SELECT '{}'::jsonb #>-'{a}' FROM blocks",
+            "SELECT num FROM blocks WHERE num!=-1",
+            "SELECT num\nFROM blocks\r\nWHERE 'é' = 'é' AND num!=-1",
+        ] {
+            assert!(validate_query(sql).is_err(), "{sql}");
+            assert!(reject_postgres_lexer_mismatches(sql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_lexer_check_is_linear_in_query_length() {
+        let prefix = "SELECT num FROM blocks WHERE num != 1";
+        let sql = format!(
+            "{prefix}{}",
+            " AND num != 1".repeat((MAX_QUERY_LENGTH - prefix.len()) / 13)
+        );
+        assert!(sql.len() <= MAX_QUERY_LENGTH);
+        let start = std::time::Instant::now();
+        assert!(reject_postgres_lexer_mismatches(&sql).is_ok());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_allows_tokens_postgres_lexes_the_same() {
+        for sql in [
+            "SELECT num, \"hash\" FROM blocks WHERE num >= 1 AND num <> 2",
+            "SELECT 'caf\u{e9} \u{1f600}' AS s, num AS \"caf\u{e9}\" FROM blocks",
+            "SELECT 'line\nbreak\ttab' AS s FROM blocks",
+            "SELECT num::text || 'x' AS s FROM blocks",
+            "SELECT B'101' AS bits, X'ff' AS hex FROM blocks",
+            "SELECT num FROM blocks WHERE num = $1",
+            "SELECT 1.5e3, -2 FROM blocks",
+            // A doubled quote is a quote in both.
+            "SELECT '''a''' FROM blocks",
+            "SELECT num\r\nFROM blocks;",
+        ] {
+            assert!(
+                validate_query(sql).is_ok(),
+                "{sql:?}: {:?}",
+                validate_query(sql)
+            );
+        }
     }
 
     #[test]
@@ -2730,11 +2935,11 @@ mod tests {
             )
             .unwrap_err()
             .to_string(),
-            "Carriage return inside a '--' comment is not allowed"
+            "SQL comments are not allowed"
         );
         for sql in [
             "SELECT num FROM blocks",
-            "SELECT num -- block number\r\nFROM blocks",
+            "SELECT num\r\nFROM blocks",
             "SELECT 'r' || \"num\" FROM blocks",
         ] {
             assert!(reject_postgres_lexer_mismatches(sql).is_ok(), "{sql}");
@@ -2747,17 +2952,21 @@ mod tests {
             assert!(validate_query(sql).is_err());
             assert!(reject_postgres_lexer_mismatches(sql).is_err());
         }
-        for sql in ["SELECT E'hello'", "SELECT E'a' || 'b'", "SELECT 'a'\n'b'"] {
-            assert!(validate_query(sql).is_ok(), "{sql}");
-            assert!(reject_postgres_lexer_mismatches(sql).is_ok(), "{sql}");
+        // Escape strings are rejected outright: their backslash escapes depend
+        // on server settings the validator can't see.
+        for sql in ["SELECT E'hello'", "SELECT E'a' || 'b'"] {
+            assert!(validate_query(sql).is_err(), "{sql}");
+            assert!(reject_postgres_lexer_mismatches(sql).is_err(), "{sql}");
         }
+        let sql = "SELECT 'a'\n'b'";
+        assert!(validate_query(sql).is_ok(), "{sql}");
+        assert!(reject_postgres_lexer_mismatches(sql).is_ok(), "{sql}");
     }
 
     #[test]
-    fn test_allows_crlf_line_comments() {
-        assert!(validate_query("SELECT num -- block number\r\nFROM blocks").is_ok());
-        assert!(validate_query("SELECT num FROM blocks /* \r */").is_ok());
+    fn test_allows_comment_markers_inside_strings() {
         assert!(validate_query("SELECT '--\r' AS s FROM blocks").is_ok());
+        assert!(validate_query("SELECT '/* x */' AS s FROM blocks").is_ok());
     }
 
     #[test]
@@ -4164,6 +4373,8 @@ mod tests {
             "SELECT ? FROM blocks",
             "SELECT ?1 FROM blocks",
             "SELECT $1$hello$1$ FROM blocks",
+            "SELECT $$hello$$ FROM blocks",
+            "SELECT $tag$hello$tag$ FROM blocks",
         ] {
             assert!(validate_query(sql).is_err(), "{sql}");
             assert!(reject_postgres_lexer_mismatches(sql).is_err(), "{sql}");
@@ -4171,8 +4382,6 @@ mod tests {
 
         for sql in [
             "SELECT num FROM blocks WHERE num = $1",
-            "SELECT $$hello$$ FROM blocks",
-            "SELECT $tag$hello$tag$ FROM blocks",
             "SELECT 'a@b#c$d' FROM blocks",
             r#"SELECT "a@b", "a#b" FROM blocks"#,
         ] {
@@ -4202,16 +4411,23 @@ mod tests {
         assert!(validate_clickhouse_query("SELECT\u{a0}num FROM blocks").is_ok());
         assert!(validate_clickhouse_query("SELECT 1\u{200b}FROM blocks").is_err());
 
-        // Non-ASCII whitespace inside string literals and comments remains valid.
+        // Non-ASCII whitespace inside string literals remains valid.
         for sql in [
             "SELECT 'hello\u{a0}world' FROM blocks",
-            "SELECT num -- note\u{a0}here\nFROM blocks",
-            "SELECT num /* note\u{a0}here */ FROM blocks",
-            "SELECT 1 /*é\n*/ FROM blocks",
             "SELECT 'é'\r\n FROM blocks",
         ] {
             assert!(validate_query(sql).is_ok(), "{sql:?}");
             assert!(reject_postgres_lexer_mismatches(sql).is_ok(), "{sql:?}");
+            assert!(validate_clickhouse_query(sql).is_ok(), "{sql:?}");
+        }
+        // ClickHouse still accepts it inside comments; PostgreSQL rejects all
+        // comments.
+        for sql in [
+            "SELECT num -- note\u{a0}here\nFROM blocks",
+            "SELECT num /* note\u{a0}here */ FROM blocks",
+            "SELECT 1 /*é\n*/ FROM blocks",
+        ] {
+            assert!(validate_query(sql).is_err(), "{sql:?}");
             assert!(validate_clickhouse_query(sql).is_ok(), "{sql:?}");
         }
     }

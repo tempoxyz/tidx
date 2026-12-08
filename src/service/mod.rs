@@ -263,6 +263,12 @@ impl PostgresQuery {
         // Only replace hex values (40+ chars), not short '0x' prefixes used in concat()
         let sql = crate::query::convert_hex_literals_postgres(&sql);
 
+        // Check that the rewrites (LIMIT, hex literals) left nothing that
+        // PostgreSQL lexes differently from the validator. The full check ran
+        // above: the appended LIMIT comes from the caller's options and may
+        // exceed the cap on user-written limits.
+        crate::query::reject_postgres_lexer_mismatches(&sql)?;
+
         Ok(Self { sql })
     }
 
@@ -929,7 +935,10 @@ pub async fn execute_query_postgres_via_clickhouse(
     let sql = prepare_blocking(sql, signatures, move |sql, signatures| {
         let sql = apply_event_signature_ctes_tiered(sql, signatures)?;
         validate_query(&sql)?;
-        Ok(append_limit_if_missing(&sql, limit))
+        // Check the text that runs after the LIMIT rewrite, too.
+        let sql = append_limit_if_missing(&sql, limit);
+        crate::query::reject_postgres_lexer_mismatches(&sql)?;
+        Ok(sql)
     })
     .await?;
 
@@ -1965,6 +1974,36 @@ mod tests {
         let options = QueryOptions::default();
         assert_eq!(options.timeout_ms, 5000);
         assert_eq!(options.limit, 10000);
+    }
+
+    #[test]
+    fn test_postgres_query_validates_the_rewritten_sql() {
+        let options = QueryOptions::default();
+        let hash = format!("'0x{}'", "ab".repeat(32));
+        let query = PostgresQuery::new(
+            &format!("SELECT num FROM blocks WHERE hash = {hash}"),
+            &[],
+            &options,
+        )
+        .unwrap();
+        assert!(query.sql().contains("'\\xabab"), "{}", query.sql());
+        assert!(query.sql().ends_with("\nLIMIT 10000"), "{}", query.sql());
+        assert!(PostgresQuery::new("SELECT num FROM blocks -- c", &[], &options).is_err());
+
+        // The caller's limit may exceed the cap on limits users write.
+        let options = QueryOptions {
+            limit: HARD_LIMIT_MAX * 5,
+            ..QueryOptions::default()
+        };
+        let query = PostgresQuery::new("SELECT num FROM blocks", &[], &options).unwrap();
+        assert!(
+            query.sql().ends_with(
+                "
+LIMIT 50000"
+            ),
+            "{}",
+            query.sql()
+        );
     }
 
     #[test]
