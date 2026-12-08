@@ -114,9 +114,14 @@ jobs:
         run: cargo test --lib --bins --locked
 
   integration-test:
-    name: integration tests
-    runs-on: ubuntu-latest
+    name: integration tests (${{ matrix.shard }}/4)
+    # Linking ~20 test binaries is CPU-bound, and each shard runs a quarter of the tests against its own services.
+    runs-on: depot-ubuntu-latest-16
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     permissions:
       contents: read
       id-token: write
@@ -151,8 +156,33 @@ jobs:
       - name: Cache cargo
         uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
+      - name: Build integration tests
+        run: cargo test --tests --locked --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.jsonl"
+
+      # Deals every integration test round-robin across the shards, so a slow serial binary such as clickhouse_test
+      # splits too. Unit tests run in their own job.
       - name: Run integration tests
-        run: cargo test --tests --locked --no-fail-fast
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: 4
+        run: |
+          mapfile -t binaries < <(jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.kind == ["test"]) | "\(.target.name)\t\(.executable)"' "$RUNNER_TEMP/build.jsonl" | sort)
+          index=0
+          status=0
+          for entry in "${binaries[@]}"; do
+            name=${entry%%$'\t'*}
+            binary=${entry#*$'\t'}
+            tests=()
+            while IFS= read -r test; do
+              if (( index % SHARDS == SHARD - 1 )); then tests+=("$test"); fi
+              index=$((index + 1))
+            done < <("$binary" --list --format terse | sed -n 's/: test$//p')
+            if (( ${#tests[@]} == 0 )); then continue; fi
+            echo "::group::$name (${#tests[@]} tests)"
+            "$binary" --exact "${tests[@]}" || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"
 
       - name: Service logs on failure
         if: failure()
