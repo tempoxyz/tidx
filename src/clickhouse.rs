@@ -12,7 +12,7 @@ mod wide_integers;
 use anyhow::{Result, anyhow};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::config::ClickHouseConfig;
 use crate::query::{
@@ -421,7 +421,13 @@ impl ClickHouseEngine {
 
         if !resp.status().is_success() {
             let error_text = read_limited_response(resp).await.unwrap_or_default();
-            return Err(anyhow!("ClickHouse query failed: {error_text}"));
+            // Debug-formatted: the body is the server's text and may hold
+            // line breaks or control characters.
+            debug!(error = ?error_text, database = %self.database, "ClickHouse query failed");
+            return Err(anyhow!(
+                "ClickHouse query failed: {}",
+                sanitize_server_error(&error_text)
+            ));
         }
 
         let json_response = read_limited_response(resp).await?;
@@ -478,9 +484,21 @@ fn timeout_error(timeout: std::time::Duration) -> anyhow::Error {
     )
 }
 
+/// ClickHouse's error text for a failed query, without the server version it
+/// appends and sanitized like PostgreSQL error messages.
+fn sanitize_server_error(text: &str) -> String {
+    let text = text.trim();
+    let text = regex_lite::Regex::new(r"\s*\(version [^()]*(\([^()]*\))?\)")
+        .map(|re| re.replace_all(text, "").into_owned())
+        .unwrap_or_else(|_| text.to_string());
+    crate::service::sanitize_db_error(&text)
+}
+
 /// Wrap a reqwest send failure, keeping the typed source so
-/// [`is_connection_error`] can classify it precisely.
+/// [`is_connection_error`] can classify it precisely. The request URL (host,
+/// port, database and settings) is left out of the message.
 fn send_error(e: reqwest::Error, timeout: Option<std::time::Duration>) -> anyhow::Error {
+    let e = e.without_url();
     let msg = if e.is_timeout() {
         match timeout {
             Some(t) => format!("ClickHouse request timed out after {}ms", t.as_millis()),
@@ -615,6 +633,22 @@ mod tests {
         read_request(&mut stream).await;
         stream.write_all(&response).await.unwrap();
         stream.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn test_sanitize_server_error_drops_version_and_paths() {
+        let text = "Code: 47. DB::Exception: Unknown expression identifier `nope`. \
+                    (UNKNOWN_IDENTIFIER) (version 26.11.8.18 (official build))\n";
+        assert_eq!(
+            sanitize_server_error(text),
+            "Code: 47. DB::Exception: Unknown expression identifier `nope`. (UNKNOWN_IDENTIFIER)"
+        );
+        let text = "Code: 107. DB::Exception: File /var/lib/clickhouse/x.bin doesn't exist. \
+                    (FILE_DOESNT_EXIST) (version 24.8.4.13)";
+        assert_eq!(
+            sanitize_server_error(text),
+            "Code: 107. DB::Exception: File [path] doesn't exist. (FILE_DOESNT_EXIST)"
+        );
     }
 
     #[test]
