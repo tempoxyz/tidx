@@ -1192,6 +1192,73 @@ async fn test_indexed_signed_int_cte_decodes_as_signed() {
     }
 }
 
+/// Timestamp literals are rewritten to UTC; the same text used as a string
+/// reaches ClickHouse as written.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_timestamp_literal_rewrite_keeps_string_literals() {
+    let ch =
+        TestClickHouse::new("tidx_test_ts_literals").expect("Failed to create ClickHouse client");
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse not available");
+        return;
+    }
+    ch.reset_database().await.expect("Failed to reset database");
+    ch.create_mock_logs_table()
+        .await
+        .expect("Failed to create logs table");
+
+    let signature = "Note(address indexed account, string memo)";
+    let selector = format!(
+        "0x{}",
+        EventSignature::parse(signature).unwrap().topic0_hex()
+    );
+    let memo = "2026-07-09T05:30:42+02:00";
+    let word = |n: usize| format!("{n:064x}");
+    let mut payload = hex::encode(memo);
+    payload.push_str(&"0".repeat(128 - payload.len()));
+    let data = format!("0x{}{}{payload}", word(32), word(memo.len()));
+    let account = format!("0x{}{}", "00".repeat(12), "11".repeat(20));
+    let zero = format!("0x{}", "00".repeat(32));
+    ch.insert_mock_log(
+        1,
+        0,
+        0,
+        &zero,
+        "0x1111111111111111111111111111111111111111",
+        &selector,
+        &account,
+        &zero,
+        &zero,
+        &data,
+    )
+    .await
+    .expect("Failed to insert log");
+
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: ch.url.clone(),
+            database: Some(ch.database.clone()),
+            ..Default::default()
+        },
+        4217,
+    )
+    .expect("Failed to create engine");
+    let sql = format!(
+        "SELECT memo, '{memo}' AS label, length('{memo}') AS n FROM Note \
+         WHERE memo = '{memo}' AND block_timestamp > '2020-01-01T02:00:00+02:00'"
+    );
+    let result = engine
+        .query_user(&sql, &[signature], 5_000, 100)
+        .await
+        .expect("query failed");
+    assert_eq!(
+        serde_json::json!(result.rows),
+        serde_json::json!([[memo, memo, 25]])
+    );
+}
+
 /// Native ClickHouse timestamps must match PostgreSQL's RFC 3339
 /// `timestamptz` formatting, not ClickHouse's zone-less default
 /// (`2026-09-11 22:38:08.000`, which JavaScript parses as local time).
