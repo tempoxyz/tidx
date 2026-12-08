@@ -316,7 +316,7 @@ async fn initialize_chain(
 
     // Seed in-memory watermarks and row counts from existing DB data
     // so that status display is accurate immediately after restart.
-    seed_metrics_from_db(&throttled_pool.pool).await;
+    seed_metrics_from_db(chain.chain_id, &throttled_pool.pool).await;
 
     // Store ClickHouse config for this chain (if enabled)
     if let Some(ref ch_config) = chain.clickhouse {
@@ -368,7 +368,7 @@ fn spawn_sync_engine(
 
     tokio::spawn(async move {
         // Build SinkSet with PG (always) + optional ClickHouse direct-write sink
-        let mut sinks = SinkSet::new(throttled_pool.inner().clone());
+        let mut sinks = SinkSet::new(throttled_pool.inner().clone()).with_chain_id(chain.chain_id);
         let mut derived_repair_sink = None;
 
         if let Some(ref ch_config) = chain.clickhouse {
@@ -398,8 +398,10 @@ fn spawn_sync_engine(
                         ch_config.user.as_deref(),
                         ch_password.as_deref(),
                     )
-                    .map(|sink| sink.with_replicated_database(ch_config.replicated_database))
-                    {
+                    .map(|sink| {
+                        sink.with_replicated_database(ch_config.replicated_database)
+                            .with_chain_id(chain.chain_id)
+                    }) {
                         Ok(ch_sink) => match initialize_clickhouse_schema(
                             &ch_sink,
                             &chain.name,
@@ -447,7 +449,7 @@ fn spawn_sync_engine(
                                         "ClickHouse startup derived table repair disabled"
                                     );
                                 }
-                                seed_metrics_from_clickhouse(&ch_sink).await;
+                                seed_metrics_from_clickhouse(chain.chain_id, &ch_sink).await;
                                 sinks = sinks.with_clickhouse(ch_sink);
 
                                 // Tiered storage: pg_clickhouse foreign tables
@@ -783,14 +785,14 @@ async fn run_clickhouse_derived_repair_loop(sink: ClickHouseSink, chain_name: St
 }
 
 /// Seed in-memory ClickHouse watermarks and row counts from existing data.
-async fn seed_metrics_from_clickhouse(sink: &ClickHouseSink) {
+async fn seed_metrics_from_clickhouse(chain_id: u64, sink: &ClickHouseSink) {
     for table in ["blocks", "txs", "logs", "receipts"] {
         if let Ok(Some(max)) = sink.max_block_in_table(table).await {
-            tidx::metrics::update_sink_watermark("clickhouse", table, max);
+            tidx::metrics::update_sink_watermark(chain_id, "clickhouse", table, max);
         }
         if let Ok(count) = sink.row_count(table).await {
             if count > 0 {
-                tidx::metrics::increment_sink_row_count("clickhouse", table, count);
+                tidx::metrics::increment_sink_row_count(chain_id, "clickhouse", table, count);
             }
         }
     }
@@ -798,7 +800,7 @@ async fn seed_metrics_from_clickhouse(sink: &ClickHouseSink) {
 
 /// Seed in-memory watermarks and row counts from existing database data.
 /// Uses index-only scans for watermarks (instant) and pg_stat for approximate row counts.
-async fn seed_metrics_from_db(pool: &tidx::db::Pool) {
+async fn seed_metrics_from_db(chain_id: u64, pool: &tidx::db::Pool) {
     let Ok(conn) = pool.get().await else { return };
 
     // Seed watermarks: MAX(block_num) per table (fast, index-only scans)
@@ -811,7 +813,7 @@ async fn seed_metrics_from_db(pool: &tidx::db::Pool) {
         let query = format!("SELECT MAX({col}) FROM {table}");
         if let Ok(row) = conn.query_one(&query, &[]).await {
             if let Some(max) = row.get::<_, Option<i64>>(0) {
-                tidx::metrics::update_sink_watermark("postgres", table, max);
+                tidx::metrics::update_sink_watermark(chain_id, "postgres", table, max);
             }
         }
     }
@@ -823,7 +825,7 @@ async fn seed_metrics_from_db(pool: &tidx::db::Pool) {
             let table: String = row.get(0);
             let count: i64 = row.get(1);
             if count > 0 {
-                tidx::metrics::increment_sink_row_count("postgres", &table, count as u64);
+                tidx::metrics::increment_sink_row_count(chain_id, "postgres", &table, count as u64);
             }
         }
     }
