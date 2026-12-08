@@ -828,10 +828,20 @@ async fn degrade_split_to_clickhouse(
     start: Instant,
 ) -> Result<QueryResult> {
     tracing::warn!(target: "tidx::query", error = %hot_err, "tiered: hot arm failed; degrading split query to the clickhouse archive");
-    let timeout_ms = options
+    let mut timeout_ms = options
         .timeout_ms
         .saturating_sub(start.elapsed().as_millis() as u64)
         .max(TIERED_COLD_MIN_TIMEOUT_MS);
+    // The archive query stays within the request's shared deadline: once it
+    // has passed, the request times out instead of starting a fresh query.
+    if let Ok(remaining) = REQUEST_DEADLINE
+        .try_with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+    {
+        if remaining.is_zero() {
+            return Err(hot_err);
+        }
+        timeout_ms = timeout_ms.min((remaining.as_millis() as u64).max(1));
+    }
     let mut raw = ch
         .query_user_with_settings(
             sql,
@@ -1747,6 +1757,37 @@ mod tests {
     use crate::query::EventSignature;
     use insta::assert_snapshot;
     use serde_json::{Value as J, json};
+
+    #[tokio::test(start_paused = true)]
+    async fn split_does_not_degrade_past_the_request_deadline() {
+        let config = crate::config::ClickHouseConfig {
+            enabled: true,
+            url: "http://127.0.0.1:1".to_string(),
+            database: Some("default".to_string()),
+            ..Default::default()
+        };
+        let ch = crate::clickhouse::ClickHouseEngine::new(&config, 4217).unwrap();
+        let options = QueryOptions {
+            timeout_ms: 1_000,
+            ..QueryOptions::default()
+        };
+        let err = with_request_deadline(&options, async {
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+            degrade_split_to_clickhouse(
+                &ch,
+                "SELECT 1",
+                &[],
+                &[],
+                anyhow!("Query timeout"),
+                &options,
+                Instant::now(),
+            )
+            .await
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "Query timeout");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn expired_request_deadline_skips_the_step() {

@@ -500,6 +500,11 @@ async fn test_pruner_keeps_detached_partitions_with_unpruned_rows() {
     )
     .await
     .unwrap();
+    // Reorg cleanup deletes through the parent tables, so it misses the
+    // detached logs of these blocks.
+    conn.execute("DELETE FROM blocks WHERE num BETWEEN 18 AND 20", &[])
+        .await
+        .unwrap();
 
     let sinks = SinkSet::new(db.pool.clone());
     // The tick itself may fail on the missing logs partition; the sweep
@@ -518,6 +523,21 @@ async fn test_pruner_keeps_detached_partitions_with_unpruned_rows() {
             .any(|(name, _)| *name == logs_partition),
         "{logs_partition} was not re-attached to logs"
     );
+    // Rows of the deleted blocks are not brought back; the rest are.
+    let count = |from: i64, to: i64| {
+        let conn = &conn;
+        async move {
+            conn.query_one(
+                "SELECT count(*) FROM logs WHERE block_num BETWEEN $1 AND $2",
+                &[&from, &to],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+        }
+    };
+    assert_eq!(count(18, 20).await, 0);
+    assert!(count(11, 17).await > 0);
 }
 
 #[tokio::test]

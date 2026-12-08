@@ -201,6 +201,18 @@ pub async fn drop_detached_partitions(
                     .await?;
                 return Ok::<_, anyhow::Error>(true);
             }
+            // Reorg cleanup deletes through the parent tables and can't reach
+            // a detached table: drop its rows that no longer match a block, so
+            // re-attaching doesn't bring back rows of forked blocks.
+            conn.execute(
+                &format!(
+                    "DELETE FROM public.\"{name}\" t WHERE NOT EXISTS \
+                     (SELECT 1 FROM public.blocks b \
+                      WHERE b.num = t.block_num AND b.timestamp = t.block_timestamp)"
+                ),
+                &[],
+            )
+            .await?;
             let from = start.format("%Y-%m-%d %H:%M:%S+00");
             let to = week_start(week + 1).format("%Y-%m-%d %H:%M:%S+00");
             conn.execute(
