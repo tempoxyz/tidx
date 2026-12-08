@@ -2212,6 +2212,7 @@ mod tests {
                 &format!("SELECT * FROM logs WHERE block_timestamp >= {lit}"),
                 B,
                 Some(bts),
+                &[],
             )
         };
         // The instant is at the boundary, the wall clock below it.
