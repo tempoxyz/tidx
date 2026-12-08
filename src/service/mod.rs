@@ -686,7 +686,12 @@ async fn try_execute_tiered_split(
                 eff_limit.max(1),
                 CH_QUERY_SETTINGS,
             ),
-            execute_query_postgres(pool, &hot_sql, signatures, &hot_options),
+            reserve_for_degrade(execute_query_postgres(
+                pool,
+                &hot_sql,
+                signatures,
+                &hot_options
+            )),
         );
         let hot = match hot {
             Ok(hot) => hot,
@@ -711,7 +716,9 @@ async fn try_execute_tiered_split(
     } else {
         // Descending or unordered: hot (PostgreSQL) rows first.
         let hot_sql = plan.arm_sql(true, boundary, Some(eff_limit.max(0)));
-        let hot = match execute_query_postgres(pool, &hot_sql, signatures, options).await {
+        let hot_result =
+            reserve_for_degrade(execute_query_postgres(pool, &hot_sql, signatures, options)).await;
+        let hot = match hot_result {
             Ok(hot) => hot,
             Err(e) if is_retryable_hot_postgres_failure(&e) => {
                 let Some(ch) = clickhouse else {
@@ -1156,6 +1163,23 @@ async fn with_request_deadline<T>(
     // Boxed: the wrapped query futures are large, and the scope would
     // otherwise inline them into every caller's future.
     REQUEST_DEADLINE.scope(deadline, Box::pin(fut)).await
+}
+
+/// Run a split's hot arm with its pool waits ending
+/// `TIERED_COLD_MIN_TIMEOUT_MS` before the request's shared deadline, so a
+/// busy pool still leaves the archive fallback time to run.
+async fn reserve_for_degrade<T>(fut: impl std::future::Future<Output = T>) -> T {
+    let reserve = std::time::Duration::from_millis(TIERED_COLD_MIN_TIMEOUT_MS);
+    match REQUEST_DEADLINE.try_with(|deadline| *deadline) {
+        Ok(deadline) => {
+            let hot_deadline = deadline
+                .checked_sub(reserve)
+                .unwrap_or(deadline)
+                .max(tokio::time::Instant::now().min(deadline));
+            REQUEST_DEADLINE.scope(hot_deadline, Box::pin(fut)).await
+        }
+        Err(_) => fut.await,
+    }
 }
 
 /// Runs a step that checks out a pooled connection before the query itself,
@@ -1787,6 +1811,28 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.to_string(), "Query timeout");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hot_arm_pool_wait_leaves_time_for_the_archive_fallback() {
+        let options = QueryOptions {
+            timeout_ms: 1_000,
+            ..QueryOptions::default()
+        };
+        let remaining = with_request_deadline(&options, async {
+            let waited = reserve_for_degrade(within_query_timeout(&options, async {
+                std::future::pending::<Result<()>>().await
+            }))
+            .await;
+            assert!(waited.is_err());
+            REQUEST_DEADLINE
+                .with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+        })
+        .await;
+        assert_eq!(
+            remaining,
+            std::time::Duration::from_millis(TIERED_COLD_MIN_TIMEOUT_MS)
+        );
     }
 
     #[tokio::test(start_paused = true)]
