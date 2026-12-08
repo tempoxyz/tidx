@@ -263,6 +263,12 @@ impl PostgresQuery {
         // Only replace hex values (40+ chars), not short '0x' prefixes used in concat()
         let sql = crate::query::convert_hex_literals_postgres(&sql);
 
+        // Check that the rewrites (LIMIT, hex literals) left nothing that
+        // PostgreSQL lexes differently from the validator. The full check ran
+        // above: the appended LIMIT comes from the caller's options and may
+        // exceed the cap on user-written limits.
+        crate::query::reject_postgres_lexer_mismatches(&sql)?;
+
         Ok(Self { sql })
     }
 
@@ -468,7 +474,11 @@ pub async fn execute_query_tiered(
         boundary,
         boundary_ts,
         tip,
-    } = crate::db::tiered::fetch_prune_boundary(pool, chain_id).await?;
+    } = within_query_timeout(
+        options,
+        crate::db::tiered::fetch_prune_boundary(pool, chain_id),
+    )
+    .await?;
     if boundary <= 0 {
         // Nothing pruned yet: full history is hot in PostgreSQL.
         let mut result = execute_query_postgres(pool, sql, signatures, options).await?;
@@ -482,7 +492,7 @@ pub async fn execute_query_tiered(
     {
         Some(result) => Ok(result),
         None => {
-            let hot = crate::query::hot_window_confinement(sql, boundary, boundary_ts);
+            let hot = crate::query::hot_window_confinement(sql, boundary, boundary_ts, signatures);
             let hot_on_pg = match &hot {
                 Some(hw) => clickhouse.is_none() || !hot_query_prefers_clickhouse(hw, tip),
                 None => false,
@@ -918,7 +928,7 @@ pub async fn execute_query_postgres_via_clickhouse(
 ) -> Result<QueryResult> {
     // Without the ch.* schema, bare table names would silently resolve to
     // public.* (plain PostgreSQL) — refuse instead.
-    if !crate::db::tiered::is_bootstrapped(pool).await? {
+    if !within_query_timeout(options, crate::db::tiered::is_bootstrapped(pool)).await? {
         return Err(anyhow!(
             "postgres-via-clickhouse requires tiered storage (ch.* foreign tables); enable tiered mode for this chain"
         ));
@@ -929,7 +939,10 @@ pub async fn execute_query_postgres_via_clickhouse(
     let sql = prepare_blocking(sql, signatures, move |sql, signatures| {
         let sql = apply_event_signature_ctes_tiered(sql, signatures)?;
         validate_query(&sql)?;
-        Ok(append_limit_if_missing(&sql, limit))
+        // Check the text that runs after the LIMIT rewrite, too.
+        let sql = append_limit_if_missing(&sql, limit);
+        crate::query::reject_postgres_lexer_mismatches(&sql)?;
+        Ok(sql)
     })
     .await?;
 
@@ -1083,6 +1096,22 @@ impl Drop for QueryConnectionCleanup {
     }
 }
 
+/// Runs a step that checks out a pooled connection before the query itself,
+/// giving up when the query's timeout runs out first. That is reported as a
+/// busy pool with the "Query timeout" message the API maps to 408.
+async fn within_query_timeout<T>(
+    options: &QueryOptions,
+    step: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(std::time::Duration::from_millis(options.timeout_ms), step)
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::Error::new(PostgresQueryFailure::Unavailable {
+                message: "Query timeout".to_string(),
+            }))
+        })
+}
+
 /// Run prepared SQL on PostgreSQL and stream the result rows into a
 /// [`QueryResult`]. `params` are bound to the query's `$n` placeholders, and
 /// `session_setup` statements (e.g. `SET LOCAL …`) run inside the
@@ -1097,11 +1126,17 @@ async fn run_pg_query(
     engine: &str,
 ) -> Result<QueryResult> {
     let sql = bound_row_size(sql)?;
-    let client = pool.get().await.map_err(|e| {
-        anyhow::Error::new(PostgresQueryFailure::Unavailable {
-            message: e.to_string(),
+    // Waiting for a pooled connection is bounded by the query's timeout too.
+    // Running out of it there is a busy pool, like a pool wait timeout: the
+    // tiered route still falls back, and the API reports the timeout.
+    let client = within_query_timeout(options, async {
+        pool.get().await.map_err(|e| {
+            anyhow::Error::new(PostgresQueryFailure::Unavailable {
+                message: e.to_string(),
+            })
         })
-    })?;
+    })
+    .await?;
     let mut conn = QueryConnection {
         client: Some(client),
         preparing: None,
@@ -1519,7 +1554,7 @@ fn is_retryable_hot_postgres_failure(error: &anyhow::Error) -> bool {
 ///
 /// Removes file paths, internal schema details, and other sensitive info
 /// while preserving useful error context for debugging.
-fn sanitize_db_error(error: &str) -> String {
+pub(crate) fn sanitize_db_error(error: &str) -> String {
     // Truncate very long errors on a char boundary (byte 500 may split a
     // multi-byte character).
     let error = if error.len() > 500 {
@@ -1965,6 +2000,36 @@ mod tests {
         let options = QueryOptions::default();
         assert_eq!(options.timeout_ms, 5000);
         assert_eq!(options.limit, 10000);
+    }
+
+    #[test]
+    fn test_postgres_query_validates_the_rewritten_sql() {
+        let options = QueryOptions::default();
+        let hash = format!("'0x{}'", "ab".repeat(32));
+        let query = PostgresQuery::new(
+            &format!("SELECT num FROM blocks WHERE hash = {hash}"),
+            &[],
+            &options,
+        )
+        .unwrap();
+        assert!(query.sql().contains("'\\xabab"), "{}", query.sql());
+        assert!(query.sql().ends_with("\nLIMIT 10000"), "{}", query.sql());
+        assert!(PostgresQuery::new("SELECT num FROM blocks -- c", &[], &options).is_err());
+
+        // The caller's limit may exceed the cap on limits users write.
+        let options = QueryOptions {
+            limit: HARD_LIMIT_MAX * 5,
+            ..QueryOptions::default()
+        };
+        let query = PostgresQuery::new("SELECT num FROM blocks", &[], &options).unwrap();
+        assert!(
+            query.sql().ends_with(
+                "
+LIMIT 50000"
+            ),
+            "{}",
+            query.sql()
+        );
     }
 
     #[test]
