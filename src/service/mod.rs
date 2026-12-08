@@ -716,8 +716,13 @@ async fn try_execute_tiered_split(
     } else {
         // Descending or unordered: hot (PostgreSQL) rows first.
         let hot_sql = plan.arm_sql(true, boundary, Some(eff_limit.max(0)));
-        let hot_result =
-            reserve_for_degrade(execute_query_postgres(pool, &hot_sql, signatures, options)).await;
+        let hot_query = execute_query_postgres(pool, &hot_sql, signatures, options);
+        // Only hold back time for the archive fallback when one can run.
+        let hot_result = if clickhouse.is_some() {
+            reserve_for_degrade(hot_query).await
+        } else {
+            hot_query.await
+        };
         let hot = match hot_result {
             Ok(hot) => hot,
             Err(e) if is_retryable_hot_postgres_failure(&e) => {
