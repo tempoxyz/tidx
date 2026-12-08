@@ -326,16 +326,119 @@ fn is_postgres_positional_param(placeholder: &str) -> bool {
     })
 }
 
-/// Rejects stray non-ASCII characters outside literals and comments.
-fn reject_non_ascii_char_tokens(tokens: &[TokenWithSpan]) -> Result<()> {
+/// Accepts only tokens that [ClickHouseDialect] and ClickHouse lex the same
+/// way, as [reject_postgres_lexer_mismatch_tokens] does for PostgreSQL.
+///
+/// ClickHouse runs the query text, so it accepts only:
+///
+/// - unquoted ASCII names, and `"..."` or backtick names,
+/// - plain decimal numbers, `0x` hex numbers, `X'...'` hex strings and
+///   `'...'` strings,
+/// - space, tab and newline, and common operators and punctuation.
+///
+/// Everything else is rejected, including every comment (`--`, `/* */` and
+/// ClickHouse's `#`), heredocs, `{name:Type}` and `?` parameters, and
+/// literals sqlparser splits where ClickHouse reads one token, such as
+/// `0b101` or `b'01'`. Non-ASCII and control characters other than tab,
+/// `\r` and `\n` may appear only inside a quoted string or name.
+///
+/// [ClickHouseDialect]: sqlparser::dialect::ClickHouseDialect
+fn reject_clickhouse_lexer_mismatch_tokens(sql: &str, tokens: &[TokenWithSpan]) -> Result<()> {
+    fn unusual(c: char) -> bool {
+        !c.is_ascii() || (c.is_ascii_control() && !matches!(c, '\t' | '\n' | '\r'))
+    }
+    // A name, number or string. ClickHouse never reads two of them as two
+    // tokens without whitespace or punctuation between them, where sqlparser
+    // splits `0b101` into `0` and `b101`.
+    fn is_atom(token: &Token) -> bool {
+        matches!(
+            token,
+            Token::Word(_)
+                | Token::Number(..)
+                | Token::SingleQuotedString(_)
+                | Token::HexStringLiteral(_)
+        )
+    }
+    let mut quoted_unusual = 0usize;
+    let mut previous: Option<&Token> = None;
     for token in tokens {
-        if let Token::Char(ch) = token.token
-            && !ch.is_ascii()
-        {
-            return Err(anyhow!("Unsupported non-ASCII character"));
+        let token = &token.token;
+        if previous.is_some_and(is_atom) && is_atom(token) {
+            return Err(anyhow!(
+                "Separate '{}' and '{token}' with a space",
+                previous.expect("checked above")
+            ));
         }
+        match token {
+            Token::Word(word) => match word.quote_style {
+                None if is_plain_clickhouse_name(&word.value) => {}
+                Some('"' | '`') => {
+                    quoted_unusual += word.value.chars().filter(|&c| unusual(c)).count();
+                }
+                _ => return Err(anyhow!("Name '{word}' is not allowed")),
+            },
+            Token::Number(n, false) if is_plain_clickhouse_number(n) => {}
+            Token::SingleQuotedString(s) => {
+                quoted_unusual += s.chars().filter(|&c| unusual(c)).count();
+            }
+            Token::HexStringLiteral(hex) if hex.chars().all(|c| c.is_ascii_hexdigit()) => {}
+            Token::Whitespace(Whitespace::Space | Whitespace::Tab | Whitespace::Newline) => {}
+            Token::Whitespace(
+                Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_),
+            ) => {
+                return Err(anyhow!("SQL comments are not allowed"));
+            }
+            Token::Comma
+            | Token::Eq
+            | Token::DoubleEq
+            | Token::Neq
+            | Token::Lt
+            | Token::Gt
+            | Token::LtEq
+            | Token::GtEq
+            | Token::Plus
+            | Token::Minus
+            | Token::Mul
+            | Token::Div
+            | Token::Mod
+            | Token::StringConcat
+            | Token::LParen
+            | Token::RParen
+            | Token::Period
+            | Token::DoubleColon
+            | Token::SemiColon
+            | Token::LBracket
+            | Token::RBracket
+            | Token::EOF => {}
+            other => return Err(anyhow!("SQL token '{other}' is not allowed")),
+        }
+        previous = (!matches!(token, Token::Whitespace(_))).then_some(token);
+    }
+    // ClickHouse reads bytes past ASCII as part of a name, sqlparser as
+    // separate characters: each must sit inside a quoted string or name.
+    if sql.chars().filter(|&c| unusual(c)).count() != quoted_unusual {
+        return Err(anyhow!(
+            "Non-ASCII and control characters are only allowed inside quoted strings and names"
+        ));
     }
     Ok(())
+}
+
+/// An unquoted name ClickHouse reads as the same one name sqlparser does.
+fn is_plain_clickhouse_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A decimal number ClickHouse reads as the same single number. sqlparser
+/// accepts `1_000`, which ClickHouse does not.
+fn is_plain_clickhouse_number(n: &str) -> bool {
+    !n.is_empty()
+        && n.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
 }
 
 /// Validates that a ClickHouse user query is safe to execute.
@@ -361,7 +464,7 @@ pub fn validate_clickhouse_query(sql: &str) -> Result<()> {
     let dialect = sqlparser::dialect::ClickHouseDialect {};
     let tokens = tokenize(&dialect, sql)?;
     reject_backslash_identifier_tokens(&tokens)?;
-    reject_non_ascii_char_tokens(&tokens)?;
+    reject_clickhouse_lexer_mismatch_tokens(sql, &tokens)?;
 
     match parse_single_statement_from_tokens(&dialect, tokens)? {
         Statement::Query(query) => {
@@ -4406,9 +4509,9 @@ mod tests {
             assert!(validate_query(sql).is_err(), "{sql:?}");
             assert!(reject_postgres_lexer_mismatches(sql).is_err(), "{sql:?}");
         }
-        // ClickHouse skips UTF-8 whitespace natively, while stray non-ASCII
-        // characters remain rejected.
-        assert!(validate_clickhouse_query("SELECT\u{a0}num FROM blocks").is_ok());
+        // ClickHouse skips UTF-8 whitespace natively, but sqlparser may not:
+        // outside quotes, only ASCII whitespace separates tokens.
+        assert!(validate_clickhouse_query("SELECT\u{a0}num FROM blocks").is_err());
         assert!(validate_clickhouse_query("SELECT 1\u{200b}FROM blocks").is_err());
 
         // Non-ASCII whitespace inside string literals remains valid.
@@ -4420,14 +4523,48 @@ mod tests {
             assert!(reject_postgres_lexer_mismatches(sql).is_ok(), "{sql:?}");
             assert!(validate_clickhouse_query(sql).is_ok(), "{sql:?}");
         }
-        // ClickHouse still accepts it inside comments; PostgreSQL rejects all
-        // comments.
+        // Both engines reject every comment.
         for sql in [
             "SELECT num -- note\u{a0}here\nFROM blocks",
             "SELECT num /* note\u{a0}here */ FROM blocks",
             "SELECT 1 /*é\n*/ FROM blocks",
         ] {
             assert!(validate_query(sql).is_err(), "{sql:?}");
+            assert!(validate_clickhouse_query(sql).is_err(), "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn test_clickhouse_accepts_only_tokens_it_lexes_the_same_way() {
+        for sql in [
+            "SELECT num -- c\nFROM blocks",
+            "SELECT num FROM blocks -- c",
+            "SELECT num /* c */ FROM blocks",
+            "SELECT num /* a /* b */ c */ FROM blocks",
+            "SELECT num FROM blocks # c",
+            "SELECT num FROM blocks #! c",
+            "SELECT $$x$$ AS s FROM blocks",
+            "SELECT {n:UInt64} AS n FROM blocks",
+            "SELECT ? AS n FROM blocks",
+            "SELECT num ? 1 : 0 FROM blocks",
+            "SELECT 0b101 AS n FROM blocks",
+            "SELECT b'01' AS n FROM blocks",
+            "SELECT 1_000 AS n FROM blocks",
+            "SELECT 1abc FROM blocks",
+            "SELECT 'a'num FROM blocks",
+            "SELECT num <=> 1 FROM blocks",
+            "SELECT bitAnd(num, 1) & 1 FROM blocks",
+            "SELECT @num FROM blocks",
+            "SELECT arrayMap(x -> x + 1, [1, 2]) AS a FROM blocks",
+        ] {
+            assert!(validate_clickhouse_query(sql).is_err(), "{sql:?}");
+        }
+        for sql in [
+            "SELECT num FROM blocks WHERE num == 1 OR num != 2 OR num <> 3",
+            "SELECT 'a\\'b', 'c''d', \"num\", `num` FROM blocks",
+            "SELECT 0x1F, x'ab', 1e5, .5, num::Int64, [1, 2] AS a FROM blocks",
+            "SELECT 'a -- b /* c */' || 'd' AS s FROM blocks",
+        ] {
             assert!(validate_clickhouse_query(sql).is_ok(), "{sql:?}");
         }
     }
