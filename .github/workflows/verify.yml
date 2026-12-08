@@ -114,7 +114,7 @@ jobs:
         run: cargo test --lib --bins --locked
 
   integration-test:
-    name: integration tests (${{ matrix.shard }}/4)
+    name: integration tests (${{ matrix.shard }}/${{ strategy.job-total }})
     # Linking ~20 test binaries is CPU-bound, and each shard runs a quarter of the tests against its own services.
     runs-on: depot-ubuntu-latest-16
     timeout-minutes: 45
@@ -159,29 +159,35 @@ jobs:
       - name: Build integration tests
         run: cargo test --tests --locked --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.jsonl"
 
-      # Deals every integration test round-robin across the shards, so a slow serial binary such as clickhouse_test
-      # splits too. Unit tests run in their own job.
+      # Deals every service-backed test (integration binaries and the lib unit tests) round-robin across the shards, so a
+      # slow serial binary such as clickhouse_test splits too. The shard index and count come from the matrix itself.
       - name: Run integration tests
         env:
-          SHARD: ${{ matrix.shard }}
-          SHARDS: 4
+          SHARD: ${{ strategy.job-index }}
+          SHARDS: ${{ strategy.job-total }}
         run: |
-          mapfile -t binaries < <(jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.kind == ["test"]) | "\(.target.name)\t\(.executable)"' "$RUNNER_TEMP/build.jsonl" | sort)
+          set -euo pipefail
+          listing=$(jq -r 'select(.reason == "compiler-artifact" and .profile.test and (.target.kind == ["test"] or .target.kind == ["lib"])) | "\(.target.name)\t\(.executable)"' "$RUNNER_TEMP/build.jsonl" | sort)
+          mapfile -t binaries <<< "$listing"
+          if [[ -z "$listing" ]]; then echo "::error::no test binaries found"; exit 1; fi
           index=0
           status=0
           for entry in "${binaries[@]}"; do
             name=${entry%%$'\t'*}
             binary=${entry#*$'\t'}
+            names=$("$binary" --list --format terse | sed -n 's/: test$//p')
             tests=()
             while IFS= read -r test; do
-              if (( index % SHARDS == SHARD - 1 )); then tests+=("$test"); fi
+              [[ -z "$test" ]] && continue
+              if (( index % SHARDS == SHARD )); then tests+=("$test"); fi
               index=$((index + 1))
-            done < <("$binary" --list --format terse | sed -n 's/: test$//p')
+            done <<< "$names"
             if (( ${#tests[@]} == 0 )); then continue; fi
             echo "::group::$name (${#tests[@]} tests)"
             "$binary" --exact "${tests[@]}" || status=1
             echo "::endgroup::"
           done
+          if (( index == 0 )); then echo "::error::no tests found"; exit 1; fi
           exit "$status"
 
       - name: Service logs on failure
