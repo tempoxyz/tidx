@@ -79,32 +79,20 @@ impl Pruner {
             return Ok(0);
         }
 
-        let cutoff = Utc::now() - self.keep;
-        let state = load_sync_state(pool, self.chain_id)
-            .await?
-            .unwrap_or_default();
-
         // Finish drops an earlier round detached but did not get to drop.
-        // Best effort: a failure here must not stop this round's pruning.
-        match partitions::drop_detached_partitions(pool, cutoff, state.pruned_below).await {
-            Ok(leftovers) if !leftovers.is_empty() => {
-                info!(
-                    chain_id = self.chain_id,
-                    partitions = ?leftovers,
-                    "Dropped partitions left detached by an earlier prune round"
-                );
-                // A write may have cached a week as covered while its name was taken.
-                self.sinks.reset_partition_coverage().await;
-            }
-            Ok(_) => {}
-            Err(e) => warn!(
+        let leftovers = partitions::drop_detached_partitions(pool).await?;
+        if !leftovers.is_empty() {
+            info!(
                 chain_id = self.chain_id,
-                error = %e,
-                "Prune: could not sweep detached partitions"
-            ),
+                partitions = ?leftovers,
+                "Dropped partitions left detached by an earlier prune round"
+            );
+            // A write may have cached a week as covered while its name was taken.
+            self.sinks.reset_partition_coverage().await;
         }
 
         // Candidate weeks: blocks partitions whose entire range is below cutoff.
+        let cutoff = Utc::now() - self.keep;
         let candidates: Vec<_> = partitions::list_partitions(pool, "blocks")
             .await?
             .into_iter()
@@ -117,6 +105,10 @@ impl Pruner {
             );
             return Ok(0);
         }
+
+        let state = load_sync_state(pool, self.chain_id)
+            .await?
+            .unwrap_or_default();
 
         // Walk candidates oldest→newest; a partition drops only if every
         // block in it is durable. Stop at the first that isn't.

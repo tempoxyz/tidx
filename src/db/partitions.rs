@@ -115,24 +115,10 @@ pub async fn drop_partition(pool: &Pool, table: &str, name: &str) -> Result<()> 
     Ok(())
 }
 
-/// Settle tables on the weekly naming grid of the core tables that are no
+/// Drop tables on the weekly naming grid of the core tables that are no
 /// longer attached to their parent, as `drop_partition` leaves behind when it
 /// stops between its DETACH and its DROP. Returns the dropped names.
-///
-/// A table in a week the prune round drops (its whole week is before the
-/// cutoff) is dropped: its rows were already out of the queried tables while
-/// detached, and the archive serves its heights once the prune line passes
-/// them. A table in a week of the hot window may hold rows reorg cleanup
-/// could not reach, since it deletes through the parent tables: it is
-/// dropped together with the week's rows above the prune line in every table,
-/// with writes to that week held off, so the week reads as a gap that the hot
-/// window's hydration refills across all four tables. A table that fails is
-/// logged and skipped so one bad leftover cannot stall retention.
-pub async fn drop_detached_partitions(
-    pool: &Pool,
-    cutoff: DateTime<Utc>,
-    pruned_below: u64,
-) -> Result<Vec<String>> {
+pub async fn drop_detached_partitions(pool: &Pool) -> Result<Vec<String>> {
     let conn = pool.get().await?;
     let rows = conn
         .query(
@@ -148,132 +134,9 @@ pub async fn drop_detached_partitions(
     let mut dropped = Vec::with_capacity(rows.len());
     for row in rows {
         let name: String = row.get(0);
-        let Some((table, date)) = name.split_once("_p") else {
-            continue;
-        };
-        let Ok(date) = chrono::NaiveDate::parse_from_str(date, "%Y%m%d") else {
-            continue;
-        };
-        let start = Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0).unwrap());
-        let week = week_index(start);
-        // Off the grid: not a name `create_weeks` produces.
-        if week_start(week) != start {
-            continue;
-        }
-        let result = async {
-            if week_start(week + 1) <= cutoff {
-                conn.execute(&format!("DROP TABLE IF EXISTS public.\"{name}\""), &[])
-                    .await?;
-                return Ok::<_, anyhow::Error>(true);
-            }
-            let from = start.format("%Y-%m-%d %H:%M:%S+00");
-            let to = week_start(week + 1).format("%Y-%m-%d %H:%M:%S+00");
-            // A week of deletes can outlast the pool's statement timeout, but
-            // waiting long on a lock would hold up the week's writes instead.
-            conn.batch_execute(
-                "BEGIN;\nSET LOCAL statement_timeout = 0;\nSET LOCAL lock_timeout = '5s';",
-            )
+        conn.execute(&format!("DROP TABLE IF EXISTS {name}"), &[])
             .await?;
-            let settled = async {
-                // Lock the leftover, then check it is still the detached table
-                // seen above: an earlier sweep may have dropped it and the
-                // week been refilled under a new table of the same name.
-                let locked = conn
-                    .batch_execute(&format!(
-                        "LOCK TABLE public.\"{name}\" IN ACCESS EXCLUSIVE MODE"
-                    ))
-                    .await;
-                if let Err(e) = locked {
-                    if e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE) {
-                        return Ok(false);
-                    }
-                    return Err(e.into());
-                }
-                let detached: bool = conn
-                    .query_one(
-                        "SELECT NOT EXISTS (SELECT 1 FROM pg_inherits
-                         WHERE inhrelid = to_regclass(format('public.%I', $1::TEXT)))",
-                        &[&name],
-                    )
-                    .await?
-                    .get(0);
-                if !detached {
-                    return Ok(false);
-                }
-                // The week's attached partitions in the other tables, locked
-                // against writes so a block written meanwhile can't lose its
-                // rows in some tables but not others.
-                let siblings: Vec<String> = PARTITIONED_TABLES
-                    .iter()
-                    .filter(|parent| **parent != table)
-                    .map(|parent| partition_name(parent, week))
-                    .collect();
-                let attached: Vec<String> = conn
-                    .query(
-                        "SELECT c.relname::TEXT FROM pg_class c
-                         JOIN pg_inherits i ON i.inhrelid = c.oid
-                         WHERE c.relnamespace = 'public'::regnamespace AND c.relname = ANY($1)
-                         ORDER BY c.relname",
-                        &[&siblings],
-                    )
-                    .await?
-                    .iter()
-                    .map(|row| row.get(0))
-                    .collect();
-                let mut sql = String::new();
-                if !attached.is_empty() {
-                    let list: Vec<String> = attached
-                        .iter()
-                        .map(|n| format!("public.\"{n}\""))
-                        .collect();
-                    sql.push_str(&format!(
-                        "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE;\n",
-                        list.join(", ")
-                    ));
-                }
-                sql.push_str(&format!("DROP TABLE public.\"{name}\";\n"));
-                for parent in PARTITIONED_TABLES {
-                    let (ts_col, num_col) = if *parent == "blocks" {
-                        ("timestamp", "num")
-                    } else {
-                        ("block_timestamp", "block_num")
-                    };
-                    sql.push_str(&format!(
-                        "DELETE FROM public.{parent} WHERE {ts_col} >= '{from}' AND {ts_col} < '{to}' \
-                         AND {num_col} > {pruned_below};\n"
-                    ));
-                }
-                conn.batch_execute(&sql).await?;
-                Ok::<_, anyhow::Error>(true)
-            }
-            .await;
-            match settled {
-                Ok(true) => conn.batch_execute("COMMIT").await?,
-                Ok(false) => {
-                    conn.batch_execute("ROLLBACK").await?;
-                    return Ok(false);
-                }
-                Err(e) => {
-                    let _ = conn.batch_execute("ROLLBACK").await;
-                    return Err(e);
-                }
-            }
-            tracing::info!(
-                partition = %name,
-                "Dropped a detached partition with unarchived rows; its week is left for hydration to refill"
-            );
-            Ok(true)
-        }
-        .await;
-        match result {
-            Ok(true) => dropped.push(name),
-            Ok(false) => {}
-            Err(e) => tracing::warn!(
-                partition = %name,
-                error = %e,
-                "Failed to settle a detached partition; writes for its week fail until it is removed"
-            ),
-        }
+        dropped.push(name);
     }
     Ok(dropped)
 }
