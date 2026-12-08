@@ -166,11 +166,11 @@ pub async fn drop_detached_partitions(
         let result = async {
             let max: Option<i64> = conn
                 .query_one(
-                    &format!("SELECT MAX({block_col}) FROM public.\"{name}\""),
+                    &format!("SELECT MAX({block_col})::BIGINT FROM public.\"{name}\""),
                     &[],
                 )
                 .await?
-                .get(0);
+                .try_get(0)?;
             let archived = max.is_none_or(|max| max >= 0 && max as u64 <= pruned_below);
             if week_start(week + 1) <= cutoff && archived {
                 conn.execute(&format!("DROP TABLE IF EXISTS public.\"{name}\""), &[])
