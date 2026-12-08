@@ -1137,8 +1137,12 @@ async fn with_request_deadline<T>(
     options: &QueryOptions,
     fut: impl std::future::Future<Output = T>,
 ) -> T {
-    let deadline =
-        tokio::time::Instant::now() + std::time::Duration::from_millis(options.timeout_ms);
+    let own = tokio::time::Instant::now() + std::time::Duration::from_millis(options.timeout_ms);
+    // A nested call (e.g. a pg_clickhouse fallback) keeps the outer
+    // request's earlier deadline.
+    let deadline = REQUEST_DEADLINE
+        .try_with(|shared| (*shared).min(own))
+        .unwrap_or(own);
     // Boxed: the wrapped query futures are large, and the scope would
     // otherwise inline them into every caller's future.
     REQUEST_DEADLINE.scope(deadline, Box::pin(fut)).await

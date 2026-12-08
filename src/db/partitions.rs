@@ -115,15 +115,17 @@ pub async fn drop_partition(pool: &Pool, table: &str, name: &str) -> Result<()> 
     Ok(())
 }
 
-/// Drop tables on the weekly naming grid of the core tables that are no
+/// Settle tables on the weekly naming grid of the core tables that are no
 /// longer attached to their parent, as `drop_partition` leaves behind when it
 /// stops between its DETACH and its DROP. Returns the dropped names.
 ///
-/// Only a table the prune round would have dropped is touched: its whole week
-/// is before `cutoff` and every block in it is at or below `pruned_below`
-/// (already archived). Anything else, such as a recent partition an operator
-/// detached on purpose, is left alone. A table that fails to drop is logged
-/// and skipped so one bad leftover cannot stall retention.
+/// A table the prune round would have dropped (its whole week is before
+/// `cutoff` and every block in it is at or below `pruned_below`, so already
+/// archived) is dropped. Any other leftover still holds rows retention must
+/// keep, and its name blocks the week's partition from being recreated, so it
+/// is attached back to its parent with the week's bounds. A table that fails
+/// either way is logged and skipped so one bad leftover cannot stall
+/// retention.
 pub async fn drop_detached_partitions(
     pool: &Pool,
     cutoff: DateTime<Utc>,
@@ -151,7 +153,9 @@ pub async fn drop_detached_partitions(
             continue;
         };
         let start = Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0).unwrap());
-        if start + chrono::Duration::weeks(1) > cutoff {
+        let week = week_index(start);
+        // Off the grid: not a name `create_weeks` produces.
+        if week_start(week) != start {
             continue;
         }
         let block_col = if table == "blocks" {
@@ -167,12 +171,27 @@ pub async fn drop_detached_partitions(
                 )
                 .await?
                 .get(0);
-            if max.is_some_and(|max| max < 0 || max as u64 > pruned_below) {
-                return Ok::<_, anyhow::Error>(false);
+            let archived = max.is_none_or(|max| max >= 0 && max as u64 <= pruned_below);
+            if week_start(week + 1) <= cutoff && archived {
+                conn.execute(&format!("DROP TABLE IF EXISTS public.\"{name}\""), &[])
+                    .await?;
+                return Ok::<_, anyhow::Error>(true);
             }
-            conn.execute(&format!("DROP TABLE IF EXISTS public.\"{name}\""), &[])
-                .await?;
-            Ok(true)
+            let from = start.format("%Y-%m-%d %H:%M:%S+00");
+            let to = week_start(week + 1).format("%Y-%m-%d %H:%M:%S+00");
+            conn.execute(
+                &format!(
+                    "ALTER TABLE public.{table} ATTACH PARTITION public.\"{name}\" \
+                     FOR VALUES FROM ('{from}') TO ('{to}')"
+                ),
+                &[],
+            )
+            .await?;
+            tracing::info!(
+                partition = %name,
+                "Re-attached a detached partition that still holds unpruned rows"
+            );
+            Ok(false)
         }
         .await;
         match result {
@@ -181,7 +200,7 @@ pub async fn drop_detached_partitions(
             Err(e) => tracing::warn!(
                 partition = %name,
                 error = %e,
-                "Failed to drop a detached partition; skipping it"
+                "Failed to settle a detached partition; writes for its week fail until it is removed"
             ),
         }
     }

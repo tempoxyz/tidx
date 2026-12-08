@@ -507,20 +507,15 @@ async fn test_pruner_keeps_detached_partitions_with_unpruned_rows() {
         .tick()
         .await;
 
-    let exists: bool = conn
-        .query_one(
-            "SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = $1 AND relkind = 'r')",
-            &[&logs_partition],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert!(exists, "{logs_partition} was dropped with unpruned rows");
-
-    // Free the week's name for later tests.
-    conn.execute(&format!("DROP TABLE {logs_partition}"), &[])
-        .await
-        .unwrap();
+    // It is attached back, so its rows stay readable and its week's name is
+    // not left blocking the partition.
+    let logs_partitions = list_partitions(&db.pool, "logs").await.unwrap();
+    assert!(
+        logs_partitions
+            .iter()
+            .any(|(name, _)| *name == logs_partition),
+        "{logs_partition} was not re-attached to logs"
+    );
 }
 
 #[tokio::test]
