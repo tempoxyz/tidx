@@ -21,6 +21,58 @@ use tidx::types::{BlockRow, LogRow, ReceiptRow, TxRow};
 
 const TEST_DB: &str = "tidx_test";
 
+/// Query errors keep ClickHouse's message but not its server version, and an
+/// unreachable instance's error leaves out the request URL.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn clickhouse_query_errors_leave_out_server_version_and_request_url() {
+    let ch = TestClickHouse::new("default").unwrap();
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse not available");
+        return;
+    }
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: ch.url,
+            database: Some(ch.database),
+            ..Default::default()
+        },
+        1,
+    )
+    .unwrap();
+    let err = engine
+        .query_user("SELECT nope", &[], 5000, 10)
+        .await
+        .expect_err("unknown identifier")
+        .to_string();
+    assert!(err.contains("UNKNOWN_IDENTIFIER"), "{err}");
+    assert!(!err.contains("version"), "{err}");
+
+    // Nothing listens on the port of a listener that was just dropped.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: format!("http://{addr}"),
+            database: Some("tidx_unreachable".to_string()),
+            ..Default::default()
+        },
+        1,
+    )
+    .unwrap();
+    let err = engine
+        .query_user("SELECT 1", &[], 5000, 10)
+        .await
+        .expect_err("unreachable instance")
+        .to_string();
+    assert!(err.starts_with("ClickHouse HTTP request failed"), "{err}");
+    assert!(!err.contains(&addr.port().to_string()), "{err}");
+    assert!(!err.contains("tidx_unreachable"), "{err}");
+}
+
 #[tokio::test]
 #[serial(clickhouse)]
 async fn wide_clickhouse_values_match_decimal_text_with_either_quoting_setting() {
@@ -928,6 +980,72 @@ async fn test_role_granted_cte() {
     assert_eq!(data.unwrap().len(), 1);
 }
 
+/// A static fixed array takes N inline words in the data section, so later
+/// params are read from after the whole array.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_static_fixed_array_cte_offsets_later_params() {
+    let ch =
+        TestClickHouse::new("tidx_test_fixed_array").expect("Failed to create ClickHouse client");
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse not available");
+        return;
+    }
+    ch.reset_database().await.expect("Failed to reset database");
+    ch.create_mock_logs_table()
+        .await
+        .expect("Failed to create logs table");
+
+    let signature = "Batch(uint256[2] items, uint256 amount, address who)";
+    let selector = format!(
+        "0x{}",
+        EventSignature::parse(signature).unwrap().topic0_hex()
+    );
+    let zero = format!("0x{}", "00".repeat(32));
+    let word = |n: u8| format!("{}{n:02x}", "00".repeat(31));
+    let data = format!(
+        "0x{}{}{}{}{}",
+        word(1),
+        word(2),
+        word(3),
+        "00".repeat(12),
+        "42".repeat(20)
+    );
+    ch.insert_mock_log(
+        1,
+        0,
+        0,
+        &zero,
+        "0x1111111111111111111111111111111111111111",
+        &selector,
+        &zero,
+        &zero,
+        &zero,
+        &data,
+    )
+    .await
+    .expect("Failed to insert log");
+
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: ch.url.clone(),
+            database: Some(ch.database.clone()),
+            ..Default::default()
+        },
+        4217,
+    )
+    .expect("Failed to create engine");
+    let result = engine
+        .query_user("SELECT amount, who FROM Batch", &[signature], 5_000, 100)
+        .await
+        .expect("fixed array query");
+    assert_eq!(
+        serde_json::json!(result.rows),
+        serde_json::json!([["3", format!("0x{}", "42".repeat(20))]])
+    );
+}
+
 #[tokio::test]
 #[serial(clickhouse)]
 async fn test_fixed_bytes_cte_returns_declared_width() {
@@ -1124,6 +1242,73 @@ async fn test_indexed_signed_int_cte_decodes_as_signed() {
             "{sql}"
         );
     }
+}
+
+/// Timestamp literals are rewritten to UTC; the same text used as a string
+/// reaches ClickHouse as written.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_timestamp_literal_rewrite_keeps_string_literals() {
+    let ch =
+        TestClickHouse::new("tidx_test_ts_literals").expect("Failed to create ClickHouse client");
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse not available");
+        return;
+    }
+    ch.reset_database().await.expect("Failed to reset database");
+    ch.create_mock_logs_table()
+        .await
+        .expect("Failed to create logs table");
+
+    let signature = "Note(address indexed account, string memo)";
+    let selector = format!(
+        "0x{}",
+        EventSignature::parse(signature).unwrap().topic0_hex()
+    );
+    let memo = "2026-07-09T05:30:42+02:00";
+    let word = |n: usize| format!("{n:064x}");
+    let mut payload = hex::encode(memo);
+    payload.push_str(&"0".repeat(128 - payload.len()));
+    let data = format!("0x{}{}{payload}", word(32), word(memo.len()));
+    let account = format!("0x{}{}", "00".repeat(12), "11".repeat(20));
+    let zero = format!("0x{}", "00".repeat(32));
+    ch.insert_mock_log(
+        1,
+        0,
+        0,
+        &zero,
+        "0x1111111111111111111111111111111111111111",
+        &selector,
+        &account,
+        &zero,
+        &zero,
+        &data,
+    )
+    .await
+    .expect("Failed to insert log");
+
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: ch.url.clone(),
+            database: Some(ch.database.clone()),
+            ..Default::default()
+        },
+        4217,
+    )
+    .expect("Failed to create engine");
+    let sql = format!(
+        "SELECT memo, '{memo}' AS label, length('{memo}') AS n FROM Note \
+         WHERE memo = '{memo}' AND block_timestamp > '2020-01-01T02:00:00+02:00'"
+    );
+    let result = engine
+        .query_user(&sql, &[signature], 5_000, 100)
+        .await
+        .expect("query failed");
+    assert_eq!(
+        serde_json::json!(result.rows),
+        serde_json::json!([[memo, memo, 25]])
+    );
 }
 
 /// Native ClickHouse timestamps must match PostgreSQL's RFC 3339
@@ -3340,6 +3525,67 @@ async fn test_backfill_restart_does_not_duplicate_present_blocks() {
         .await
         .expect("backfill rerun failed");
     assert_eq!(ch.table_count("blocks").await.unwrap(), 5001);
+}
+
+/// Rows written by realtime sync keep the decoder's JSON key order for
+/// `calls`, while PostgreSQL jsonb returns keys in its own order. Catch-up must
+/// treat those rows as already present instead of deleting and rewriting them.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_backfill_keeps_present_txs_with_reordered_calls_keys() {
+    let Some((pool, sinks, _ch_sink, ch)) = setup_backfill().await else {
+        return;
+    };
+
+    let blocks = vec![make_block(1)];
+    let mut tx = make_tx(1, 0);
+    tx.tx_type = 0x76;
+    tx.calls = Some(serde_json::json!([
+        {"to": "0x2222222222222222222222222222222222222222", "value": "0x0", "input": "0xa9059cbb", "data": null}
+    ]));
+    let live_calls = tx.calls.as_ref().unwrap().to_string();
+    let txs = vec![tx];
+    let logs = vec![make_log(1, 0)];
+    // Realtime writes receipts enriched with their transaction's type.
+    let mut receipt = make_receipt(1, 0);
+    receipt.tx_type = Some(txs[0].tx_type);
+    let receipts = vec![receipt];
+
+    sinks
+        .write_all(&blocks, &txs, &logs, &receipts)
+        .await
+        .expect("dual write failed");
+    set_ch_backfill_cursor(&pool, TEST_CHAIN_ID, 0).await;
+
+    let conn = pool.get().await.unwrap();
+    let pg_calls: serde_json::Value = conn
+        .query_one("SELECT calls FROM txs WHERE block_num = 1", &[])
+        .await
+        .unwrap()
+        .get(0);
+    drop(conn);
+    assert_ne!(
+        pg_calls.to_string(),
+        live_calls,
+        "PostgreSQL should return calls with a different key order"
+    );
+
+    sinks
+        .backfill_clickhouse(TEST_CHAIN_ID)
+        .await
+        .expect("backfill failed");
+
+    let result = ch
+        .query_json("SELECT calls FROM txs WHERE block_num = 1")
+        .await
+        .unwrap();
+    let rows = result["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "transaction should not be duplicated");
+    assert_eq!(
+        rows[0]["calls"].as_str(),
+        Some(live_calls.as_str()),
+        "present transaction should not be rewritten by catch-up"
+    );
 }
 
 /// A failed chunk can leave only some rows for a block in a child table.
