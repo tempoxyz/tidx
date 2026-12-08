@@ -479,11 +479,12 @@ async fn test_pruner_refills_weeks_of_detached_partitions_with_unpruned_rows() {
     let db = TestDb::empty().await;
     db.truncate_all().await;
 
-    // Past the cutoff, but holding blocks above the prune line. A detached
+    // In the hot window, holding blocks above the prune line. A detached
     // table misses reorg cleanup, so its rows can't be attached back as they
-    // are: the week's unarchived rows go with it and the week reads as a gap.
+    // are: the week's unarchived rows go with it and the week reads as a gap
+    // that hot-window hydration refills.
     let old_ts = tidx::db::partitions::week_start(tidx::db::partitions::week_index(
-        Utc::now() - Duration::weeks(10),
+        Utc::now() - Duration::weeks(2),
     )) + Duration::hours(1);
     seed_range(&db.pool, 1..=20, old_ts).await;
     seed_range(&db.pool, 21..=40, Utc::now()).await;
@@ -534,11 +535,77 @@ async fn test_pruner_refills_weeks_of_detached_partitions_with_unpruned_rows() {
         0
     );
     assert_eq!(
+        count("SELECT count(*) FROM blocks WHERE num BETWEEN 1 AND 10").await,
+        10
+    );
+    assert_eq!(
         count("SELECT count(*) FROM blocks WHERE num BETWEEN 21 AND 40").await,
         20
     );
     assert_eq!(
         count("SELECT count(*) FROM logs WHERE block_num BETWEEN 21 AND 40").await,
+        20
+    );
+}
+
+#[tokio::test]
+#[serial(db)]
+async fn test_pruner_drops_detached_partitions_of_pruned_weeks_alone() {
+    let db = TestDb::empty().await;
+    db.truncate_all().await;
+
+    // Past the cutoff, holding blocks above the prune line: the leftover is
+    // dropped on its own, as the archive serves the week once the prune line
+    // passes it.
+    let old_ts = tidx::db::partitions::week_start(tidx::db::partitions::week_index(
+        Utc::now() - Duration::weeks(10),
+    )) + Duration::hours(1);
+    seed_range(&db.pool, 1..=20, old_ts).await;
+    seed_range(&db.pool, 21..=40, Utc::now()).await;
+    set_state(&db.pool, 40, 2000).await;
+    set_hot_boundary(&db.pool, CHAIN_ID, 10, Some(old_ts))
+        .await
+        .unwrap();
+
+    let week = tidx::db::partitions::week_index(old_ts);
+    let logs_partition = tidx::db::partitions::partition_name("logs", week);
+    let conn = db.pool.get().await.unwrap();
+    conn.execute(
+        &format!("ALTER TABLE logs DETACH PARTITION {logs_partition}"),
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let sinks = SinkSet::new(db.pool.clone());
+    // The tick itself may fail on the missing logs partition; the sweep
+    // settles the leftover either way.
+    let _ = Pruner::new(sinks, CHAIN_ID, &retention(false))
+        .unwrap()
+        .tick()
+        .await;
+
+    let leftover: i64 = conn
+        .query_one(
+            "SELECT count(*) FROM pg_class WHERE relname = $1",
+            &[&logs_partition],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(leftover, 0, "{logs_partition} was left behind");
+    let count = |sql: &'static str| {
+        let conn = &conn;
+        async move { conn.query_one(sql, &[]).await.unwrap().get::<_, i64>(0) }
+    };
+    // Below the hot window nothing refills a gap, so the other tables keep
+    // the week's rows until the prune line passes them.
+    assert_eq!(
+        count("SELECT count(*) FROM blocks WHERE num BETWEEN 1 AND 20").await,
+        20
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM txs WHERE block_num BETWEEN 1 AND 20").await,
         20
     );
 }

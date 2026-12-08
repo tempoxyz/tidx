@@ -119,14 +119,15 @@ pub async fn drop_partition(pool: &Pool, table: &str, name: &str) -> Result<()> 
 /// longer attached to their parent, as `drop_partition` leaves behind when it
 /// stops between its DETACH and its DROP. Returns the dropped names.
 ///
-/// A table the prune round would have dropped (its whole week is before
-/// the cutoff and every block in it is at or below the prune line, so already
-/// archived) is dropped. Any other leftover may hold unarchived rows, but
-/// reorg cleanup can't reach a detached table, so they may belong to forked
-/// blocks: it is dropped together with the week's unarchived rows (above the
-/// prune line) in every table, leaving a gap in blocks that hydration
-/// refills from the chain across all four tables. A table that fails is logged and skipped
-/// so one bad leftover cannot stall retention.
+/// A table in a week the prune round drops (its whole week is before the
+/// cutoff) is dropped: its rows were already out of the queried tables while
+/// detached, and the archive serves its heights once the prune line passes
+/// them. A table in a week of the hot window may hold rows reorg cleanup
+/// could not reach, since it deletes through the parent tables: it is
+/// dropped together with the week's rows above the prune line in every table,
+/// with writes to that week held off, so the week reads as a gap that the hot
+/// window's hydration refills across all four tables. A table that fails is
+/// logged and skipped so one bad leftover cannot stall retention.
 pub async fn drop_detached_partitions(
     pool: &Pool,
     cutoff: DateTime<Utc>,
@@ -159,33 +160,50 @@ pub async fn drop_detached_partitions(
         if week_start(week) != start {
             continue;
         }
-        let block_col = if table == "blocks" {
-            "num"
-        } else {
-            "block_num"
-        };
         let result = async {
-            let max: Option<i64> = conn
-                .query_one(
-                    &format!("SELECT MAX({block_col})::BIGINT FROM public.\"{name}\""),
-                    &[],
-                )
-                .await?
-                .try_get(0)?;
-            let archived = max.is_none_or(|max| max >= 0 && max as u64 <= pruned_below);
-            if week_start(week + 1) <= cutoff && archived {
+            if week_start(week + 1) <= cutoff {
                 conn.execute(&format!("DROP TABLE IF EXISTS public.\"{name}\""), &[])
                     .await?;
                 return Ok::<_, anyhow::Error>(());
             }
-            // Its rows above the prune line were never archived, but they
-            // can't be trusted either: reorg cleanup deletes through the parent
-            // tables and misses a detached table. Drop it and the week's
-            // unarchived rows in every table together, so the week reads as a
-            // gap that hydration refills from the chain.
+            // The week's attached partitions in the other tables, locked
+            // against writes so a block written meanwhile can't lose its rows
+            // in some tables but not others.
+            let siblings: Vec<String> = PARTITIONED_TABLES
+                .iter()
+                .filter(|parent| **parent != table)
+                .map(|parent| partition_name(parent, week))
+                .collect();
+            let attached: Vec<String> = conn
+                .query(
+                    "SELECT c.relname::TEXT FROM pg_class c
+                     JOIN pg_inherits i ON i.inhrelid = c.oid
+                     WHERE c.relnamespace = 'public'::regnamespace AND c.relname = ANY($1)
+                     ORDER BY c.relname",
+                    &[&siblings],
+                )
+                .await?
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
             let from = start.format("%Y-%m-%d %H:%M:%S+00");
             let to = week_start(week + 1).format("%Y-%m-%d %H:%M:%S+00");
-            let mut sql = format!("BEGIN;\nDROP TABLE IF EXISTS public.\"{name}\";\n");
+            // A week of deletes can outlast the pool's statement timeout.
+            let mut sql = String::from(
+                "BEGIN;\nSET LOCAL statement_timeout = 0;\n\
+                 SELECT pg_advisory_xact_lock(hashtext('tidx_partitions'));\n",
+            );
+            if !attached.is_empty() {
+                let list: Vec<String> = attached
+                    .iter()
+                    .map(|n| format!("public.\"{n}\""))
+                    .collect();
+                sql.push_str(&format!(
+                    "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE;\n",
+                    list.join(", ")
+                ));
+            }
+            sql.push_str(&format!("DROP TABLE IF EXISTS public.\"{name}\";\n"));
             for parent in PARTITIONED_TABLES {
                 let (ts_col, num_col) = if *parent == "blocks" {
                     ("timestamp", "num")
