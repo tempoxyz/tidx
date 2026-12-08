@@ -777,18 +777,8 @@ async fn handle_query_live(
             }
         }}
 
-<<<<<<< HEAD
-        // Get current head block
-        if let Ok(Ok(statuses)) = tokio::time::timeout_at(max_deadline, crate::service::get_all_status(&pool)).await {
-            if let Some(s) = statuses.first() {
-                last_block_num = s.synced_num as u64;
-            }
-        }
-
         let mut idle_deadline = deadline_from_now(idle_timeout);
 
-=======
->>>>>>> origin/main
         // Stream updates on each new block
         loop {
             let deadline = idle_deadline.min(max_deadline);
