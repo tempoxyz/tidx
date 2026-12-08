@@ -515,7 +515,7 @@ fn sanitize_server_error(text: &str) -> String {
     let mut sanitized = crate::service::sanitize_db_error(&head);
     if let Some(code) = code {
         let code = format!("({code})");
-        if !sanitized.contains(&code) {
+        if !sanitized.trim_end().ends_with(&code) {
             sanitized.push(' ');
             sanitized.push_str(&code);
         }
@@ -640,6 +640,13 @@ mod tests {
             sanitize_server_error(short),
             "Code: 62. DB::Exception: Syntax error (SYNTAX_ERROR)"
         );
+
+        let echoed = format!(
+            "Code: 159. DB::Exception: (TIMEOUT_EXCEEDED) {} (TIMEOUT_EXCEEDED) (version 24.8.1.1 (official build))",
+            "x".repeat(20_000)
+        );
+        let out = sanitize_server_error(&echoed);
+        assert!(out.ends_with("(TIMEOUT_EXCEEDED)"), "{out}");
     }
 
     use super::*;

@@ -481,7 +481,9 @@ async fn test_pruner_keeps_detached_partitions_with_unpruned_rows() {
 
     // Old enough to be past the cutoff, but holding blocks above the prune
     // line: dropping it would lose rows that were never archived.
-    let old_ts = Utc::now() - Duration::weeks(10);
+    let old_ts = tidx::db::partitions::week_start(tidx::db::partitions::week_index(
+        Utc::now() - Duration::weeks(10),
+    )) + Duration::hours(1);
     seed_range(&db.pool, 1..=20, old_ts).await;
     seed_range(&db.pool, 21..=40, Utc::now()).await;
     set_state(&db.pool, 40, 2000).await;
@@ -527,7 +529,9 @@ async fn test_pruner_drops_detached_blocks_of_a_partly_pruned_week() {
     // A prune round dropped the week's logs/receipts/txs, then stopped
     // between DETACH and DROP of its blocks; the prune line has since moved
     // back below the week.
-    let old_ts = Utc::now() - Duration::weeks(10);
+    let old_ts = tidx::db::partitions::week_start(tidx::db::partitions::week_index(
+        Utc::now() - Duration::weeks(10),
+    )) + Duration::hours(1);
     seed_range(&db.pool, 1..=20, old_ts).await;
     seed_range(&db.pool, 21..=40, Utc::now()).await;
     set_state(&db.pool, 40, 2000).await;
