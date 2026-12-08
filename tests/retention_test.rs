@@ -475,12 +475,13 @@ async fn test_pruner_drops_partitions_left_detached() {
 
 #[tokio::test]
 #[serial(db)]
-async fn test_pruner_keeps_detached_partitions_with_unpruned_rows() {
+async fn test_pruner_refills_weeks_of_detached_partitions_with_unpruned_rows() {
     let db = TestDb::empty().await;
     db.truncate_all().await;
 
-    // Old enough to be past the cutoff, but holding blocks above the prune
-    // line: dropping it would lose rows that were never archived.
+    // Past the cutoff, but holding blocks above the prune line. A detached
+    // table misses reorg cleanup, so its rows can't be attached back as they
+    // are: the week's unarchived rows go with it and the week reads as a gap.
     let old_ts = tidx::db::partitions::week_start(tidx::db::partitions::week_index(
         Utc::now() - Duration::weeks(10),
     )) + Duration::hours(1);
@@ -500,44 +501,46 @@ async fn test_pruner_keeps_detached_partitions_with_unpruned_rows() {
     )
     .await
     .unwrap();
-    // Reorg cleanup deletes through the parent tables, so it misses the
-    // detached logs of these blocks.
-    conn.execute("DELETE FROM blocks WHERE num BETWEEN 18 AND 20", &[])
-        .await
-        .unwrap();
 
     let sinks = SinkSet::new(db.pool.clone());
     // The tick itself may fail on the missing logs partition; the sweep
-    // must not drop the table either way.
+    // settles the leftover either way.
     let _ = Pruner::new(sinks, CHAIN_ID, &retention(false))
         .unwrap()
         .tick()
         .await;
 
-    // It is attached back, so its rows stay readable and its week's name is
-    // not left blocking the partition.
-    let logs_partitions = list_partitions(&db.pool, "logs").await.unwrap();
-    assert!(
-        logs_partitions
-            .iter()
-            .any(|(name, _)| *name == logs_partition),
-        "{logs_partition} was not re-attached to logs"
-    );
-    // Rows of the deleted blocks are not brought back; the rest are.
-    let count = |from: i64, to: i64| {
+    let leftover: i64 = conn
+        .query_one(
+            "SELECT count(*) FROM pg_class WHERE relname = $1",
+            &[&logs_partition],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(leftover, 0, "{logs_partition} was left behind");
+    let count = |sql: &'static str| {
         let conn = &conn;
-        async move {
-            conn.query_one(
-                "SELECT count(*) FROM logs WHERE block_num BETWEEN $1 AND $2",
-                &[&from, &to],
-            )
-            .await
-            .unwrap()
-            .get::<_, i64>(0)
-        }
+        async move { conn.query_one(sql, &[]).await.unwrap().get::<_, i64>(0) }
     };
-    assert_eq!(count(18, 20).await, 0);
-    assert!(count(11, 17).await > 0);
+    // The week's unarchived blocks and rows are gone, so hydration refills
+    // them; the current week is untouched.
+    assert_eq!(
+        count("SELECT count(*) FROM blocks WHERE num BETWEEN 11 AND 20").await,
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM txs WHERE block_num BETWEEN 11 AND 20").await,
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM blocks WHERE num BETWEEN 21 AND 40").await,
+        20
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM logs WHERE block_num BETWEEN 21 AND 40").await,
+        20
+    );
 }
 
 #[tokio::test]

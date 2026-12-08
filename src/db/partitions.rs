@@ -120,15 +120,13 @@ pub async fn drop_partition(pool: &Pool, table: &str, name: &str) -> Result<()> 
 /// stops between its DETACH and its DROP. Returns the dropped names.
 ///
 /// A table the prune round would have dropped (its whole week is before
-/// `cutoff` and every block in it is at or below `pruned_below`, so already
-/// archived) is dropped. So is any `blocks` leftover, and any other leftover
-/// whose week already lost a table: gap detection reads blocks only, so a
-/// missing blocks partition is what makes hydration refill the whole week.
-/// Any other leftover still holds rows retention must keep, and its name
-/// blocks the week's partition from being recreated, so it is attached back to
-/// its parent with the week's bounds. A table that fails
-/// either way is logged and skipped so one bad leftover cannot stall
-/// retention.
+/// the cutoff and every block in it is at or below the prune line, so already
+/// archived) is dropped. Any other leftover may hold unarchived rows, but
+/// reorg cleanup can't reach a detached table, so they may belong to forked
+/// blocks: it is dropped together with the week's unarchived rows (above the
+/// prune line) in every table, leaving a gap in blocks that hydration
+/// refills from the chain across all four tables. A table that fails is logged and skipped
+/// so one bad leftover cannot stall retention.
 pub async fn drop_detached_partitions(
     pool: &Pool,
     cutoff: DateTime<Utc>,
@@ -175,64 +173,44 @@ pub async fn drop_detached_partitions(
                 .await?
                 .try_get(0)?;
             let archived = max.is_none_or(|max| max >= 0 && max as u64 <= pruned_below);
-            // A txs/logs/receipts leftover is only re-attached while every
-            // table of its week is still there.
-            let siblings: Vec<String> = PARTITIONED_TABLES
-                .iter()
-                .map(|t| partition_name(t, week))
-                .collect();
-            let present: i64 = conn
-                .query_one(
-                    "SELECT count(*) FROM pg_class
-                     WHERE relkind IN ('r', 'p')
-                       AND relnamespace = 'public'::regnamespace
-                       AND relname = ANY($1)",
-                    &[&siblings],
-                )
-                .await?
-                .try_get(0)?;
-            let whole_week = present == siblings.len() as i64;
-            // A blocks leftover is never re-attached: sibling tables existing
-            // doesn't mean they hold the week (a hydration attempt can recreate
-            // them empty), and gap detection reads blocks only. Dropping it
-            // leaves a gap that hydration refills across all four tables.
-            if table == "blocks" || (week_start(week + 1) <= cutoff && archived) || !whole_week {
+            if week_start(week + 1) <= cutoff && archived {
                 conn.execute(&format!("DROP TABLE IF EXISTS public.\"{name}\""), &[])
                     .await?;
-                return Ok::<_, anyhow::Error>(true);
+                return Ok::<_, anyhow::Error>(());
             }
-            // Reorg cleanup deletes through the parent tables and can't reach
-            // a detached table: drop its rows that no longer match a block, so
-            // re-attaching doesn't bring back rows of forked blocks.
-            conn.execute(
-                &format!(
-                    "DELETE FROM public.\"{name}\" t WHERE NOT EXISTS \
-                     (SELECT 1 FROM public.blocks b \
-                      WHERE b.num = t.block_num AND b.timestamp = t.block_timestamp)"
-                ),
-                &[],
-            )
-            .await?;
+            // Its rows above the prune line were never archived, but they
+            // can't be trusted either: reorg cleanup deletes through the parent
+            // tables and misses a detached table. Drop it and the week's
+            // unarchived rows in every table together, so the week reads as a
+            // gap that hydration refills from the chain.
             let from = start.format("%Y-%m-%d %H:%M:%S+00");
             let to = week_start(week + 1).format("%Y-%m-%d %H:%M:%S+00");
-            conn.execute(
-                &format!(
-                    "ALTER TABLE public.{table} ATTACH PARTITION public.\"{name}\" \
-                     FOR VALUES FROM ('{from}') TO ('{to}')"
-                ),
-                &[],
-            )
-            .await?;
+            let mut sql = format!("BEGIN;\nDROP TABLE IF EXISTS public.\"{name}\";\n");
+            for parent in PARTITIONED_TABLES {
+                let (ts_col, num_col) = if *parent == "blocks" {
+                    ("timestamp", "num")
+                } else {
+                    ("block_timestamp", "block_num")
+                };
+                sql.push_str(&format!(
+                    "DELETE FROM public.{parent} WHERE {ts_col} >= '{from}' AND {ts_col} < '{to}' \
+                     AND {num_col} > {pruned_below};\n"
+                ));
+            }
+            sql.push_str("COMMIT;");
+            if let Err(e) = conn.batch_execute(&sql).await {
+                let _ = conn.batch_execute("ROLLBACK").await;
+                return Err(e.into());
+            }
             tracing::info!(
                 partition = %name,
-                "Re-attached a detached partition that still holds unpruned rows"
+                "Dropped a detached partition with unarchived rows; its week is left for hydration to refill"
             );
-            Ok(false)
+            Ok(())
         }
         .await;
         match result {
-            Ok(true) => dropped.push(name),
-            Ok(false) => {}
+            Ok(()) => dropped.push(name),
             Err(e) => tracing::warn!(
                 partition = %name,
                 error = %e,
