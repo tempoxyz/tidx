@@ -3408,6 +3408,67 @@ async fn test_backfill_restart_does_not_duplicate_present_blocks() {
     assert_eq!(ch.table_count("blocks").await.unwrap(), 5001);
 }
 
+/// Rows written by realtime sync keep the decoder's JSON key order for
+/// `calls`, while PostgreSQL jsonb returns keys in its own order. Catch-up must
+/// treat those rows as already present instead of deleting and rewriting them.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_backfill_keeps_present_txs_with_reordered_calls_keys() {
+    let Some((pool, sinks, _ch_sink, ch)) = setup_backfill().await else {
+        return;
+    };
+
+    let blocks = vec![make_block(1)];
+    let mut tx = make_tx(1, 0);
+    tx.tx_type = 0x76;
+    tx.calls = Some(serde_json::json!([
+        {"to": "0x2222222222222222222222222222222222222222", "value": "0x0", "input": "0xa9059cbb", "data": null}
+    ]));
+    let live_calls = tx.calls.as_ref().unwrap().to_string();
+    let txs = vec![tx];
+    let logs = vec![make_log(1, 0)];
+    // Realtime writes receipts enriched with their transaction's type.
+    let mut receipt = make_receipt(1, 0);
+    receipt.tx_type = Some(txs[0].tx_type);
+    let receipts = vec![receipt];
+
+    sinks
+        .write_all(&blocks, &txs, &logs, &receipts)
+        .await
+        .expect("dual write failed");
+    set_ch_backfill_cursor(&pool, TEST_CHAIN_ID, 0).await;
+
+    let conn = pool.get().await.unwrap();
+    let pg_calls: serde_json::Value = conn
+        .query_one("SELECT calls FROM txs WHERE block_num = 1", &[])
+        .await
+        .unwrap()
+        .get(0);
+    drop(conn);
+    assert_ne!(
+        pg_calls.to_string(),
+        live_calls,
+        "PostgreSQL should return calls with a different key order"
+    );
+
+    sinks
+        .backfill_clickhouse(TEST_CHAIN_ID)
+        .await
+        .expect("backfill failed");
+
+    let result = ch
+        .query_json("SELECT calls FROM txs WHERE block_num = 1")
+        .await
+        .unwrap();
+    let rows = result["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "transaction should not be duplicated");
+    assert_eq!(
+        rows[0]["calls"].as_str(),
+        Some(live_calls.as_str()),
+        "present transaction should not be rewritten by catch-up"
+    );
+}
+
 /// A failed chunk can leave only some rows for a block in a child table.
 /// Backfill must filter by the full natural key, not skip the whole block.
 #[tokio::test]

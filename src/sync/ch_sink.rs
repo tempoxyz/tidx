@@ -876,7 +876,7 @@ impl ClickHouseSink {
         txs: &[TxRow],
         block_nums: &[i64],
     ) -> Result<CanonicalRowCheck> {
-        self.canonical_child_rows_present::<_, ChTxWire, _, _, _>(
+        self.canonical_child_rows_present::<_, ChTxWire, _, _, _, _>(
             CanonicalChildQuery {
                 table: "txs",
                 position_col: "idx",
@@ -887,7 +887,8 @@ impl ClickHouseSink {
             },
             txs,
             block_nums,
-            ChTxWire::from_row,
+            |tx| ChTxWire::from_row(tx).with_canonical_calls(),
+            ChTxWire::with_canonical_calls,
             |row| (row.block_num, row.idx),
             |row| (row.block_num, row.idx),
         )
@@ -900,7 +901,7 @@ impl ClickHouseSink {
         logs: &[LogRow],
         block_nums: &[i64],
     ) -> Result<CanonicalRowCheck> {
-        self.canonical_child_rows_present::<_, ChLogWire, _, _, _>(
+        self.canonical_child_rows_present::<_, ChLogWire, _, _, _, _>(
             CanonicalChildQuery {
                 table: "logs",
                 position_col: "log_idx",
@@ -910,6 +911,7 @@ impl ClickHouseSink {
             logs,
             block_nums,
             ChLogWire::from_row,
+            std::convert::identity,
             |row| (row.block_num, row.log_idx),
             |row| (row.block_num, row.log_idx),
         )
@@ -922,7 +924,7 @@ impl ClickHouseSink {
         receipts: &[ReceiptRow],
         block_nums: &[i64],
     ) -> Result<CanonicalRowCheck> {
-        self.canonical_child_rows_present::<_, ChReceiptWire, _, _, _>(
+        self.canonical_child_rows_present::<_, ChReceiptWire, _, _, _, _>(
             CanonicalChildQuery {
                 table: "receipts",
                 position_col: "tx_idx",
@@ -933,24 +935,30 @@ impl ClickHouseSink {
             receipts,
             block_nums,
             ChReceiptWire::from_row,
+            std::convert::identity,
             |row| (row.block_num, row.tx_idx),
             |row| (row.block_num, row.tx_idx),
         )
         .await
     }
 
-    async fn canonical_child_rows_present<S, W, F, K, G>(
+    /// `to_wire` renders a source row in the form compared with stored rows;
+    /// `normalize` brings each stored row into that same form first.
+    #[allow(clippy::too_many_arguments)]
+    async fn canonical_child_rows_present<S, W, F, N, K, G>(
         &self,
         query: CanonicalChildQuery<'_>,
         rows: &[S],
         block_nums: &[i64],
         to_wire: F,
+        normalize: N,
         row_key: K,
         wire_key: G,
     ) -> Result<CanonicalRowCheck>
     where
         W: Eq + RowOwned + RowRead,
         F: Fn(&S) -> W,
+        N: Fn(W) -> W,
         K: Fn(&S) -> (i64, i32),
         G: Fn(&W) -> (i64, i32),
     {
@@ -1032,6 +1040,7 @@ impl ClickHouseSink {
                 .await
                 .map_err(|e| anyhow!("ClickHouse canonical-row query for {table} failed: {e}"))?
             {
+                let existing = normalize(existing);
                 let key = wire_key(&existing);
                 while source_index < rows.len() && row_key(&rows[source_index]) < key {
                     source_index += 1;
@@ -1584,6 +1593,13 @@ impl ChTxWire {
         }
     }
 
+    /// Re-render `calls` with object keys sorted, so rows compare equal
+    /// regardless of the key order their producer serialized.
+    fn with_canonical_calls(mut self) -> Self {
+        self.calls = self.calls.map(|calls| canonical_json_text(&calls));
+        self
+    }
+
     fn into_row(self) -> Result<TxRow> {
         Ok(TxRow {
             block_num: self.block_num,
@@ -1616,6 +1632,33 @@ impl ChTxWire {
             valid_after: self.valid_after,
             signature_type: self.signature_type,
         })
+    }
+}
+
+/// Serialize JSON text with every object's keys sorted. Text that does not
+/// parse is returned unchanged.
+fn canonical_json_text(text: &str) -> String {
+    fn sort_keys(value: serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut entries = map.into_iter().collect::<Vec<_>>();
+                entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+                serde_json::Value::Object(
+                    entries
+                        .into_iter()
+                        .map(|(key, value)| (key, sort_keys(value)))
+                        .collect(),
+                )
+            }
+            serde_json::Value::Array(values) => {
+                serde_json::Value::Array(values.into_iter().map(sort_keys).collect())
+            }
+            other => other,
+        }
+    }
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(value) => sort_keys(value).to_string(),
+        Err(_) => text.to_string(),
     }
 }
 
@@ -2081,6 +2124,37 @@ mod tests {
         assert_eq!(wire.miner, format!("0x{}", "ee".repeat(20)));
         assert_eq!(wire.timestamp, dt);
         assert!(wire.extra_data.is_none());
+    }
+
+    #[test]
+    fn tx_wire_calls_compare_independent_of_key_order() {
+        let decoded = TxRow {
+            calls: Some(serde_json::json!([
+                {"to": "0x01", "value": "0x0", "input": "0x", "data": null, "nested": {"b": 1, "a": 2}}
+            ])),
+            ..Default::default()
+        };
+        let from_jsonb = TxRow {
+            calls: Some(serde_json::json!([
+                {"to": "0x01", "data": null, "input": "0x", "value": "0x0", "nested": {"a": 2, "b": 1}}
+            ])),
+            ..Default::default()
+        };
+        let stored = ChTxWire::from_row(&decoded);
+        assert_ne!(stored.calls, ChTxWire::from_row(&from_jsonb).calls);
+        assert!(
+            stored.with_canonical_calls() == ChTxWire::from_row(&from_jsonb).with_canonical_calls()
+        );
+
+        let changed = TxRow {
+            calls: Some(serde_json::json!([{"to": "0x02", "value": "0x0", "input": "0x"}])),
+            ..Default::default()
+        };
+        assert!(
+            ChTxWire::from_row(&decoded).with_canonical_calls()
+                != ChTxWire::from_row(&changed).with_canonical_calls()
+        );
+        assert_eq!(canonical_json_text("not json"), "not json");
     }
 
     #[test]
