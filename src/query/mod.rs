@@ -153,6 +153,11 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
     if !TS_LITERAL_RE.is_match(sql) {
         return sql.to_string();
     }
+    // Too long to be accepted: skip the parse and leave it unchanged, so the
+    // length check that follows still rejects it.
+    if sql.len() > validator::MAX_QUERY_LENGTH {
+        return sql.to_string();
+    }
     let Ok(statements) = Parser::parse_sql(&ClickHouseDialect {}, sql) else {
         return convert_every_timestamp_literal(sql);
     };
@@ -1199,10 +1204,11 @@ mod tests {
         let ts = "'2026-07-09T05:30:42+02:00'";
         let utc = "'2026-07-09 03:30:42'";
         let mut sql = format!("WITH c0 AS (SELECT concat({ts}, '') AS since)");
-        for i in 1..5000 {
+        for i in 1..2000 {
             sql.push_str(&format!(", c{i} AS (SELECT * FROM c{})", i - 1));
         }
-        sql.push_str(" SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM c4999)");
+        sql.push_str(" SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM c1999)");
+        assert!(sql.len() <= validator::MAX_QUERY_LENGTH);
         let expected = sql.replacen(ts, utc, 1);
         let converted = std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
@@ -1211,6 +1217,16 @@ mod tests {
             .join()
             .unwrap();
         assert_eq!(converted, expected);
+    }
+
+    #[test]
+    fn timestamp_rewrite_leaves_oversized_queries_unchanged() {
+        let prefix = "SELECT '2026-07-09T03:30:42+00:00' AS memo";
+        let sql = format!(
+            "{prefix}{}",
+            " ".repeat(validator::MAX_QUERY_LENGTH + 1 - prefix.len())
+        );
+        assert_eq!(convert_timestamp_literals_clickhouse(&sql, &[]), sql);
     }
 
     #[test]
@@ -1632,10 +1648,11 @@ mod tests {
 
     #[test]
     fn timestamp_literals_in_long_in_lists() {
-        let list = vec!["'2026-07-09T05:30:42+02:00'"; 20_000].join(",\n");
+        let list = vec!["'2026-07-09T05:30:42+02:00'"; 2_000].join(",\n");
         let sql = format!("SELECT num FROM blocks WHERE block_timestamp IN ({list})");
+        assert!(sql.len() <= validator::MAX_QUERY_LENGTH);
         let rewritten = convert_timestamp_literals_clickhouse(&sql, &[]);
-        assert_eq!(rewritten.matches("'2026-07-09 03:30:42'").count(), 20_000);
+        assert_eq!(rewritten.matches("'2026-07-09 03:30:42'").count(), 2_000);
     }
 
     #[test]

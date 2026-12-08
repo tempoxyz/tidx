@@ -454,6 +454,21 @@ pub async fn execute_query_tiered(
     signatures: &[&str],
     options: &QueryOptions,
 ) -> Result<QueryResult> {
+    with_request_deadline(
+        options,
+        execute_query_tiered_inner(pool, clickhouse, chain_id, sql, signatures, options),
+    )
+    .await
+}
+
+async fn execute_query_tiered_inner(
+    pool: &Pool,
+    clickhouse: Option<&crate::clickhouse::ClickHouseEngine>,
+    chain_id: u64,
+    sql: &str,
+    signatures: &[&str],
+    options: &QueryOptions,
+) -> Result<QueryResult> {
     // The keyword check, the split planner and the hot-window check parse the
     // raw input, partly on this worker: bound it before any of them runs.
     crate::query::check_event_signature_limits(sql, signatures)?;
@@ -663,16 +678,30 @@ async fn try_execute_tiered_split(
             timeout_ms,
             limit: options.limit,
         };
-        let (cold, hot) = tokio::join!(
-            ch.query_user_with_settings(
-                &cold_sql,
-                signatures,
-                timeout_ms,
-                eff_limit.max(1),
-                CH_QUERY_SETTINGS,
-            ),
-            execute_query_postgres(pool, &hot_sql, signatures, &hot_options),
+        let cold_query = ch.query_user_with_settings(
+            &cold_sql,
+            signatures,
+            timeout_ms,
+            eff_limit.max(1),
+            CH_QUERY_SETTINGS,
         );
+        let hot_query = reserve_for_degrade(execute_query_postgres(
+            pool,
+            &hot_sql,
+            signatures,
+            &hot_options,
+        ));
+        let (mut cold_query, mut hot_query) = (Box::pin(cold_query), Box::pin(hot_query));
+        // Handle the hot arm as soon as it settles, so a hot failure degrades
+        // to the archive at once instead of first waiting out the cold arm.
+        let cold_done = tokio::select! {
+            hot = &mut hot_query => Err(hot),
+            cold = &mut cold_query => Ok(cold),
+        };
+        let (cold, hot) = match cold_done {
+            Ok(cold) => (Some(cold), hot_query.await),
+            Err(hot) => (None, hot),
+        };
         let hot = match hot {
             Ok(hot) => hot,
             Err(e) if is_retryable_hot_postgres_failure(&e) => {
@@ -690,13 +719,24 @@ async fn try_execute_tiered_split(
             }
             Err(e) => return Err(e),
         };
+        let cold = match cold {
+            Some(cold) => cold,
+            None => cold_query.await,
+        };
         let mut cold_raw = cold?;
         normalize_cold_result(&mut cold_raw, &plan.selector_null_cols);
         (hot, cold_raw.into())
     } else {
         // Descending or unordered: hot (PostgreSQL) rows first.
         let hot_sql = plan.arm_sql(true, boundary, Some(eff_limit.max(0)));
-        let hot = match execute_query_postgres(pool, &hot_sql, signatures, options).await {
+        let hot_query = execute_query_postgres(pool, &hot_sql, signatures, options);
+        // Only hold back time for the archive fallback when one can run.
+        let hot_result = if clickhouse.is_some() {
+            reserve_for_degrade(hot_query).await
+        } else {
+            hot_query.await
+        };
+        let hot = match hot_result {
             Ok(hot) => hot,
             Err(e) if is_retryable_hot_postgres_failure(&e) => {
                 let Some(ch) = clickhouse else {
@@ -813,10 +853,20 @@ async fn degrade_split_to_clickhouse(
     start: Instant,
 ) -> Result<QueryResult> {
     tracing::warn!(target: "tidx::query", error = %hot_err, "tiered: hot arm failed; degrading split query to the clickhouse archive");
-    let timeout_ms = options
+    let mut timeout_ms = options
         .timeout_ms
         .saturating_sub(start.elapsed().as_millis() as u64)
         .max(TIERED_COLD_MIN_TIMEOUT_MS);
+    // The archive query stays within the request's shared deadline: once it
+    // has passed, the request times out instead of starting a fresh query.
+    if let Ok(remaining) = REQUEST_DEADLINE
+        .try_with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+    {
+        if remaining.is_zero() {
+            return Err(hot_err);
+        }
+        timeout_ms = timeout_ms.min((remaining.as_millis() as u64).max(1));
+    }
     let mut raw = ch
         .query_user_with_settings(
             sql,
@@ -921,6 +971,19 @@ fn finish_tiered(
 /// tables: full ClickHouse archive through the PostgreSQL planner, no hot
 /// PostgreSQL arm. Benchmarking reference against `tiered`.
 pub async fn execute_query_postgres_via_clickhouse(
+    pool: &Pool,
+    sql: &str,
+    signatures: &[&str],
+    options: &QueryOptions,
+) -> Result<QueryResult> {
+    with_request_deadline(
+        options,
+        execute_query_postgres_via_clickhouse_inner(pool, sql, signatures, options),
+    )
+    .await
+}
+
+async fn execute_query_postgres_via_clickhouse_inner(
     pool: &Pool,
     sql: &str,
     signatures: &[&str],
@@ -1096,20 +1159,74 @@ impl Drop for QueryConnectionCleanup {
     }
 }
 
+tokio::task_local! {
+    /// One deadline for every pre-query step of a request that takes
+    /// several (tiered, postgres-via-clickhouse), so their waits share one
+    /// `timeout_ms` budget instead of each getting a fresh one.
+    static REQUEST_DEADLINE: tokio::time::Instant;
+}
+
+/// Run `fut` with a shared deadline `timeout_ms` from now for its
+/// [`within_query_timeout`] steps.
+async fn with_request_deadline<T>(
+    options: &QueryOptions,
+    fut: impl std::future::Future<Output = T>,
+) -> T {
+    let own = tokio::time::Instant::now() + std::time::Duration::from_millis(options.timeout_ms);
+    // A nested call (e.g. a pg_clickhouse fallback) keeps the outer
+    // request's earlier deadline.
+    let deadline = REQUEST_DEADLINE
+        .try_with(|shared| (*shared).min(own))
+        .unwrap_or(own);
+    // Boxed: the wrapped query futures are large, and the scope would
+    // otherwise inline them into every caller's future.
+    REQUEST_DEADLINE.scope(deadline, Box::pin(fut)).await
+}
+
+/// Run a split's hot arm with its pool waits ending before the request's
+/// shared deadline, so a busy pool still leaves the archive fallback time to
+/// run. The reserve is `TIERED_COLD_MIN_TIMEOUT_MS`, or half the time left
+/// when that is shorter, so short request budgets still give the hot arm a
+/// chance to run.
+async fn reserve_for_degrade<T>(fut: impl std::future::Future<Output = T>) -> T {
+    match REQUEST_DEADLINE.try_with(|deadline| *deadline) {
+        Ok(deadline) => {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let reserve =
+                std::time::Duration::from_millis(TIERED_COLD_MIN_TIMEOUT_MS).min(remaining / 2);
+            REQUEST_DEADLINE
+                .scope(deadline - reserve, Box::pin(fut))
+                .await
+        }
+        Err(_) => fut.await,
+    }
+}
+
 /// Runs a step that checks out a pooled connection before the query itself,
-/// giving up when the query's timeout runs out first. That is reported as a
+/// giving up when the query's timeout runs out first, or the request's shared
+/// deadline when one is set. That is reported as a
 /// busy pool with the "Query timeout" message the API maps to 408.
 async fn within_query_timeout<T>(
     options: &QueryOptions,
     step: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
-    tokio::time::timeout(std::time::Duration::from_millis(options.timeout_ms), step)
+    let own = tokio::time::Instant::now() + std::time::Duration::from_millis(options.timeout_ms);
+    let deadline = REQUEST_DEADLINE
+        .try_with(|shared| (*shared).min(own))
+        .unwrap_or(own);
+    let timed_out = || {
+        Err(anyhow::Error::new(PostgresQueryFailure::Unavailable {
+            message: "Query timeout".to_string(),
+        }))
+    };
+    // Already past the deadline: don't start the step at all, so a pool
+    // checkout never takes a connection only to drop it mid-recycle.
+    if deadline <= tokio::time::Instant::now() {
+        return timed_out();
+    }
+    tokio::time::timeout_at(deadline, step)
         .await
-        .unwrap_or_else(|_| {
-            Err(anyhow::Error::new(PostgresQueryFailure::Unavailable {
-                message: "Query timeout".to_string(),
-            }))
-        })
+        .unwrap_or_else(|_| timed_out())
 }
 
 /// Run prepared SQL on PostgreSQL and stream the result rows into a
@@ -1684,6 +1801,105 @@ mod tests {
     use crate::query::EventSignature;
     use insta::assert_snapshot;
     use serde_json::{Value as J, json};
+
+    #[tokio::test(start_paused = true)]
+    async fn split_does_not_degrade_past_the_request_deadline() {
+        let config = crate::config::ClickHouseConfig {
+            enabled: true,
+            url: "http://127.0.0.1:1".to_string(),
+            database: Some("default".to_string()),
+            ..Default::default()
+        };
+        let ch = crate::clickhouse::ClickHouseEngine::new(&config, 4217).unwrap();
+        let options = QueryOptions {
+            timeout_ms: 1_000,
+            ..QueryOptions::default()
+        };
+        let err = with_request_deadline(&options, async {
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+            degrade_split_to_clickhouse(
+                &ch,
+                "SELECT 1",
+                &[],
+                &[],
+                anyhow!("Query timeout"),
+                &options,
+                Instant::now(),
+            )
+            .await
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "Query timeout");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hot_arm_pool_wait_leaves_time_for_the_archive_fallback() {
+        let options = QueryOptions {
+            timeout_ms: 1_000,
+            ..QueryOptions::default()
+        };
+        let remaining = with_request_deadline(&options, async {
+            let waited = reserve_for_degrade(within_query_timeout(&options, async {
+                std::future::pending::<Result<()>>().await
+            }))
+            .await;
+            assert!(waited.is_err());
+            REQUEST_DEADLINE
+                .with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+        })
+        .await;
+        assert_eq!(
+            remaining,
+            std::time::Duration::from_millis(TIERED_COLD_MIN_TIMEOUT_MS)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hot_arm_keeps_half_of_a_short_request_budget() {
+        let options = QueryOptions {
+            timeout_ms: 200,
+            ..QueryOptions::default()
+        };
+        let (ran, remaining) = with_request_deadline(&options, async {
+            let ran = reserve_for_degrade(within_query_timeout(&options, async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                Ok(())
+            }))
+            .await;
+            let waited = reserve_for_degrade(within_query_timeout(&options, async {
+                std::future::pending::<Result<()>>().await
+            }))
+            .await;
+            assert!(waited.is_err());
+            let remaining = REQUEST_DEADLINE
+                .with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
+            (ran, remaining)
+        })
+        .await;
+        assert!(ran.is_ok());
+        assert_eq!(remaining, std::time::Duration::from_millis(75));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_request_deadline_skips_the_step() {
+        let options = QueryOptions {
+            timeout_ms: 1_000,
+            ..QueryOptions::default()
+        };
+        let polled = std::sync::atomic::AtomicBool::new(false);
+        let result = with_request_deadline(&options, async {
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+            within_query_timeout(&options, async {
+                polled.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(!polled.load(std::sync::atomic::Ordering::SeqCst));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn prepare_drain_deadline_also_bounds_unanswered_cancellation() {

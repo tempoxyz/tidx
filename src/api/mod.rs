@@ -742,14 +742,21 @@ async fn handle_query_live(
         // query sees every block up to it, and each block announced after it
         // is queried on its own. Read after the query instead, a block that
         // arrived meanwhile would be in neither.
-        let mut last_block_num: u64 = head_poller::fetch_tip(&pool, params.chain_id)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(0);
+        //
+        // The stream's lifetime starts here, so the head lookup counts
+        // against it too.
+        let max_deadline = deadline_from_now(max_duration);
+        let tip = tokio::time::timeout_at(max_deadline, head_poller::fetch_tip(&pool, params.chain_id)).await;
+        let Ok(tip) = tip else {
+            yield Ok(SseEvent::default()
+                .event("error")
+                .json_data(serde_json::json!({ "ok": false, "error": "Stream duration limit reached" }))
+                .unwrap());
+            return;
+        };
+        let mut last_block_num: u64 = tip.ok().flatten().unwrap_or(0);
         let sigs: Vec<&str> = signatures.iter().map(String::as_str).collect();
         let mut block_query: Option<PostgresQuery> = None;
-        let max_deadline = deadline_from_now(max_duration);
 
         // Execute initial query (live streaming uses Postgres for realtime data)
         let initial = tag.clone().scope(execute_live_query(&permits, &pool, &sql, &sigs, &options));

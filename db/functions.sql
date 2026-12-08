@@ -50,7 +50,7 @@ DECLARE
   data_length NUMERIC;
 BEGIN
   -- Offset and length words must point inside the data.
-  IF offset_bytes < 0 OR offset_bytes + 32 > length(input) THEN
+  IF offset_bytes < 0 OR offset_bytes::BIGINT + 32 > length(input) THEN
     RETURN NULL;
   END IF;
   data_offset := abi_uint(substring(input FROM offset_bytes + 1 FOR 32));
