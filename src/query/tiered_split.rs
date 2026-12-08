@@ -58,6 +58,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
 
 use super::parser::{AbiType, EventSignature};
 use super::validator::postgres_relation_key;
@@ -254,6 +255,9 @@ pub fn plan_tiered_split(sql: &str, events: &[EventSignature]) -> Option<TieredS
     if super::has_mixed_case_hex_literal(sql) {
         return None;
     }
+    if !quoted_text_round_trips(sql) {
+        return None;
+    }
     let mut statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
     if statements.len() != 1 {
         return None;
@@ -374,6 +378,29 @@ pub fn plan_tiered_split(sql: &str, events: &[EventSignature]) -> Option<TieredS
         cold_leads,
         sql_limit,
         selector_null_cols,
+    })
+}
+
+/// Whether every string literal and quoted identifier in `sql` reads the same
+/// after the arms re-render the parsed statement, on both engines.
+///
+/// sqlparser's Display writes a quote that follows a backslash, and a doubled
+/// quote, as they are instead of doubling them, so such a value would end
+/// early or lose a quote in the arm SQL. ClickHouse also reads backslash
+/// escapes in string literals, which PostgreSQL keeps as plain characters.
+fn quoted_text_round_trips(sql: &str) -> bool {
+    if !sql.contains('\\') && !sql.contains("''''") && !sql.contains("\"\"\"\"") {
+        return true;
+    }
+    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, sql).tokenize() else {
+        return false;
+    };
+    tokens.iter().all(|token| match token {
+        Token::SingleQuotedString(s) => !s.contains('\\') && !s.contains("''"),
+        Token::Word(word) => word.quote_style.is_none_or(|q| {
+            !word.value.contains(&format!("\\{q}")) && !word.value.contains(&format!("{q}{q}"))
+        }),
+        _ => true,
     })
 }
 
@@ -1747,6 +1774,29 @@ mod tests {
         assert!(plan("SELECT num FROM blocks WHERE num BETWEEN 5 AND 10 LIMIT 10").is_some());
         assert!(plan("SELECT block_num FROM receipts WHERE \"to\" IS NULL LIMIT 10").is_some());
         assert!(plan("SELECT block_num FROM receipts WHERE NOT (status = 0) LIMIT 10").is_some());
+    }
+
+    #[test]
+    fn rejects_quoted_text_that_does_not_round_trip() {
+        // A quote after a backslash is not re-doubled when the arm SQL is
+        // rendered, so the literal would end early on the hot arm.
+        assert!(plan("SELECT hash FROM txs WHERE value = 'x\\'' OR value = ''' LIMIT 1").is_none());
+        // ClickHouse reads backslash escapes that PostgreSQL keeps verbatim.
+        assert!(plan("SELECT hash FROM txs WHERE value = 'a\\b' LIMIT 1").is_none());
+        // A doubled quote in the value is rendered undoubled.
+        assert!(plan("SELECT hash FROM txs WHERE value = 'a''''b' LIMIT 1").is_none());
+        assert!(plan(r#"SELECT num AS "a\""b" FROM blocks ORDER BY num DESC LIMIT 5"#).is_none());
+        // Single quotes and backslash-only identifiers still round-trip.
+        let p = plan("SELECT hash FROM txs WHERE value = 'it''s' LIMIT 1").unwrap();
+        assert_eq!(
+            p.arm_sql(true, 7, None),
+            "SELECT hash FROM txs WHERE (value = 'it''s') AND block_num > 7 LIMIT 1"
+        );
+        let p = plan(r#"SELECT num AS "a\b" FROM blocks ORDER BY num DESC LIMIT 5"#).unwrap();
+        assert_eq!(
+            p.arm_sql(true, 7, None),
+            r#"SELECT num AS "a\b" FROM blocks WHERE num > 7 ORDER BY num DESC LIMIT 5"#
+        );
     }
 
     #[test]
