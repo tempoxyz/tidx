@@ -454,6 +454,21 @@ pub async fn execute_query_tiered(
     signatures: &[&str],
     options: &QueryOptions,
 ) -> Result<QueryResult> {
+    with_request_deadline(
+        options,
+        execute_query_tiered_inner(pool, clickhouse, chain_id, sql, signatures, options),
+    )
+    .await
+}
+
+async fn execute_query_tiered_inner(
+    pool: &Pool,
+    clickhouse: Option<&crate::clickhouse::ClickHouseEngine>,
+    chain_id: u64,
+    sql: &str,
+    signatures: &[&str],
+    options: &QueryOptions,
+) -> Result<QueryResult> {
     // The keyword check, the split planner and the hot-window check parse the
     // raw input, partly on this worker: bound it before any of them runs.
     crate::query::check_event_signature_limits(sql, signatures)?;
@@ -926,6 +941,19 @@ pub async fn execute_query_postgres_via_clickhouse(
     signatures: &[&str],
     options: &QueryOptions,
 ) -> Result<QueryResult> {
+    with_request_deadline(
+        options,
+        execute_query_postgres_via_clickhouse_inner(pool, sql, signatures, options),
+    )
+    .await
+}
+
+async fn execute_query_postgres_via_clickhouse_inner(
+    pool: &Pool,
+    sql: &str,
+    signatures: &[&str],
+    options: &QueryOptions,
+) -> Result<QueryResult> {
     // Without the ch.* schema, bare table names would silently resolve to
     // public.* (plain PostgreSQL) — refuse instead.
     if !within_query_timeout(options, crate::db::tiered::is_bootstrapped(pool)).await? {
@@ -1096,14 +1124,39 @@ impl Drop for QueryConnectionCleanup {
     }
 }
 
+tokio::task_local! {
+    /// One deadline for every pre-query step of a request that takes
+    /// several (tiered, postgres-via-clickhouse), so their waits share one
+    /// `timeout_ms` budget instead of each getting a fresh one.
+    static REQUEST_DEADLINE: tokio::time::Instant;
+}
+
+/// Run `fut` with a shared deadline `timeout_ms` from now for its
+/// [`within_query_timeout`] steps.
+async fn with_request_deadline<T>(
+    options: &QueryOptions,
+    fut: impl std::future::Future<Output = T>,
+) -> T {
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_millis(options.timeout_ms);
+    // Boxed: the wrapped query futures are large, and the scope would
+    // otherwise inline them into every caller's future.
+    REQUEST_DEADLINE.scope(deadline, Box::pin(fut)).await
+}
+
 /// Runs a step that checks out a pooled connection before the query itself,
-/// giving up when the query's timeout runs out first. That is reported as a
+/// giving up when the query's timeout runs out first, or the request's shared
+/// deadline when one is set. That is reported as a
 /// busy pool with the "Query timeout" message the API maps to 408.
 async fn within_query_timeout<T>(
     options: &QueryOptions,
     step: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
-    tokio::time::timeout(std::time::Duration::from_millis(options.timeout_ms), step)
+    let own = tokio::time::Instant::now() + std::time::Duration::from_millis(options.timeout_ms);
+    let deadline = REQUEST_DEADLINE
+        .try_with(|shared| (*shared).min(own))
+        .unwrap_or(own);
+    tokio::time::timeout_at(deadline, step)
         .await
         .unwrap_or_else(|_| {
             Err(anyhow::Error::new(PostgresQueryFailure::Unavailable {

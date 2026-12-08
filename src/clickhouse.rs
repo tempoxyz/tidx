@@ -486,12 +486,41 @@ fn timeout_error(timeout: std::time::Duration) -> anyhow::Error {
 
 /// ClickHouse's error text for a failed query, without the server version it
 /// appends and sanitized like PostgreSQL error messages.
+///
+/// Only the head of the body is scanned: the result keeps 500 bytes anyway,
+/// and a failed query's body can be megabytes. The error code name at the end
+/// (such as `(TIMEOUT_EXCEEDED)`) is kept even when the message is cut, since
+/// clients classify errors by it.
 fn sanitize_server_error(text: &str) -> String {
+    const HEAD: usize = 4096;
     let text = text.trim();
-    let text = regex_lite::Regex::new(r"\s*\(version [^()]*(\([^()]*\))?\)")
-        .map(|re| re.replace_all(text, "").into_owned())
-        .unwrap_or_else(|_| text.to_string());
-    crate::service::sanitize_db_error(&text)
+    let code = {
+        let mut start = text.len().saturating_sub(256);
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        regex_lite::Regex::new(r"\(([A-Z][A-Z0-9_]{2,})\)\s*(\(version [^()]*(\([^()]*\))?\))?$")
+            .ok()
+            .and_then(|re| re.captures(&text[start..]))
+            .map(|c| c[1].to_string())
+    };
+    let mut end = text.len().min(HEAD);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = &text[..end];
+    let head = regex_lite::Regex::new(r"\s*\(version [^()]*(\([^()]*\))?\)")
+        .map(|re| re.replace_all(head, "").into_owned())
+        .unwrap_or_else(|_| head.to_string());
+    let mut sanitized = crate::service::sanitize_db_error(&head);
+    if let Some(code) = code {
+        let code = format!("({code})");
+        if !sanitized.contains(&code) {
+            sanitized.push(' ');
+            sanitized.push_str(&code);
+        }
+    }
+    sanitized
 }
 
 /// Wrap a reqwest send failure, keeping the typed source so
@@ -595,6 +624,24 @@ pub struct QueryResult {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sanitize_server_error_keeps_code_of_long_messages() {
+        let body = format!(
+            "Code: 159. DB::Exception: Timeout exceeded: {} (TIMEOUT_EXCEEDED) (version 24.8.1.1 (official build))",
+            "x".repeat(20_000)
+        );
+        let out = sanitize_server_error(&body);
+        assert!(out.len() < 600, "{}", out.len());
+        assert!(out.ends_with("(TIMEOUT_EXCEEDED)"), "{out}");
+        assert!(!out.contains("version"), "{out}");
+
+        let short = "Code: 62. DB::Exception: Syntax error (SYNTAX_ERROR) (version 24.8.1.1 (official build))";
+        assert_eq!(
+            sanitize_server_error(short),
+            "Code: 62. DB::Exception: Syntax error (SYNTAX_ERROR)"
+        );
+    }
+
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

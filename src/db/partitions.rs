@@ -118,7 +118,17 @@ pub async fn drop_partition(pool: &Pool, table: &str, name: &str) -> Result<()> 
 /// Drop tables on the weekly naming grid of the core tables that are no
 /// longer attached to their parent, as `drop_partition` leaves behind when it
 /// stops between its DETACH and its DROP. Returns the dropped names.
-pub async fn drop_detached_partitions(pool: &Pool) -> Result<Vec<String>> {
+///
+/// Only a table the prune round would have dropped is touched: its whole week
+/// is before `cutoff` and every block in it is at or below `pruned_below`
+/// (already archived). Anything else, such as a recent partition an operator
+/// detached on purpose, is left alone. A table that fails to drop is logged
+/// and skipped so one bad leftover cannot stall retention.
+pub async fn drop_detached_partitions(
+    pool: &Pool,
+    cutoff: DateTime<Utc>,
+    pruned_below: u64,
+) -> Result<Vec<String>> {
     let conn = pool.get().await?;
     let rows = conn
         .query(
@@ -134,9 +144,46 @@ pub async fn drop_detached_partitions(pool: &Pool) -> Result<Vec<String>> {
     let mut dropped = Vec::with_capacity(rows.len());
     for row in rows {
         let name: String = row.get(0);
-        conn.execute(&format!("DROP TABLE IF EXISTS {name}"), &[])
-            .await?;
-        dropped.push(name);
+        let Some((table, date)) = name.split_once("_p") else {
+            continue;
+        };
+        let Ok(date) = chrono::NaiveDate::parse_from_str(date, "%Y%m%d") else {
+            continue;
+        };
+        let start = Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0).unwrap());
+        if start + chrono::Duration::weeks(1) > cutoff {
+            continue;
+        }
+        let block_col = if table == "blocks" {
+            "num"
+        } else {
+            "block_num"
+        };
+        let result = async {
+            let max: Option<i64> = conn
+                .query_one(
+                    &format!("SELECT MAX({block_col}) FROM public.\"{name}\""),
+                    &[],
+                )
+                .await?
+                .get(0);
+            if max.is_some_and(|max| max < 0 || max as u64 > pruned_below) {
+                return Ok::<_, anyhow::Error>(false);
+            }
+            conn.execute(&format!("DROP TABLE IF EXISTS public.\"{name}\""), &[])
+                .await?;
+            Ok(true)
+        }
+        .await;
+        match result {
+            Ok(true) => dropped.push(name),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(
+                partition = %name,
+                error = %e,
+                "Failed to drop a detached partition; skipping it"
+            ),
+        }
     }
     Ok(dropped)
 }

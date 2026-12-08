@@ -475,6 +475,56 @@ async fn test_pruner_drops_partitions_left_detached() {
 
 #[tokio::test]
 #[serial(db)]
+async fn test_pruner_keeps_detached_partitions_with_unpruned_rows() {
+    let db = TestDb::empty().await;
+    db.truncate_all().await;
+
+    // Old enough to be past the cutoff, but holding blocks above the prune
+    // line: dropping it would lose rows that were never archived.
+    let old_ts = Utc::now() - Duration::weeks(10);
+    seed_range(&db.pool, 1..=20, old_ts).await;
+    seed_range(&db.pool, 21..=40, Utc::now()).await;
+    set_state(&db.pool, 40, 2000).await;
+    set_hot_boundary(&db.pool, CHAIN_ID, 10, Some(old_ts))
+        .await
+        .unwrap();
+
+    let week = tidx::db::partitions::week_index(old_ts);
+    let logs_partition = tidx::db::partitions::partition_name("logs", week);
+    let conn = db.pool.get().await.unwrap();
+    conn.execute(
+        &format!("ALTER TABLE logs DETACH PARTITION {logs_partition}"),
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let sinks = SinkSet::new(db.pool.clone());
+    // The tick itself may fail on the missing logs partition; the sweep
+    // must not drop the table either way.
+    let _ = Pruner::new(sinks, CHAIN_ID, &retention(false))
+        .unwrap()
+        .tick()
+        .await;
+
+    let exists: bool = conn
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = $1 AND relkind = 'r')",
+            &[&logs_partition],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(exists, "{logs_partition} was dropped with unpruned rows");
+
+    // Free the week's name for later tests.
+    conn.execute(&format!("DROP TABLE {logs_partition}"), &[])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[serial(db)]
 async fn test_hot_boundary_can_move_backwards_after_restore() {
     let db = TestDb::empty().await;
     db.truncate_all().await;

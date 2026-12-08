@@ -153,6 +153,10 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
     if !TS_LITERAL_RE.is_match(sql) {
         return sql.to_string();
     }
+    // Too long to be accepted anyway: don't spend a full parse on it.
+    if sql.len() > validator::MAX_QUERY_LENGTH {
+        return convert_every_timestamp_literal(sql);
+    }
     let Ok(statements) = Parser::parse_sql(&ClickHouseDialect {}, sql) else {
         return convert_every_timestamp_literal(sql);
     };
