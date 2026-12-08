@@ -58,8 +58,10 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
 
 use super::parser::{AbiType, EventSignature};
+use super::validator::postgres_relation_key;
 
 /// Core tables with a physical block-number column in both stores.
 const CORE_TABLES: [&str; 4] = ["blocks", "txs", "logs", "receipts"];
@@ -253,6 +255,9 @@ pub fn plan_tiered_split(sql: &str, events: &[EventSignature]) -> Option<TieredS
     if super::has_mixed_case_hex_literal(sql) {
         return None;
     }
+    if !quoted_text_round_trips(sql) {
+        return None;
+    }
     let mut statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
     if statements.len() != 1 {
         return None;
@@ -376,6 +381,29 @@ pub fn plan_tiered_split(sql: &str, events: &[EventSignature]) -> Option<TieredS
     })
 }
 
+/// Whether every string literal and quoted identifier in `sql` reads the same
+/// after the arms re-render the parsed statement, on both engines.
+///
+/// sqlparser's Display writes a quote that follows a backslash, and a doubled
+/// quote, as they are instead of doubling them, so such a value would end
+/// early or lose a quote in the arm SQL. ClickHouse also reads backslash
+/// escapes in string literals, which PostgreSQL keeps as plain characters.
+fn quoted_text_round_trips(sql: &str) -> bool {
+    if !sql.contains('\\') && !sql.contains("''''") && !sql.contains("\"\"\"\"") {
+        return true;
+    }
+    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, sql).tokenize() else {
+        return false;
+    };
+    tokens.iter().all(|token| match token {
+        Token::SingleQuotedString(s) => !s.contains('\\') && !s.contains("''"),
+        Token::Word(word) => word.quote_style.is_none_or(|q| {
+            !word.value.contains(&format!("\\{q}")) && !word.value.contains(&format!("{q}{q}"))
+        }),
+        _ => true,
+    })
+}
+
 /// Resolve every projected column; reject `Blocked` kinds, unresolvable
 /// references, and duplicate output names (PostgreSQL repeats them,
 /// ClickHouse renames the duplicate, e.g. `hash, txs.hash`). Returns
@@ -493,29 +521,45 @@ fn literal_safe(kind: ColKind, expr: &Expr, range: bool) -> bool {
     match kind {
         Num | NumText => numeric_literal(expr),
         Hex => !range && canonical_hex_literal(unwrap_nested(expr)),
+        // The hot arm rewrites '0x' + 40+ hex digits to bytea escape form
+        // (`convert_hex_literals_postgres`), which a text column never equals.
         Text => {
             !range
                 && matches!(
                     unwrap_nested(expr),
                     Expr::Value(v) if matches!(v.value, Value::SingleQuotedString(_))
+                        && !super::HEX_LITERAL_RE.is_match(&v.value.to_string())
                 )
         }
         Ts | Selector | Blocked => false,
     }
 }
 
-/// Plain (optionally negated) numeric literal.
+/// Plain (optionally negated) integer literal within the 64-bit range.
+/// PostgreSQL reads decimals, exponents and larger integers as exact NUMERIC
+/// while ClickHouse reads them as Float64, so the arms would compare them
+/// differently.
 fn numeric_literal(expr: &Expr) -> bool {
-    match unwrap_nested(expr) {
-        Expr::Value(v) => matches!(v.value, Value::Number(..)),
+    let (negated, inner) = match unwrap_nested(expr) {
         Expr::UnaryOp {
             op: UnaryOperator::Minus,
             expr,
-        } => matches!(
-            unwrap_nested(expr),
-            Expr::Value(v) if matches!(v.value, Value::Number(..))
-        ),
-        _ => false,
+        } => (true, unwrap_nested(expr)),
+        other => (false, other),
+    };
+    let Expr::Value(v) = inner else {
+        return false;
+    };
+    let Value::Number(digits, false) = &v.value else {
+        return false;
+    };
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if negated {
+        format!("-{digits}").parse::<i64>().is_ok()
+    } else {
+        digits.parse::<u64>().is_ok()
     }
 }
 
@@ -1024,12 +1068,18 @@ fn order_direction(query: &Query, relations: &[SplitRelation]) -> Option<Option<
 
 // ─── Split-ineligible routing: hot-window confinement ──────────────────────
 
-/// Block-number columns whose lower bounds can confine a query to the hot
-/// PostgreSQL window.
-const BLOCK_BOUND_COLUMNS: &[&str] = &["block_num", "block_number", "num"];
+/// The block-number column whose lower bound can confine a scan to the hot
+/// PostgreSQL window, and its timestamp column, compared against the
+/// boundary block's timestamp.
+#[derive(Clone, Copy)]
+struct BoundColumns {
+    block: &'static str,
+    ts: &'static str,
+}
 
-/// Timestamp columns, compared against the boundary block's timestamp.
-const TS_BOUND_COLUMNS: &[&str] = &["block_timestamp", "timestamp"];
+/// Event signatures by lowercased name (event references match
+/// case-insensitively).
+type EventMap = HashMap<String, EventSignature>;
 
 /// Aggregate functions that mark a query as an aggregation shape.
 const AGGREGATE_FUNCTIONS: &[&str] = &["count", "sum", "avg", "min", "max"];
@@ -1066,8 +1116,13 @@ impl Floor {
 /// Whether every table scan in the query is provably bounded to the hot
 /// PostgreSQL window (a lower bound at/above the prune boundary among the
 /// top-level WHERE conjuncts of each SELECT).
-pub fn hot_window_confined(sql: &str, boundary: i64, boundary_ts: Option<DateTime<Utc>>) -> bool {
-    hot_window_confinement(sql, boundary, boundary_ts).is_some()
+pub fn hot_window_confined(
+    sql: &str,
+    boundary: i64,
+    boundary_ts: Option<DateTime<Utc>>,
+    signatures: &[&str],
+) -> bool {
+    hot_window_confinement(sql, boundary, boundary_ts, signatures).is_some()
 }
 
 /// [`hot_window_confined`], plus the scan floor and aggregation shape that
@@ -1080,12 +1135,20 @@ pub fn hot_window_confined(sql: &str, boundary: i64, boundary_ts: Option<DateTim
 /// correct. Hence the conservative grammar: single-relation FROM (no
 /// joins), no expression subqueries, CTE/derived sources confined by their
 /// own inner bounds, set operations confined on every branch. Unparseable
-/// SQL routes cold.
+/// SQL routes cold. `signatures` are the request's event signatures: their
+/// tables shadow same-named core tables, and only their raw block columns
+/// bound a scan. Unparseable signatures route cold.
 pub fn hot_window_confinement(
     sql: &str,
     boundary: i64,
     boundary_ts: Option<DateTime<Utc>>,
+    signatures: &[&str],
 ) -> Option<HotWindow> {
+    let mut events = EventMap::new();
+    for sig in signatures {
+        let sig = EventSignature::parse(sig).ok()?;
+        events.insert(sig.name.to_lowercase(), sig);
+    }
     let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
     let [Statement::Query(query)] = statements.as_slice() else {
         return None;
@@ -1106,7 +1169,7 @@ pub fn hot_window_confinement(
     if has_expr_subquery {
         return None;
     }
-    let floor = confined_query(query, &HashMap::new(), boundary, boundary_ts)?;
+    let floor = confined_query(query, &HashMap::new(), &events, boundary, boundary_ts)?;
     Some(HotWindow {
         floor: match floor {
             Floor::Block(v) => Some(v),
@@ -1137,6 +1200,7 @@ fn query_has_aggregate(query: &Query) -> bool {
 fn confined_query(
     query: &Query,
     outer_ctes: &HashMap<String, Option<Floor>>,
+    events: &EventMap,
     boundary: i64,
     boundary_ts: Option<DateTime<Utc>>,
 ) -> Option<Floor> {
@@ -1146,25 +1210,26 @@ fn confined_query(
             return None;
         }
         for cte in &with.cte_tables {
-            let floor = confined_query(&cte.query, &ctes, boundary, boundary_ts);
-            ctes.insert(cte.alias.name.value.to_lowercase(), floor);
+            let floor = confined_query(&cte.query, &ctes, events, boundary, boundary_ts);
+            ctes.insert(postgres_relation_key(&cte.alias.name), floor);
         }
     }
-    confined_body(&query.body, &ctes, boundary, boundary_ts)
+    confined_body(&query.body, &ctes, events, boundary, boundary_ts)
 }
 
 fn confined_body(
     body: &SetExpr,
     ctes: &HashMap<String, Option<Floor>>,
+    events: &EventMap,
     boundary: i64,
     boundary_ts: Option<DateTime<Utc>>,
 ) -> Option<Floor> {
     match body {
-        SetExpr::Select(select) => confined_select(select, ctes, boundary, boundary_ts),
-        SetExpr::Query(query) => confined_query(query, ctes, boundary, boundary_ts),
+        SetExpr::Select(select) => confined_select(select, ctes, events, boundary, boundary_ts),
+        SetExpr::Query(query) => confined_query(query, ctes, events, boundary, boundary_ts),
         SetExpr::SetOperation { left, right, .. } => {
-            let l = confined_body(left, ctes, boundary, boundary_ts)?;
-            let r = confined_body(right, ctes, boundary, boundary_ts)?;
+            let l = confined_body(left, ctes, events, boundary, boundary_ts)?;
+            let r = confined_body(right, ctes, events, boundary, boundary_ts)?;
             Some(l.widen(r))
         }
         // Reads no tables.
@@ -1177,6 +1242,7 @@ fn confined_body(
 fn confined_select(
     select: &Select,
     ctes: &HashMap<String, Option<Floor>>,
+    events: &EventMap,
     boundary: i64,
     boundary_ts: Option<DateTime<Utc>>,
 ) -> Option<Floor> {
@@ -1191,18 +1257,51 @@ fn confined_select(
             lateral: false,
             subquery,
             ..
-        } => confined_query(subquery, ctes, boundary, boundary_ts),
+        } => confined_query(subquery, ctes, events, boundary, boundary_ts),
         factor => {
             let (name, _) = plain_table(factor)?;
             // CTE outputs may aggregate or rename block columns, so an outer
             // bound proves nothing; only the CTE's own bound counts.
-            if let Some(&cte_floor) = ctes.get(&name.value.to_lowercase()) {
+            // Keyed as PostgreSQL resolves names: a quoted or non-ASCII case
+            // variant of a table name is a different relation.
+            if let Some(&cte_floor) = ctes.get(&postgres_relation_key(&name)) {
                 return cte_floor;
             }
-            // Base table or event reference: needs a hot lower bound among
-            // the top-level WHERE conjuncts.
-            hot_conjunct_floor(select.selection.as_ref()?, boundary, boundary_ts)
+            // Base table or event reference: needs a hot lower bound on its
+            // own block or timestamp column among the top-level WHERE
+            // conjuncts.
+            let cols = bound_columns(&name, events)?;
+            hot_conjunct_floor(select.selection.as_ref()?, cols, boundary, boundary_ts)
         }
+    }
+}
+
+/// Block and timestamp columns of a FROM reference. Event tables shadow
+/// same-named core tables and expose the raw `block_num`/`block_timestamp`;
+/// a decoded parameter of either name makes the reference ambiguous.
+fn bound_columns(name: &Ident, events: &EventMap) -> Option<BoundColumns> {
+    let name_lc = name.value.to_lowercase();
+    if let Some(sig) = events.get(&name_lc) {
+        let shadowed = sig.params.iter().any(|p| {
+            p.name.as_deref().is_some_and(|n| {
+                n.eq_ignore_ascii_case("block_num") || n.eq_ignore_ascii_case("block_timestamp")
+            })
+        });
+        return (!shadowed).then_some(BoundColumns {
+            block: "block_num",
+            ts: "block_timestamp",
+        });
+    }
+    match name_lc.as_str() {
+        "blocks" => Some(BoundColumns {
+            block: "num",
+            ts: "timestamp",
+        }),
+        "txs" | "logs" | "receipts" => Some(BoundColumns {
+            block: "block_num",
+            ts: "block_timestamp",
+        }),
+        _ => None,
     }
 }
 
@@ -1210,6 +1309,7 @@ fn confined_select(
 /// don't count: the other branch may match cold rows.
 fn hot_conjunct_floor(
     expr: &Expr,
+    cols: BoundColumns,
     boundary: i64,
     boundary_ts: Option<DateTime<Utc>>,
 ) -> Option<Floor> {
@@ -1226,7 +1326,7 @@ fn hot_conjunct_floor(
                 stack.push(right);
             }
             leaf => {
-                if let Some(found) = hot_lower_bound(leaf, boundary, boundary_ts) {
+                if let Some(found) = hot_lower_bound(leaf, cols, boundary, boundary_ts) {
                     // Block bounds beat Unknown; among blocks, keep the max.
                     best = Some(match (best, found) {
                         (Some(Floor::Block(a)), Floor::Block(b)) => Floor::Block(a.max(b)),
@@ -1242,18 +1342,19 @@ fn hot_conjunct_floor(
 
 fn hot_lower_bound(
     expr: &Expr,
+    cols: BoundColumns,
     boundary: i64,
     boundary_ts: Option<DateTime<Utc>>,
 ) -> Option<Floor> {
     use BinaryOperator::{Eq, Gt, GtEq, Lt, LtEq};
     match expr {
         Expr::BinaryOp { left, op, right } => match op {
-            GtEq => bound_floor(left, right, false, boundary, boundary_ts),
-            Gt => bound_floor(left, right, true, boundary, boundary_ts),
-            LtEq => bound_floor(right, left, false, boundary, boundary_ts),
-            Lt => bound_floor(right, left, true, boundary, boundary_ts),
-            Eq => bound_floor(left, right, false, boundary, boundary_ts)
-                .or_else(|| bound_floor(right, left, false, boundary, boundary_ts)),
+            GtEq => bound_floor(left, right, cols, false, boundary, boundary_ts),
+            Gt => bound_floor(left, right, cols, true, boundary, boundary_ts),
+            LtEq => bound_floor(right, left, cols, false, boundary, boundary_ts),
+            Lt => bound_floor(right, left, cols, true, boundary, boundary_ts),
+            Eq => bound_floor(left, right, cols, false, boundary, boundary_ts)
+                .or_else(|| bound_floor(right, left, cols, false, boundary, boundary_ts)),
             _ => None,
         },
         Expr::Between {
@@ -1261,7 +1362,7 @@ fn hot_lower_bound(
             negated: false,
             low,
             ..
-        } => bound_floor(expr, low, false, boundary, boundary_ts),
+        } => bound_floor(expr, low, cols, false, boundary, boundary_ts),
         // Block-list membership with every block above the boundary
         // (page-enrichment shapes: `block_num IN (…recent blocks…)`).
         Expr::InList {
@@ -1269,8 +1370,7 @@ fn hot_lower_bound(
             list,
             negated: false,
         } => {
-            if !column_parts(unwrap_nested(expr))
-                .is_some_and(|(_, name)| BLOCK_BOUND_COLUMNS.contains(&name.as_str()))
+            if column_parts(unwrap_nested(expr)).is_none_or(|(_, name)| name != cols.block)
                 || list.is_empty()
             {
                 return None;
@@ -1295,12 +1395,13 @@ fn hot_lower_bound(
 fn bound_floor(
     col: &Expr,
     lit: &Expr,
+    cols: BoundColumns,
     strict: bool,
     boundary: i64,
     boundary_ts: Option<DateTime<Utc>>,
 ) -> Option<Floor> {
     let (_, name) = column_parts(unwrap_nested(col))?;
-    if BLOCK_BOUND_COLUMNS.contains(&name.as_str()) {
+    if name == cols.block {
         return literal_i64(lit)
             .filter(|v| {
                 if strict {
@@ -1311,7 +1412,7 @@ fn bound_floor(
             })
             .map(Floor::Block);
     }
-    if TS_BOUND_COLUMNS.contains(&name.as_str()) {
+    if name == cols.ts {
         return match (literal_ts(lit), boundary_ts) {
             (Some(v), Some(b)) if v >= b => Some(Floor::Unknown),
             // Boundary timestamp unknown: cannot prove hot; route cold.
@@ -1694,6 +1795,96 @@ mod tests {
     }
 
     #[test]
+    fn rejects_hex_shaped_text_literals() {
+        // The hot arm rewrites these to bytea escape form; the cold arm
+        // compares the text as written.
+        let sig = ["Memo(address indexed sender, string note)"];
+        assert!(
+            plan_ev(
+                &format!("SELECT block_num FROM memo WHERE note = '{ADDR}' LIMIT 1"),
+                &sig
+            )
+            .is_none()
+        );
+        assert!(
+            plan_ev(
+                &format!("SELECT block_num FROM memo WHERE note IN ('a', '{HASH}') LIMIT 1"),
+                &sig
+            )
+            .is_none()
+        );
+        // Embedded in a longer value, the rendered '' quoting still matches.
+        assert!(
+            plan_ev(
+                &format!("SELECT block_num FROM memo WHERE note = 'a''{ADDR}''' LIMIT 1"),
+                &sig
+            )
+            .is_none()
+        );
+        // Other text, and hex literals on hex columns, still split.
+        assert!(
+            plan_ev(
+                &format!("SELECT block_num FROM memo WHERE note = 'id {ADDR}' LIMIT 1"),
+                &sig
+            )
+            .is_some()
+        );
+        assert!(
+            plan_ev(
+                &format!("SELECT block_num FROM memo WHERE sender = '{ADDR}' LIMIT 1"),
+                &sig
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn rejects_non_integer_numeric_literals() {
+        // PostgreSQL compares these as exact NUMERIC, ClickHouse as Float64.
+        for pred in [
+            "gas_used = 21000.0000000000000001",
+            "gas_used = 2.1e4",
+            "num > 18446744073709551616",
+            "num < -9223372036854775809",
+            "num IN (1, 2.5)",
+            "num BETWEEN 1 AND 1e3",
+            "num BETWEEN 0.5 AND 10",
+        ] {
+            assert!(
+                plan(&format!("SELECT num FROM blocks WHERE {pred} LIMIT 1")).is_none(),
+                "{pred}"
+            );
+        }
+        let sig = ["Transfer(address indexed from, address indexed to, uint256 value)"];
+        assert!(
+            plan_ev(
+                "SELECT block_num FROM transfer WHERE value = 100000000000000000000000 LIMIT 1",
+                &sig
+            )
+            .is_none()
+        );
+        // 64-bit integers still split.
+        for pred in [
+            "num = 18446744073709551615",
+            "num > -9223372036854775808",
+            "num IN (1, 2)",
+            "num BETWEEN 5 AND 10",
+        ] {
+            assert!(
+                plan(&format!("SELECT num FROM blocks WHERE {pred} LIMIT 1")).is_some(),
+                "{pred}"
+            );
+        }
+        assert!(
+            plan_ev(
+                "SELECT block_num FROM transfer WHERE value >= 1000 LIMIT 1",
+                &sig
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
     fn accepts_grammar_predicates() {
         // Parenthesized operands (`((num) < (n))` is a real client shape).
         let p = plan("SELECT hash, num, timestamp FROM blocks WHERE ((num) < (29000441)) ORDER BY num DESC LIMIT 11")
@@ -1708,6 +1899,29 @@ mod tests {
         assert!(plan("SELECT num FROM blocks WHERE num BETWEEN 5 AND 10 LIMIT 10").is_some());
         assert!(plan("SELECT block_num FROM receipts WHERE \"to\" IS NULL LIMIT 10").is_some());
         assert!(plan("SELECT block_num FROM receipts WHERE NOT (status = 0) LIMIT 10").is_some());
+    }
+
+    #[test]
+    fn rejects_quoted_text_that_does_not_round_trip() {
+        // A quote after a backslash is not re-doubled when the arm SQL is
+        // rendered, so the literal would end early on the hot arm.
+        assert!(plan("SELECT hash FROM txs WHERE value = 'x\\'' OR value = ''' LIMIT 1").is_none());
+        // ClickHouse reads backslash escapes that PostgreSQL keeps verbatim.
+        assert!(plan("SELECT hash FROM txs WHERE value = 'a\\b' LIMIT 1").is_none());
+        // A doubled quote in the value is rendered undoubled.
+        assert!(plan("SELECT hash FROM txs WHERE value = 'a''''b' LIMIT 1").is_none());
+        assert!(plan(r#"SELECT num AS "a\""b" FROM blocks ORDER BY num DESC LIMIT 5"#).is_none());
+        // Single quotes and backslash-only identifiers still round-trip.
+        let p = plan("SELECT hash FROM txs WHERE value = 'it''s' LIMIT 1").unwrap();
+        assert_eq!(
+            p.arm_sql(true, 7, None),
+            "SELECT hash FROM txs WHERE (value = 'it''s') AND block_num > 7 LIMIT 1"
+        );
+        let p = plan(r#"SELECT num AS "a\b" FROM blocks ORDER BY num DESC LIMIT 5"#).unwrap();
+        assert_eq!(
+            p.arm_sql(true, 7, None),
+            r#"SELECT num AS "a\b" FROM blocks WHERE num > 7 ORDER BY num DESC LIMIT 5"#
+        );
     }
 
     #[test]
@@ -1810,7 +2024,7 @@ mod tests {
     const B: i64 = 23_464_893;
 
     fn confined(sql: &str) -> bool {
-        hot_window_confined(sql, B, None)
+        hot_window_confined(sql, B, None, &[])
     }
 
     #[test]
@@ -1909,17 +2123,69 @@ mod tests {
         let bts = DateTime::parse_from_rfc3339("2026-06-10T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let sql = "SELECT 1 FROM txs WHERE timestamp >= '2026-06-15 00:00:00' GROUP BY sender";
-        assert!(hot_window_confined(sql, B, Some(bts)));
-        let sql_cold = "SELECT 1 FROM txs WHERE timestamp >= '2026-05-01' GROUP BY sender";
-        assert!(!hot_window_confined(sql_cold, B, Some(bts)));
+        let sql =
+            "SELECT 1 FROM txs WHERE block_timestamp >= '2026-06-15 00:00:00' GROUP BY sender";
+        assert!(hot_window_confined(sql, B, Some(bts), &[]));
+        let sql_cold = "SELECT 1 FROM txs WHERE block_timestamp >= '2026-05-01' GROUP BY sender";
+        assert!(!hot_window_confined(sql_cold, B, Some(bts), &[]));
         // Unknown boundary timestamp: cannot prove hot; route cold.
-        assert!(!hot_window_confined(sql_cold, B, None));
+        assert!(!hot_window_confined(sql_cold, B, None, &[]));
         // block_timestamp column and TIMESTAMP literal syntax.
         assert!(hot_window_confined(
             "SELECT 1 FROM receipts WHERE block_timestamp > TIMESTAMP '2026-07-01 12:00:00' GROUP BY fee_payer",
             B,
             Some(bts),
+            &[],
+        ));
+    }
+
+    #[test]
+    fn hot_confined_event_bounds_use_raw_block_columns() {
+        let sig = ["Deposit(address indexed who, uint256 num, uint256 block_number)"];
+        let c = |sql: &str| hot_window_confined(sql, B, None, &sig);
+        // Decoded parameters named like block columns don't bound the scan.
+        assert!(!c("SELECT * FROM Deposit WHERE num >= 29000000"));
+        assert!(!c("SELECT * FROM Deposit WHERE block_number IN (29000000)"));
+        assert!(c("SELECT * FROM Deposit WHERE block_num >= 29000000"));
+        let bts = DateTime::parse_from_rfc3339("2026-06-10T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(!hot_window_confined(
+            "SELECT * FROM Deposit WHERE timestamp >= '2026-07-01T00:00:00Z'",
+            B,
+            Some(bts),
+            &["Deposit(uint256 timestamp)"],
+        ));
+        // An event shadows the same-named core table.
+        let sig = ["Blocks(address indexed who, uint256 num)"];
+        assert!(!hot_window_confined(
+            "SELECT * FROM blocks WHERE num >= 29000000",
+            B,
+            None,
+            &sig
+        ));
+        assert!(hot_window_confined(
+            "SELECT * FROM blocks WHERE block_num >= 29000000",
+            B,
+            None,
+            &sig
+        ));
+        // A parameter named block_num makes the reference ambiguous.
+        assert!(!hot_window_confined(
+            "SELECT * FROM Deposit WHERE block_num >= 29000000",
+            B,
+            None,
+            &["Deposit(uint256 block_num)"],
+        ));
+        // Core tables are bounded only by their own block columns.
+        assert!(confined("SELECT * FROM blocks WHERE num >= 29000000"));
+        assert!(!confined("SELECT * FROM txs WHERE num >= 29000000"));
+        // Unparseable signatures route cold.
+        assert!(!hot_window_confined(
+            "SELECT * FROM logs WHERE block_num >= 29000000",
+            B,
+            None,
+            &["not a signature("],
         ));
     }
 
@@ -1961,6 +2227,32 @@ mod tests {
     }
 
     #[test]
+    fn hot_confined_cte_names_fold_like_postgres() {
+        // A quoted or non-ASCII case variant does not shadow the table.
+        assert!(!confined(
+            "WITH \"LOGS\" AS (SELECT block_num FROM logs WHERE block_num >= 29000000) \
+             SELECT * FROM logs"
+        ));
+        assert!(!confined(
+            "WITH bloc\u{212A}s AS (SELECT num FROM blocks WHERE num >= 29000000) \
+             SELECT * FROM blocks"
+        ));
+        // Unquoted names fold to lowercase; quoted lowercase names match.
+        assert!(confined(
+            "WITH T AS (SELECT block_num FROM logs WHERE block_num >= 29000000) \
+             SELECT count(*) FROM t"
+        ));
+        assert!(confined(
+            "WITH \"t\" AS (SELECT block_num FROM logs WHERE block_num >= 29000000) \
+             SELECT count(*) FROM t"
+        ));
+        assert!(confined(
+            "WITH \"T\" AS (SELECT block_num FROM logs WHERE block_num >= 29000000) \
+             SELECT count(*) FROM \"T\""
+        ));
+    }
+
+    #[test]
     fn hot_confined_unbounded_cte_routes_cold() {
         // Outer bound proves nothing about the CTE's own scan.
         assert!(!confined(
@@ -1997,7 +2289,7 @@ mod tests {
     // ── hot_window_confinement facts ────────────────────────────────────
 
     fn confinement(sql: &str) -> Option<HotWindow> {
-        hot_window_confinement(sql, B, None)
+        hot_window_confinement(sql, B, None, &[])
     }
 
     #[test]
@@ -2028,9 +2320,10 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         let hw = hot_window_confinement(
-            "SELECT count(*) FROM txs WHERE timestamp >= '2026-06-15 00:00:00'",
+            "SELECT count(*) FROM txs WHERE block_timestamp >= '2026-06-15 00:00:00'",
             B,
             Some(bts),
+            &[],
         )
         .unwrap();
         assert_eq!(hw.floor, None);

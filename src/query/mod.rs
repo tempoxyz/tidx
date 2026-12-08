@@ -64,27 +64,766 @@ static TS_LITERAL_RE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+/// DateTime64 columns of the ClickHouse schema.
+const CLICKHOUSE_TIMESTAMP_COLUMNS: &[&str] = &["block_timestamp", "timestamp"];
+
+/// String functions whose literal arguments are text, never timestamps.
+const CLICKHOUSE_TEXT_FUNCTIONS: &[&str] = &[
+    "length",
+    "lengthutf8",
+    "char_length",
+    "character_length",
+    "octet_length",
+    "concat",
+    "concat_ws",
+    "concatwithseparator",
+    "lower",
+    "upper",
+    "lowerutf8",
+    "upperutf8",
+    "substring",
+    "substr",
+    "substringutf8",
+    "position",
+    "positionutf8",
+    "locate",
+    "replace",
+    "replaceall",
+    "replaceone",
+    "replaceregexpall",
+    "replaceregexpone",
+    "reverse",
+    "reverseutf8",
+    "trim",
+    "ltrim",
+    "rtrim",
+    "trimboth",
+    "trimleft",
+    "trimright",
+    "left",
+    "right",
+    "leftutf8",
+    "rightutf8",
+    "startswith",
+    "endswith",
+    "like",
+    "ilike",
+    "notlike",
+    "notilike",
+    "match",
+    "extract",
+    "hex",
+    "base64encode",
+    "md5",
+    "sha256",
+    "repeat",
+    "format",
+    "splitbychar",
+    "splitbystring",
+];
+
 /// Rewrite RFC 3339 timestamp literals (offset-suffixed, e.g.
 /// '2026-07-09T03:30:42+00:00') to ClickHouse-parseable UTC form
 /// ('2026-07-09 03:30:42'). PostgreSQL accepts both; ClickHouse rejects
 /// offsets when comparing against DateTime64 columns (stored as UTC).
-pub fn convert_timestamp_literals_clickhouse(sql: &str) -> String {
-    use chrono::{DateTime, SecondsFormat, Utc};
+///
+/// Every such literal is rewritten except where the query uses it as text:
+/// a bare SELECT item, an argument of a string function, a LIKE operand, or
+/// a value compared with a `string` parameter of one of `signatures`.
+/// SQL that does not parse has every such literal rewritten.
+/// How many subqueries and CTEs deep timestamp conversion follows a
+/// subquery's result before it rewrites every literal instead.
+const MAX_PROJECTION_DEPTH: usize = 128;
+
+fn convert_every_timestamp_literal(sql: &str) -> String {
     TS_LITERAL_RE
         .replace_all(sql, |c: &regex_lite::Captures<'_>| {
-            let rfc3339 = format!("{}T{}{}", &c[1], &c[2], &c[3]);
-            match DateTime::parse_from_rfc3339(&rfc3339) {
-                Ok(dt) => {
-                    let utc = dt
-                        .with_timezone(&Utc)
-                        .to_rfc3339_opts(SecondsFormat::AutoSi, true);
-                    // '2026-07-09T03:30:42Z' → '2026-07-09 03:30:42'
-                    format!("'{}'", utc.trim_end_matches('Z').replace('T', " "))
-                }
-                Err(_) => c[0].to_string(),
-            }
+            timestamp_literal_to_utc(&c[0]).unwrap_or_else(|| c[0].to_string())
         })
         .into_owned()
+}
+
+pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> String {
+    use sqlparser::ast::{
+        BinaryOperator, FunctionArg, FunctionArgExpr, FunctionArguments, JoinOperator, Query,
+        SelectItemQualifiedWildcardKind, Value, Visit, Visitor,
+    };
+    use sqlparser::tokenizer::Span;
+
+    if !TS_LITERAL_RE.is_match(sql) {
+        return sql.to_string();
+    }
+    let Ok(statements) = Parser::parse_sql(&ClickHouseDialect {}, sql) else {
+        return convert_every_timestamp_literal(sql);
+    };
+
+    let text_columns: HashSet<String> = signatures
+        .iter()
+        .filter_map(|sig| EventSignature::parse(sig).ok())
+        .flat_map(|sig| sig.params)
+        .filter(|param| param.ty == AbiType::String)
+        .filter_map(|param| param.name.map(|name| name.to_ascii_lowercase()))
+        // A table's DateTime64 columns keep the rewrite even when a string
+        // parameter shares their name.
+        .filter(|name| !CLICKHOUSE_TIMESTAMP_COLUMNS.contains(&name.as_str()))
+        .collect();
+
+    fn literal_span(expr: &Expr) -> Option<Span> {
+        match expr {
+            Expr::Value(value) if matches!(value.value, Value::SingleQuotedString(_)) => {
+                Some(value.span)
+            }
+            Expr::Nested(inner) => literal_span(inner),
+            _ => None,
+        }
+    }
+
+    struct Collector<'a> {
+        text_columns: &'a HashSet<String>,
+        literals: Vec<Span>,
+        text: Vec<Span>,
+        query_depth: usize,
+        aliased: Vec<(Span, String)>,
+        identifiers: HashSet<String>,
+        converted: Vec<Span>,
+        converted_names: HashSet<String>,
+        alias_literals: Vec<(String, Span)>,
+        alias_refs: Vec<(String, String)>,
+        projected: HashSet<*const SetExpr>,
+        /// CTEs in scope, innermost last.
+        /// Each with the scope depth it is defined at.
+        ctes: Vec<HashMap<String, (Arc<Query>, usize)>>,
+        /// Every CTE copy stays allocated, so no address in projected is
+        /// reused.
+        retained: Vec<Arc<Query>>,
+        /// How deeply projections are being followed, and whether that
+        /// passed MAX_PROJECTION_DEPTH.
+        depth: usize,
+        too_deep: bool,
+    }
+
+    impl Collector<'_> {
+        fn is_text_column(&self, expr: &Expr) -> bool {
+            let name = match expr {
+                Expr::Identifier(ident) => ident,
+                Expr::CompoundIdentifier(idents) => match idents.last() {
+                    Some(ident) => ident,
+                    None => return false,
+                },
+                Expr::Nested(inner) => return self.is_text_column(inner),
+                _ => return false,
+            };
+            self.text_columns.contains(&name.value.to_ascii_lowercase())
+        }
+
+        /// A call of a string function, whose result compares as text.
+        fn is_text_function(expr: &Expr) -> bool {
+            match expr {
+                Expr::Function(function) => function
+                    .name
+                    .0
+                    .last()
+                    .and_then(|part| part.as_ident())
+                    .is_some_and(|ident| {
+                        CLICKHOUSE_TEXT_FUNCTIONS
+                            .contains(&ident.value.to_ascii_lowercase().as_str())
+                    }),
+                Expr::Nested(inner) => Self::is_text_function(inner),
+                _ => false,
+            }
+        }
+
+        /// Operands of a comparison: a value compared with text stays text,
+        /// and one compared with anything else is read as a timestamp.
+        fn compare(&mut self, left: &Expr, right: &Expr) {
+            if self.is_text_column(left) {
+                self.keep(right);
+            } else if !Self::is_text_function(left) {
+                self.convert_compared(right);
+            }
+            if self.is_text_column(right) {
+                self.keep(left);
+            } else if !Self::is_text_function(right) {
+                self.convert_compared(left);
+            }
+        }
+
+        fn keep(&mut self, expr: &Expr) {
+            if let Some(span) = literal_span(expr) {
+                self.text.push(span);
+            }
+        }
+
+        /// A value compared with a timestamp. A subquery's result is the
+        /// value, so only its SELECT list is read as a timestamp.
+        fn convert_compared(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Subquery(query) => self.convert_query(query),
+                Expr::Nested(inner) => self.convert_compared(inner),
+                _ => self.convert_to_timestamp(expr),
+            }
+        }
+
+        /// A query's result, with the CTEs it defines in scope.
+        fn convert_query(&mut self, query: &Query) {
+            if self.projected.contains(&std::ptr::from_ref(&*query.body)) {
+                return;
+            }
+            self.push_ctes(query);
+            self.convert_projection(&query.body);
+            self.ctes.pop();
+        }
+
+        /// Opens the scope of a query's CTEs, which ClickHouse names
+        /// case-sensitively.
+        fn push_ctes(&mut self, query: &Query) {
+            let mut scope = HashMap::new();
+            let level = self.ctes.len();
+            if let Some(with) = &query.with {
+                for cte in &with.cte_tables {
+                    let body = Arc::new((*cte.query).clone());
+                    self.retained.push(Arc::clone(&body));
+                    scope.insert(cte.alias.name.value.clone(), (body, level));
+                }
+            }
+            self.ctes.push(scope);
+        }
+
+        /// The subquery or CTE a wildcard reads through one FROM relation,
+        /// if the wildcard selects it.
+        fn wildcard_source<'q>(
+            &self,
+            factor: &'q TableFactor,
+            wildcard: bool,
+            qualifiers: &HashSet<String>,
+        ) -> (Option<&'q Query>, Option<(Arc<Query>, usize)>) {
+            let selected = |qualifier: Option<&String>| {
+                wildcard || qualifier.is_some_and(|q| qualifiers.contains(q))
+            };
+            match factor {
+                TableFactor::Derived {
+                    subquery, alias, ..
+                } if selected(alias.as_ref().map(|alias| &alias.name.value)) => {
+                    (Some(&**subquery), None)
+                }
+                TableFactor::Table { name, alias, .. } => {
+                    let Some(table) = name.0.last().and_then(|part| part.as_ident()) else {
+                        return (None, None);
+                    };
+                    let qualifier = alias
+                        .as_ref()
+                        .map_or(&table.value, |alias| &alias.name.value);
+                    if selected(Some(qualifier)) {
+                        (None, self.cte(&table.value))
+                    } else {
+                        (None, None)
+                    }
+                }
+                _ => (None, None),
+            }
+        }
+
+        fn cte(&self, name: &str) -> Option<(Arc<Query>, usize)> {
+            self.ctes
+                .iter()
+                .rev()
+                .find_map(|scope| scope.get(name))
+                .cloned()
+        }
+
+        fn convert_projection(&mut self, body: &SetExpr) {
+            if self.too_deep {
+                return;
+            }
+            if self.depth >= MAX_PROJECTION_DEPTH {
+                self.too_deep = true;
+                return;
+            }
+            self.depth += 1;
+            self.convert_projection_at_depth(body);
+            self.depth -= 1;
+        }
+
+        fn convert_projection_at_depth(&mut self, body: &SetExpr) {
+            // Converting a SELECT list is idempotent, so each is walked once.
+            if !self.projected.insert(std::ptr::from_ref(body)) {
+                return;
+            }
+            match body {
+                SetExpr::Select(select) => {
+                    // None: a bare wildcard, which returns every source's columns.
+                    let mut wildcard = false;
+                    let mut qualifiers: HashSet<String> = HashSet::new();
+                    for item in &select.projection {
+                        match item {
+                            SelectItem::UnnamedExpr(expr)
+                            | SelectItem::ExprWithAlias { expr, .. } => {
+                                self.convert_to_timestamp(expr);
+                            }
+                            SelectItem::Wildcard(_) => wildcard = true,
+                            SelectItem::QualifiedWildcard(
+                                SelectItemQualifiedWildcardKind::ObjectName(name),
+                                _,
+                            ) => {
+                                if let Some(ident) = name.0.last().and_then(|part| part.as_ident())
+                                {
+                                    qualifiers.insert(ident.value.clone());
+                                }
+                            }
+                            SelectItem::QualifiedWildcard(..) => {}
+                        }
+                    }
+                    // A wildcard returns the columns of the subqueries and
+                    // CTEs it reads from.
+                    if wildcard || !qualifiers.is_empty() {
+                        let mut derived: Vec<&Query> = Vec::new();
+                        let mut ctes: Vec<(Arc<Query>, usize)> = Vec::new();
+                        for table in &select.from {
+                            // The sources whose columns this FROM item returns.
+                            let mut sources =
+                                vec![self.wildcard_source(&table.relation, wildcard, &qualifiers)];
+                            for join in &table.joins {
+                                let source =
+                                    self.wildcard_source(&join.relation, wildcard, &qualifiers);
+                                match join.join_operator {
+                                    // A semi or anti join filters by the
+                                    // other side and returns none of its
+                                    // columns.
+                                    JoinOperator::Semi(_)
+                                    | JoinOperator::LeftSemi(_)
+                                    | JoinOperator::Anti(_)
+                                    | JoinOperator::LeftAnti(_) => {}
+                                    JoinOperator::RightSemi(_) | JoinOperator::RightAnti(_) => {
+                                        sources = vec![source];
+                                    }
+                                    _ => sources.push(source),
+                                }
+                            }
+                            for (subquery, cte) in sources {
+                                derived.extend(subquery);
+                                ctes.extend(cte);
+                            }
+                        }
+                        for query in derived {
+                            self.convert_query(query);
+                        }
+                        // A CTE reads the names in scope where it is defined.
+                        for (query, level) in ctes {
+                            let inner = self.ctes.split_off((level + 1).min(self.ctes.len()));
+                            self.convert_query(&query);
+                            self.ctes.extend(inner);
+                        }
+                    }
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.convert_projection(left);
+                    self.convert_projection(right);
+                }
+                SetExpr::Query(query) => self.convert_query(query),
+                _ => {}
+            }
+        }
+
+        /// Every literal under an explicit timestamp conversion, or compared
+        /// with something other than text, is rewritten, even one that
+        /// reaches it through a string function or an alias.
+        fn convert_to_timestamp(&mut self, expr: &Expr) {
+            let _ = sqlparser::ast::visit_expressions(expr, |inner| {
+                if let Some(span) = literal_span(inner) {
+                    self.converted.push(span);
+                }
+                match inner {
+                    // A scalar subquery's result is its SELECT list.
+                    Expr::Subquery(query) => self.convert_query(query),
+                    Expr::Identifier(ident) => {
+                        self.converted_names
+                            .insert(ident.value.to_ascii_lowercase());
+                    }
+                    // A qualified reference names a subquery's output alias.
+                    Expr::CompoundIdentifier(idents) => {
+                        if let Some(ident) = idents.last() {
+                            self.converted_names
+                                .insert(ident.value.to_ascii_lowercase());
+                        }
+                    }
+                    _ => {}
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        }
+
+        /// Literals under each aliased SELECT item, by alias.
+        fn collect_aliases(&mut self, body: &SetExpr) {
+            match body {
+                SetExpr::Select(select) => {
+                    for item in &select.projection {
+                        if let SelectItem::ExprWithAlias { expr, alias } = item {
+                            let alias = alias.value.to_ascii_lowercase();
+                            let _ = sqlparser::ast::visit_expressions(expr, |inner| {
+                                if let Some(span) = literal_span(inner) {
+                                    self.alias_literals.push((alias.clone(), span));
+                                }
+                                let name = match inner {
+                                    Expr::Identifier(ident) => Some(ident),
+                                    Expr::CompoundIdentifier(idents) => idents.last(),
+                                    _ => None,
+                                };
+                                if let Some(ident) = name {
+                                    self.alias_refs
+                                        .push((alias.clone(), ident.value.to_ascii_lowercase()));
+                                }
+                                ControlFlow::<()>::Continue(())
+                            });
+                        }
+                    }
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.collect_aliases(left);
+                    self.collect_aliases(right);
+                }
+                SetExpr::Query(query) => self.collect_aliases(&query.body),
+                _ => {}
+            }
+        }
+
+        fn keep_projection(&mut self, body: &SetExpr) {
+            match body {
+                SetExpr::Select(select) => {
+                    for item in &select.projection {
+                        match item {
+                            SelectItem::UnnamedExpr(expr) => self.keep(expr),
+                            SelectItem::ExprWithAlias { expr, alias } => {
+                                // ClickHouse aliases are visible to the whole
+                                // query, so the literal is text only if its
+                                // alias is never referenced.
+                                if let Some(span) = literal_span(expr) {
+                                    self.aliased.push((span, alias.value.to_ascii_lowercase()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.keep_projection(left);
+                    self.keep_projection(right);
+                }
+                // A parenthesized arm of the outermost set operation.
+                SetExpr::Query(query) => self.keep_projection(&query.body),
+                _ => {}
+            }
+        }
+    }
+
+    impl Visitor for Collector<'_> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            // Only the outermost SELECT list is returned as text; a literal
+            // projected by a subquery or CTE can feed a timestamp comparison.
+            self.query_depth += 1;
+            self.push_ctes(query);
+            self.collect_aliases(&query.body);
+            if self.query_depth == 1 {
+                self.keep_projection(&query.body);
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+            self.query_depth -= 1;
+            self.ctes.pop();
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Identifier(ident) => {
+                    self.identifiers.insert(ident.value.to_ascii_lowercase());
+                }
+                Expr::CompoundIdentifier(idents) => {
+                    self.identifiers
+                        .extend(idents.iter().map(|ident| ident.value.to_ascii_lowercase()));
+                }
+                Expr::Value(value) if matches!(value.value, Value::SingleQuotedString(_)) => {
+                    self.literals.push(value.span);
+                }
+                Expr::TypedString(typed) => {
+                    if matches!(typed.value.value, Value::SingleQuotedString(_)) {
+                        self.literals.push(typed.value.span);
+                    }
+                }
+                Expr::Function(function) => {
+                    let name = function
+                        .name
+                        .0
+                        .last()
+                        .and_then(|part| part.as_ident())
+                        .map(|ident| ident.value.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if ["todate", "totime", "parsedatetime"]
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix))
+                    {
+                        self.convert_to_timestamp(expr);
+                    }
+                    // The function form of a cast names its target type in a
+                    // string argument.
+                    if [
+                        "cast",
+                        "accuratecast",
+                        "accuratecastornull",
+                        "accuratecastordefault",
+                    ]
+                    .contains(&name.as_str())
+                        && let FunctionArguments::List(list) = &function.args
+                        && let [
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(value)),
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(target))),
+                            ..,
+                        ] = list.args.as_slice()
+                        && let Value::SingleQuotedString(target) = &target.value
+                    {
+                        let target = target.to_ascii_lowercase();
+                        if target.contains("date") || target.contains("time") {
+                            self.convert_to_timestamp(value);
+                        }
+                    }
+                    if [
+                        "equals",
+                        "notequals",
+                        "less",
+                        "greater",
+                        "lessorequals",
+                        "greaterorequals",
+                    ]
+                    .contains(&name.as_str())
+                        && let FunctionArguments::List(list) = &function.args
+                        && let [
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(left)),
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(right)),
+                        ] = list.args.as_slice()
+                    {
+                        self.compare(left, right);
+                    }
+                    let is_text_function = CLICKHOUSE_TEXT_FUNCTIONS.contains(&name.as_str());
+                    if is_text_function && let FunctionArguments::List(list) = &function.args {
+                        for arg in &list.args {
+                            if let FunctionArg::Unnamed(FunctionArgExpr::Expr(arg)) = arg {
+                                self.keep(arg);
+                            }
+                        }
+                    }
+                }
+                Expr::Cast { data_type, .. } => {
+                    let ty = data_type.to_string().to_ascii_lowercase();
+                    if ty.contains("date") || ty.contains("time") {
+                        self.convert_to_timestamp(expr);
+                    }
+                }
+                Expr::Like { expr, pattern, .. }
+                | Expr::ILike { expr, pattern, .. }
+                | Expr::SimilarTo { expr, pattern, .. } => {
+                    self.keep(expr);
+                    self.keep(pattern);
+                }
+                Expr::BinaryOp {
+                    left,
+                    op:
+                        BinaryOperator::Eq
+                        | BinaryOperator::NotEq
+                        | BinaryOperator::Lt
+                        | BinaryOperator::LtEq
+                        | BinaryOperator::Gt
+                        | BinaryOperator::GtEq,
+                    right,
+                } => {
+                    self.compare(left, right);
+                }
+                Expr::Between {
+                    expr, low, high, ..
+                } => {
+                    if self.is_text_column(expr) {
+                        self.keep(low);
+                        self.keep(high);
+                    } else if !Self::is_text_function(expr) {
+                        self.convert_compared(low);
+                        self.convert_compared(high);
+                    }
+                    // A value tested against timestamp bounds is a timestamp.
+                    if [low, high]
+                        .iter()
+                        .any(|bound| !self.is_text_column(bound) && !Self::is_text_function(bound))
+                    {
+                        self.convert_compared(expr);
+                    }
+                }
+                Expr::InSubquery { expr, subquery, .. }
+                    if !self.is_text_column(expr) && !Self::is_text_function(expr) =>
+                {
+                    self.convert_query(subquery);
+                }
+                Expr::InList { expr, list, .. } => {
+                    let text_column = self.is_text_column(expr);
+                    let text_function = Self::is_text_function(expr);
+                    for item in list {
+                        if text_column {
+                            self.keep(item);
+                        } else if !text_function {
+                            self.convert_compared(item);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut collector = Collector {
+        text_columns: &text_columns,
+        literals: Vec::new(),
+        text: Vec::new(),
+        query_depth: 0,
+        aliased: Vec::new(),
+        identifiers: HashSet::new(),
+        converted: Vec::new(),
+        converted_names: HashSet::new(),
+        alias_literals: Vec::new(),
+        alias_refs: Vec::new(),
+        projected: HashSet::new(),
+        ctes: Vec::new(),
+        retained: Vec::new(),
+        depth: 0,
+        too_deep: false,
+    };
+    let _ = statements.visit(&mut collector);
+    // Too many nested subqueries and CTEs to follow: rewrite every literal,
+    // as for SQL that does not parse.
+    if collector.too_deep {
+        return convert_every_timestamp_literal(sql);
+    }
+    let mut text: HashSet<Span> = collector.text.into_iter().collect();
+    text.extend(
+        collector
+            .aliased
+            .into_iter()
+            .filter(|(_, alias)| !collector.identifiers.contains(alias))
+            .map(|(span, _)| span),
+    );
+    // An alias compared with a timestamp converts what it is defined from,
+    // including the aliases it is defined from in turn.
+    let mut refs: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (alias, name) in &collector.alias_refs {
+        refs.entry(alias.as_str()).or_default().push(name.as_str());
+    }
+    let mut pending: Vec<String> = collector.converted_names.iter().cloned().collect();
+    while let Some(alias) = pending.pop() {
+        for name in refs.get(alias.as_str()).into_iter().flatten() {
+            if collector.converted_names.insert((*name).to_string()) {
+                pending.push((*name).to_string());
+            }
+        }
+    }
+    collector.converted.extend(
+        collector
+            .alias_literals
+            .iter()
+            .filter(|(alias, _)| collector.converted_names.contains(alias))
+            .map(|(_, span)| *span),
+    );
+    for span in &collector.converted {
+        text.remove(span);
+    }
+    let spans: Vec<Span> = collector
+        .literals
+        .into_iter()
+        .filter(|span| !text.contains(span))
+        .collect();
+
+    let mut locations = Vec::with_capacity(spans.len() * 2);
+    for span in &spans {
+        locations.push(span.start);
+        locations.push(span.end);
+    }
+    let offsets = byte_indices_for_locations(sql, &locations);
+    let mut ranges: Vec<(usize, usize)> = offsets
+        .chunks_exact(2)
+        .filter_map(|pair| Some((pair[0]?, pair[1]?)))
+        .collect();
+    ranges.sort_unstable();
+    ranges.dedup();
+
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0;
+    for (start, end) in ranges {
+        if start < last || end > sql.len() || start > end {
+            continue;
+        }
+        let Some(utc) = timestamp_literal_to_utc(&sql[start..end]) else {
+            continue;
+        };
+        out.push_str(&sql[last..start]);
+        out.push_str(&utc);
+        last = end;
+    }
+    out.push_str(&sql[last..]);
+    out
+}
+
+/// Byte offsets of parser locations (1-based line and character column), in
+/// one pass over `sql`. Locations outside the text map to None.
+fn byte_indices_for_locations(
+    sql: &str,
+    locations: &[sqlparser::tokenizer::Location],
+) -> Vec<Option<usize>> {
+    let mut order: Vec<usize> = (0..locations.len()).collect();
+    order.sort_unstable_by_key(|&i| (locations[i].line, locations[i].column));
+    let mut out = vec![None; locations.len()];
+    let mut chars = sql.char_indices().peekable();
+    let (mut line, mut column) = (1u64, 1u64);
+    for i in order {
+        let target = locations[i];
+        if target.line == 0 || target.column == 0 {
+            continue;
+        }
+        loop {
+            if (line, column) == (target.line, target.column) {
+                out[i] = Some(chars.peek().map_or(sql.len(), |&(idx, _)| idx));
+                break;
+            }
+            if (line, column) > (target.line, target.column) {
+                break;
+            }
+            let Some((_, ch)) = chars.next() else {
+                break;
+            };
+            if ch == '\n' {
+                line += 1;
+                column = 1;
+            } else {
+                column += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The UTC form of one quoted RFC 3339 literal with an offset, or None if
+/// the token is anything else.
+fn timestamp_literal_to_utc(token: &str) -> Option<String> {
+    use chrono::{DateTime, SecondsFormat, Utc};
+    let c = TS_LITERAL_RE.captures(token)?;
+    if c.get(0)?.as_str() != token {
+        return None;
+    }
+    let rfc3339 = format!("{}T{}{}", &c[1], &c[2], &c[3]);
+    let utc = DateTime::parse_from_rfc3339(&rfc3339)
+        .ok()?
+        .with_timezone(&Utc)
+        .to_rfc3339_opts(SecondsFormat::AutoSi, true);
+    // '2026-07-09T03:30:42Z' → '2026-07-09 03:30:42'
+    Some(format!("'{}'", utc.trim_end_matches('Z').replace('T', " ")))
 }
 
 #[derive(Default)]
@@ -442,6 +1181,52 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn timestamp_rewrite_walks_nested_wildcards_once() {
+        let ts = "'2026-07-09T05:30:42+02:00'";
+        let utc = "'2026-07-09 03:30:42'";
+        let mut inner = format!("SELECT concat({ts}, '') AS since");
+        for depth in 0..40 {
+            inner = format!("SELECT *, *, * FROM ({inner}) d{depth}");
+        }
+        let sql = format!("SELECT num FROM blocks WHERE timestamp >= ({inner})");
+        let expected = sql.replacen(ts, utc, 1);
+        assert_eq!(convert_timestamp_literals_clickhouse(&sql, &[]), expected);
+    }
+
+    #[test]
+    fn timestamp_rewrite_handles_long_cte_chains() {
+        let ts = "'2026-07-09T05:30:42+02:00'";
+        let utc = "'2026-07-09 03:30:42'";
+        let mut sql = format!("WITH c0 AS (SELECT concat({ts}, '') AS since)");
+        for i in 1..5000 {
+            sql.push_str(&format!(", c{i} AS (SELECT * FROM c{})", i - 1));
+        }
+        sql.push_str(" SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM c4999)");
+        let expected = sql.replacen(ts, utc, 1);
+        let converted = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || convert_timestamp_literals_clickhouse(&sql, &[]))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(converted, expected);
+    }
+
+    #[test]
+    fn timestamp_rewrite_follows_long_alias_chains() {
+        let ts = "'2026-07-09T05:30:42+02:00'";
+        let utc = "'2026-07-09 03:30:42'";
+        let chain: String = (1..4000).fold(String::new(), |mut chain, i| {
+            chain.push_str(&format!(", a{} AS a{i}", i - 1));
+            chain
+        });
+        let sql =
+            format!("SELECT concat({ts}, '') AS a0{chain} FROM blocks WHERE timestamp >= a3999");
+        let expected = sql.replacen(ts, utc, 1);
+        assert_eq!(convert_timestamp_literals_clickhouse(&sql, &[]), expected);
+    }
+
     #[tokio::test]
     async fn blocking_permit_outlives_dropped_future() {
         let semaphore = Arc::new(Semaphore::new(1));
@@ -482,40 +1267,375 @@ mod tests {
         assert_eq!(semaphore.available_permits(), 1);
     }
 
+    fn ts_rewrite(predicate: &str) -> String {
+        let sql = convert_timestamp_literals_clickhouse(
+            &format!("SELECT num FROM blocks WHERE {predicate}"),
+            &[],
+        );
+        sql.strip_prefix("SELECT num FROM blocks WHERE ")
+            .unwrap()
+            .to_string()
+    }
+
     #[test]
     fn timestamp_literals_utc_offset() {
         assert_eq!(
-            convert_timestamp_literals_clickhouse("ts >= '2026-07-09T03:30:42+00:00'"),
-            "ts >= '2026-07-09 03:30:42'"
+            ts_rewrite("timestamp >= '2026-07-09T03:30:42+00:00'"),
+            "timestamp >= '2026-07-09 03:30:42'"
         );
         assert_eq!(
-            convert_timestamp_literals_clickhouse("ts >= '2026-07-09T03:30:42Z'"),
-            "ts >= '2026-07-09 03:30:42'"
+            ts_rewrite("timestamp >= '2026-07-09T03:30:42Z'"),
+            "timestamp >= '2026-07-09 03:30:42'"
         );
     }
 
     #[test]
     fn timestamp_literals_nonzero_offset_converts_to_utc() {
         assert_eq!(
-            convert_timestamp_literals_clickhouse("ts < '2026-07-09T05:30:42+02:00'"),
-            "ts < '2026-07-09 03:30:42'"
+            ts_rewrite("b.block_timestamp < '2026-07-09T05:30:42+02:00'"),
+            "b.block_timestamp < '2026-07-09 03:30:42'"
         );
     }
 
     #[test]
     fn timestamp_literals_fractional_seconds() {
         assert_eq!(
-            convert_timestamp_literals_clickhouse("ts = '2026-07-09T03:30:42.123+00:00'"),
-            "ts = '2026-07-09 03:30:42.123'"
+            ts_rewrite("block_timestamp = '2026-07-09T03:30:42.123+00:00'"),
+            "block_timestamp = '2026-07-09 03:30:42.123'"
         );
     }
 
     #[test]
     fn timestamp_literals_space_separator() {
         assert_eq!(
-            convert_timestamp_literals_clickhouse("ts >= '2026-07-09 03:30:42+00:00'"),
-            "ts >= '2026-07-09 03:30:42'"
+            ts_rewrite("'2026-07-09 03:30:42+00:00' <= BLOCK_TIMESTAMP"),
+            "'2026-07-09 03:30:42' <= BLOCK_TIMESTAMP"
         );
+    }
+
+    #[test]
+    fn timestamp_literals_between_and_in_lists() {
+        assert_eq!(
+            ts_rewrite(
+                "timestamp BETWEEN '2026-07-09T03:30:42Z' AND '2026-07-09T05:30:42+02:00' \
+                 OR (block_timestamp) IN ('2026-07-09T04:30:42+01:00', '2026-07-10 00:00:00')"
+            ),
+            "timestamp BETWEEN '2026-07-09 03:30:42' AND '2026-07-09 03:30:42' \
+                 OR (block_timestamp) IN ('2026-07-09 03:30:42', '2026-07-10 00:00:00')"
+        );
+    }
+
+    #[test]
+    fn timestamp_literals_used_as_text_are_kept() {
+        let ts = "'2026-07-09T05:30:42+02:00'";
+        let sql = format!(
+            "SELECT {ts} AS label, {ts}, length({ts}) AS n, concat(memo, {ts}) \
+             FROM Note WHERE memo = {ts} AND Note.memo IN ({ts}) AND memo LIKE {ts} \
+             AND {ts} <> memo AND block_timestamp > {ts}"
+        );
+        let rewritten = convert_timestamp_literals_clickhouse(&sql, &["Note(string memo)"]);
+        assert_eq!(rewritten.matches(ts).count(), 8, "{rewritten}");
+        assert!(rewritten.ends_with("AND block_timestamp > '2026-07-09 03:30:42'"));
+    }
+
+    #[test]
+    fn timestamp_literals_rewritten_wherever_not_text() {
+        let ts = "'2026-07-09T05:30:42+02:00'";
+        let utc = "'2026-07-09 03:30:42'";
+        for predicate in [
+            "bucket >= {ts}",
+            "first_seen_timestamp < {ts}",
+            "t.last_seen_timestamp >= {ts}",
+            "toStartOfHour(block_timestamp) = {ts}",
+            "(block_timestamp, num) < ({ts}, 7)",
+            "block_timestamp > CAST({ts} AS DateTime64(3))",
+            "block_timestamp > {ts}::DateTime64(3)",
+            "block_timestamp > TIMESTAMP {ts}",
+            "block_timestamp > toDateTime64({ts}, 3)",
+            "block_timestamp > ({ts})",
+            "{ts} BETWEEN block_timestamp AND now()",
+            "greater(block_timestamp, {ts})",
+            "memo > {ts}",
+        ] {
+            let predicate = predicate.replace("{ts}", ts);
+            assert_eq!(
+                ts_rewrite(&predicate),
+                predicate.replace(ts, utc),
+                "{predicate}"
+            );
+        }
+    }
+
+    #[test]
+    fn timestamp_literals_behind_referenced_aliases_are_rewritten() {
+        let sql = "SELECT '2026-07-09T05:30:42+02:00' AS since, toDateTime64(since, 3) AS parsed,                    toDateTime64((SELECT '2026-07-09T05:30:42+02:00'), 3) FROM blocks";
+        assert_eq!(
+            convert_timestamp_literals_clickhouse(sql, &[]),
+            sql.replace("'2026-07-09T05:30:42+02:00'", "'2026-07-09 03:30:42'")
+        );
+    }
+
+    #[test]
+    fn timestamp_literals_under_timestamp_conversions_are_rewritten() {
+        let ts = "'2026-07-09T05:30:42+02:00'";
+        let sql = format!(
+            "SELECT toDateTime64(concat({ts}, ''), 3),              CAST(lower({ts}) AS DateTime64(3)), parseDateTimeBestEffort(trim({ts}))"
+        );
+        assert_eq!(
+            convert_timestamp_literals_clickhouse(&sql, &[]),
+            sql.replace(ts, "'2026-07-09 03:30:42'")
+        );
+    }
+
+    #[test]
+    fn timestamp_literals_in_string_expressions_compared_with_timestamps_are_rewritten() {
+        let ts = "'2026-07-09T05:30:42+02:00'";
+        let utc = "'2026-07-09 03:30:42'";
+        for (sql, expected) in [
+            (
+                format!("SELECT num FROM blocks WHERE timestamp >= concat({ts}, '')"),
+                format!("SELECT num FROM blocks WHERE timestamp >= concat({utc}, '')"),
+            ),
+            (
+                format!("SELECT num FROM blocks WHERE trim({ts}) < timestamp"),
+                format!("SELECT num FROM blocks WHERE trim({utc}) < timestamp"),
+            ),
+            (
+                format!("SELECT num FROM blocks WHERE timestamp BETWEEN lower({ts}) AND {ts}"),
+                format!("SELECT num FROM blocks WHERE timestamp BETWEEN lower({utc}) AND {utc}"),
+            ),
+            (
+                format!("SELECT num FROM blocks WHERE timestamp IN (concat({ts}, ''))"),
+                format!("SELECT num FROM blocks WHERE timestamp IN (concat({utc}, ''))"),
+            ),
+            (
+                format!("SELECT num FROM blocks WHERE greater(timestamp, concat({ts}, ''))"),
+                format!("SELECT num FROM blocks WHERE greater(timestamp, concat({utc}, ''))"),
+            ),
+            (
+                format!("SELECT num FROM blocks WHERE timestamp IN (SELECT concat({ts}, ''))"),
+                format!("SELECT num FROM blocks WHERE timestamp IN (SELECT concat({utc}, ''))"),
+            ),
+            (
+                format!("SELECT num FROM blocks WHERE timestamp >= (SELECT concat({ts}, '') AS t)"),
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp >= (SELECT concat({utc}, '') AS t)"
+                ),
+            ),
+            (
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp IN (SELECT trim({ts}) UNION ALL SELECT lower({ts}))"
+                ),
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp IN (SELECT trim({utc}) UNION ALL SELECT lower({utc}))"
+                ),
+            ),
+            (
+                format!("SELECT num FROM blocks WHERE lower(hash) IN (SELECT lower({ts}))"),
+                format!("SELECT num FROM blocks WHERE lower(hash) IN (SELECT lower({ts}))"),
+            ),
+            (
+                format!("SELECT concat({ts}, '') AS since FROM blocks WHERE timestamp >= since"),
+                format!("SELECT concat({utc}, '') AS since FROM blocks WHERE timestamp >= since"),
+            ),
+            (
+                format!(
+                    "SELECT d.timestamp FROM (SELECT timestamp, concat({ts}, '') AS since FROM blocks) d WHERE d.timestamp >= d.since"
+                ),
+                format!(
+                    "SELECT d.timestamp FROM (SELECT timestamp, concat({utc}, '') AS since FROM blocks) d WHERE d.timestamp >= d.since"
+                ),
+            ),
+            (
+                format!("SELECT concat({ts}, '') AS a, a AS b, toDateTime64(b, 3) FROM blocks"),
+                format!("SELECT concat({utc}, '') AS a, a AS b, toDateTime64(b, 3) FROM blocks"),
+            ),
+            (
+                format!("SELECT concat({ts}, '') AS a, a AS b FROM blocks WHERE timestamp >= b"),
+                format!("SELECT concat({utc}, '') AS a, a AS b FROM blocks WHERE timestamp >= b"),
+            ),
+            (
+                format!(
+                    "SELECT num FROM blocks WHERE concat({ts}, '') BETWEEN timestamp AND now()"
+                ),
+                format!(
+                    "SELECT num FROM blocks WHERE concat({utc}, '') BETWEEN timestamp AND now()"
+                ),
+            ),
+            (
+                format!(
+                    "SELECT num FROM blocks WHERE lower(hash) BETWEEN lower({ts}) AND lower({ts})"
+                ),
+                format!(
+                    "SELECT num FROM blocks WHERE lower(hash) BETWEEN lower({ts}) AND lower({ts})"
+                ),
+            ),
+            (
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM (SELECT concat({ts}, '') AS since) d)"
+                ),
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM (SELECT concat({utc}, '') AS since) d)"
+                ),
+            ),
+            (
+                format!("SELECT accurateCast(concat({ts}, ''), 'DateTime64(3)')"),
+                format!("SELECT accurateCast(concat({utc}, ''), 'DateTime64(3)')"),
+            ),
+            (
+                format!("SELECT accurateCastOrNull(concat({ts}, ''), 'String')"),
+                format!("SELECT accurateCastOrNull(concat({ts}, ''), 'String')"),
+            ),
+            (
+                format!(
+                    "WITH c AS (SELECT concat({ts}, '') AS since) SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM c)"
+                ),
+                format!(
+                    "WITH c AS (SELECT concat({utc}, '') AS since) SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM c)"
+                ),
+            ),
+            (
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp >= (SELECT q.* FROM (SELECT concat({ts}, '') AS since) q, (SELECT concat({ts}, '') AS label) r)"
+                ),
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp >= (SELECT q.* FROM (SELECT concat({utc}, '') AS since) q, (SELECT concat({ts}, '') AS label) r)"
+                ),
+            ),
+            (
+                format!(
+                    "WITH c AS (SELECT concat({ts}, '') AS since), d AS (SELECT concat({ts}, '') AS label) SELECT num FROM blocks WHERE timestamp >= (SELECT c.* FROM c, d)"
+                ),
+                format!(
+                    "WITH c AS (SELECT concat({utc}, '') AS since), d AS (SELECT concat({ts}, '') AS label) SELECT num FROM blocks WHERE timestamp >= (SELECT c.* FROM c, d)"
+                ),
+            ),
+            (
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp >= (WITH c AS (SELECT concat({ts}, '') AS since) SELECT * FROM c)"
+                ),
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp >= (WITH c AS (SELECT concat({utc}, '') AS since) SELECT * FROM c)"
+                ),
+            ),
+            (
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp IN (WITH c AS (SELECT concat({ts}, '') AS since) SELECT * FROM c)"
+                ),
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp IN (WITH c AS (SELECT concat({utc}, '') AS since) SELECT * FROM c)"
+                ),
+            ),
+            (
+                format!(
+                    "WITH c AS (SELECT concat({ts}, '') AS since), d AS (WITH c AS (SELECT 1) SELECT * FROM c) SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM c)"
+                ),
+                format!(
+                    "WITH c AS (SELECT concat({utc}, '') AS since), d AS (WITH c AS (SELECT 1) SELECT * FROM c) SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM c)"
+                ),
+            ),
+            (
+                format!(
+                    "WITH C AS (SELECT concat({ts}, '') AS label), c AS (SELECT concat({ts}, '') AS since) SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM c)"
+                ),
+                format!(
+                    "WITH C AS (SELECT concat({ts}, '') AS label), c AS (SELECT concat({utc}, '') AS since) SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM c)"
+                ),
+            ),
+            (
+                format!(
+                    "WITH c AS (WITH d AS (SELECT concat({ts}, '') AS since) SELECT * FROM d) SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM c)"
+                ),
+                format!(
+                    "WITH c AS (WITH d AS (SELECT concat({utc}, '') AS since) SELECT * FROM d) SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM c)"
+                ),
+            ),
+            (
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM (SELECT concat({ts}, '') AS since) a LEFT SEMI JOIN (SELECT concat({ts}, '') AS k) b ON lower(a.since) = lower(b.k))"
+                ),
+                format!(
+                    "SELECT num FROM blocks WHERE timestamp >= (SELECT * FROM (SELECT concat({utc}, '') AS since) a LEFT SEMI JOIN (SELECT concat({ts}, '') AS k) b ON lower(a.since) = lower(b.k))"
+                ),
+            ),
+            (
+                format!(
+                    "WITH c AS (SELECT concat({ts}, '') AS since) SELECT toDateTime64((SELECT * FROM c), 3)"
+                ),
+                format!(
+                    "WITH c AS (SELECT concat({utc}, '') AS since) SELECT toDateTime64((SELECT * FROM c), 3)"
+                ),
+            ),
+            (
+                format!(
+                    "WITH d AS (SELECT concat({ts}, '') AS since), c AS (SELECT * FROM d) SELECT num FROM blocks WHERE timestamp >= (WITH d AS (SELECT concat({ts}, '') AS label) SELECT * FROM c)"
+                ),
+                format!(
+                    "WITH d AS (SELECT concat({utc}, '') AS since), c AS (SELECT * FROM d) SELECT num FROM blocks WHERE timestamp >= (WITH d AS (SELECT concat({ts}, '') AS label) SELECT * FROM c)"
+                ),
+            ),
+            (
+                format!("SELECT lower({ts}) AS h FROM blocks WHERE lower(hash) = h"),
+                format!("SELECT lower({ts}) AS h FROM blocks WHERE lower(hash) = h"),
+            ),
+            (
+                format!("SELECT num FROM blocks WHERE equals(lower(hash), lower({ts}))"),
+                format!("SELECT num FROM blocks WHERE equals(lower(hash), lower({ts}))"),
+            ),
+            (
+                format!("SELECT num FROM blocks WHERE lower(hash) = lower({ts})"),
+                format!("SELECT num FROM blocks WHERE lower(hash) = lower({ts})"),
+            ),
+        ] {
+            assert_eq!(convert_timestamp_literals_clickhouse(&sql, &[]), expected);
+        }
+    }
+
+    #[test]
+    fn timestamp_literals_in_parenthesized_union_arms_are_kept() {
+        let sql = "(SELECT '2026-07-09T05:30:42+02:00' AS v)                    UNION DISTINCT SELECT '2026-07-09T05:30:42+02:00' AS v";
+        assert_eq!(convert_timestamp_literals_clickhouse(sql, &[]), sql);
+    }
+
+    #[test]
+    fn timestamp_literals_projected_by_subqueries_are_rewritten() {
+        let ts = "'2026-07-09T05:30:42+02:00'";
+        let sql = format!(
+            "WITH c AS (SELECT {ts} AS since)              SELECT num FROM blocks, c WHERE block_timestamp > c.since              AND block_timestamp < (SELECT {ts})              AND block_timestamp IN (SELECT {ts} UNION ALL SELECT {ts})"
+        );
+        assert_eq!(
+            convert_timestamp_literals_clickhouse(&sql, &[]),
+            sql.replace(ts, "'2026-07-09 03:30:42'")
+        );
+    }
+
+    #[test]
+    fn timestamp_literals_on_timestamp_columns_ignore_string_params() {
+        let sql = "SELECT b.num FROM blocks b WHERE b.timestamp > '2026-07-09T05:30:42+02:00'                    AND max(timestamp) > '2026-07-09T05:30:42+02:00'";
+        assert_eq!(
+            convert_timestamp_literals_clickhouse(sql, &["Note(string timestamp)"]),
+            sql.replace("'2026-07-09T05:30:42+02:00'", "'2026-07-09 03:30:42'")
+        );
+    }
+
+    #[test]
+    fn timestamp_literals_rewritten_through_aliases() {
+        let ts = "'2026-07-09T05:30:42+02:00'";
+        let sql = format!(
+            "WITH w AS (SELECT block_timestamp AS at FROM blocks) \
+             SELECT d.at FROM (SELECT at FROM w WHERE at > {ts}) AS d \
+             GROUP BY d.at HAVING max(d.at) < {ts}"
+        );
+        let rewritten = convert_timestamp_literals_clickhouse(&sql, &[]);
+        assert_eq!(rewritten, sql.replace(ts, "'2026-07-09 03:30:42'"));
+    }
+
+    #[test]
+    fn timestamp_literals_in_long_in_lists() {
+        let list = vec!["'2026-07-09T05:30:42+02:00'"; 20_000].join(",\n");
+        let sql = format!("SELECT num FROM blocks WHERE block_timestamp IN ({list})");
+        let rewritten = convert_timestamp_literals_clickhouse(&sql, &[]);
+        assert_eq!(rewritten.matches("'2026-07-09 03:30:42'").count(), 20_000);
     }
 
     #[test]
@@ -732,14 +1852,22 @@ mod tests {
     #[test]
     fn timestamp_literals_untouched() {
         // No offset: already ClickHouse-parseable.
-        for sql in [
-            "ts >= '2026-07-09 03:30:42'",
-            "ts >= '2026-07-09T03:30:42'",
-            "name = 'not a timestamp'",
+        for predicate in [
+            "timestamp >= '2026-07-09 03:30:42'",
+            "timestamp >= '2026-07-09T03:30:42'",
+            "timestamp = 'not a timestamp'",
             "v = '0x2026'",
+            // A doubled quote is part of the literal, not its end.
+            "timestamp = 'a''2026-07-09T03:30:42Z'",
         ] {
-            assert_eq!(convert_timestamp_literals_clickhouse(sql), sql);
+            assert_eq!(ts_rewrite(predicate), predicate);
         }
+        // SQL that does not parse has every offset literal rewritten.
+        let sql = "SELECT FROM WHERE timestamp > '2026-07-09T03:30:42Z'";
+        assert_eq!(
+            convert_timestamp_literals_clickhouse(sql, &[]),
+            "SELECT FROM WHERE timestamp > '2026-07-09 03:30:42'"
+        );
     }
 
     #[test]

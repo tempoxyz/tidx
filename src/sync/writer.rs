@@ -551,38 +551,21 @@ async fn write_batch_inner(
     if !blocks.is_empty() {
         metrics::record_sink_write_duration("postgres", "blocks", elapsed);
         metrics::record_sink_write_rows("postgres", "blocks", blocks.len() as u64);
-        metrics::update_sink_block_rate("postgres", blocks.len() as u64);
-        metrics::increment_sink_row_count("postgres", "blocks", blocks.len() as u64);
-        if let Some(max) = blocks.iter().map(|b| b.num).max() {
-            metrics::update_sink_watermark("postgres", "blocks", max);
-        }
     }
 
     if !txs.is_empty() {
         metrics::record_sink_write_duration("postgres", "txs", elapsed);
         metrics::record_sink_write_rows("postgres", "txs", txs.len() as u64);
-        metrics::increment_sink_row_count("postgres", "txs", txs.len() as u64);
-        if let Some(max) = txs.iter().map(|t| t.block_num).max() {
-            metrics::update_sink_watermark("postgres", "txs", max);
-        }
     }
 
     if !logs.is_empty() {
         metrics::record_sink_write_duration("postgres", "logs", elapsed);
         metrics::record_sink_write_rows("postgres", "logs", logs.len() as u64);
-        metrics::increment_sink_row_count("postgres", "logs", logs.len() as u64);
-        if let Some(max) = logs.iter().map(|l| l.block_num).max() {
-            metrics::update_sink_watermark("postgres", "logs", max);
-        }
     }
 
     if !receipts.is_empty() {
         metrics::record_sink_write_duration("postgres", "receipts", elapsed);
         metrics::record_sink_write_rows("postgres", "receipts", receipts.len() as u64);
-        metrics::increment_sink_row_count("postgres", "receipts", receipts.len() as u64);
-        if let Some(max) = receipts.iter().map(|r| r.block_num).max() {
-            metrics::update_sink_watermark("postgres", "receipts", max);
-        }
     }
 
     Ok(())

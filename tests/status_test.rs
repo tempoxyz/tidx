@@ -25,6 +25,22 @@ fn make_pools(pool: tidx::db::Pool) -> (HashMap<u64, tidx::db::Pool>, u64) {
     (pools, chain_id)
 }
 
+/// Chain IDs /status reports for a pool: its sync_state rows, else the
+/// configured chain.
+async fn status_chain_ids(pool: &tidx::db::Pool, configured: u64) -> Vec<u64> {
+    let ids: Vec<u64> = tidx::sync::writer::load_all_sync_states(pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|state| state.chain_id)
+        .collect();
+    if ids.is_empty() {
+        vec![configured]
+    } else {
+        ids
+    }
+}
+
 async fn make_test_service(
     pools: HashMap<u64, tidx::db::Pool>,
     chain_id: u64,
@@ -53,10 +69,12 @@ async fn test_status_includes_postgres_watermarks() {
     let mut app = make_test_service(pools, chain_id, broadcaster).await;
 
     // Set watermarks via the same atomics the writer uses
-    metrics::update_sink_watermark("postgres", "blocks", 999_000);
-    metrics::update_sink_watermark("postgres", "txs", 999_000);
-    metrics::update_sink_watermark("postgres", "logs", 998_000);
-    metrics::update_sink_watermark("postgres", "receipts", 997_000);
+    for id in status_chain_ids(&db.pool, chain_id).await {
+        metrics::update_sink_watermark(id, "postgres", "blocks", 999_000);
+        metrics::update_sink_watermark(id, "postgres", "txs", 999_000);
+        metrics::update_sink_watermark(id, "postgres", "logs", 998_000);
+        metrics::update_sink_watermark(id, "postgres", "receipts", 997_000);
+    }
 
     let response = app
         .call(
@@ -134,6 +152,75 @@ async fn test_status_includes_configured_chain_when_sync_state_is_empty() {
     let chains = json["chains"].as_array().expect("chains should be array");
     assert_eq!(chains.len(), 1, "expected configured chain to be present");
     assert_eq!(chains[0]["chain_id"], 1);
+}
+
+/// Each chain's /status record shows only what that chain's sinks wrote.
+#[tokio::test]
+#[serial(db)]
+async fn test_status_watermarks_are_per_chain() {
+    const WRITTEN: u64 = 991_001;
+    const IDLE: u64 = 991_002;
+    let db = TestDb::empty().await;
+    db.truncate_all().await;
+
+    let now = chrono::Utc::now();
+    let block = tidx::types::BlockRow {
+        num: 5,
+        hash: vec![5; 32],
+        parent_hash: vec![4; 32],
+        timestamp: now,
+        timestamp_ms: now.timestamp_millis(),
+        gas_limit: 30_000_000,
+        gas_used: 21_000,
+        miner: vec![0xaa; 20],
+        extra_data: None,
+        consensus_proposer: None,
+    };
+    tidx::sync::sink::SinkSet::new(db.pool.clone())
+        .with_chain_id(WRITTEN)
+        .write_blocks(&[block])
+        .await
+        .expect("write block");
+    assert_eq!(
+        metrics::get_sink_watermark(WRITTEN, "postgres", "blocks"),
+        Some(5)
+    );
+    assert_eq!(
+        metrics::get_sink_watermark(IDLE, "postgres", "blocks"),
+        None
+    );
+
+    let pools = HashMap::from([(WRITTEN, db.pool.clone()), (IDLE, db.pool.clone())]);
+    let mut app = make_test_service(pools, WRITTEN, Arc::new(Broadcaster::new())).await;
+    let response = app
+        .call(
+            Request::builder()
+                .uri("/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let chain = |chain_id: u64| {
+        json["chains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|chain| chain["chain_id"] == chain_id)
+            .unwrap_or_else(|| panic!("chain {chain_id} missing from /status"))
+            .clone()
+    };
+
+    let written = chain(WRITTEN);
+    assert_eq!(written["postgres"]["blocks"], 5, "{written}");
+    assert_eq!(written["postgres"]["blocks_count"], 1, "{written}");
+    let idle = chain(IDLE);
+    assert!(idle["postgres"].is_null(), "{idle}");
 }
 
 #[tokio::test]
@@ -311,8 +398,10 @@ async fn test_cli_proxy_via_http_server() {
     let (pools, chain_id) = make_pools(db.pool.clone());
 
     // Set watermarks so they appear in the response
-    metrics::update_sink_watermark("postgres", "blocks", 1_000_000);
-    metrics::update_sink_watermark("postgres", "txs", 1_000_000);
+    for id in status_chain_ids(&db.pool, chain_id).await {
+        metrics::update_sink_watermark(id, "postgres", "blocks", 1_000_000);
+        metrics::update_sink_watermark(id, "postgres", "txs", 1_000_000);
+    }
 
     let router = api::router(pools, chain_id, broadcaster)
         .unwrap()
@@ -420,13 +509,13 @@ async fn test_cli_health_probe_fails_when_no_server() {
 #[test]
 fn test_watermark_fetch_max_semantics() {
     // Set a high watermark
-    metrics::update_sink_watermark("postgres", "blocks", 2_000_000);
-    let wm = metrics::get_sink_watermark("postgres", "blocks");
+    metrics::update_sink_watermark(1, "postgres", "blocks", 2_000_000);
+    let wm = metrics::get_sink_watermark(1, "postgres", "blocks");
     assert!(wm.unwrap() >= 2_000_000);
 
     // Attempt to set a lower value — should be ignored (fetch_max)
-    metrics::update_sink_watermark("postgres", "blocks", 100);
-    let wm = metrics::get_sink_watermark("postgres", "blocks");
+    metrics::update_sink_watermark(1, "postgres", "blocks", 100);
+    let wm = metrics::get_sink_watermark(1, "postgres", "blocks");
     assert!(
         wm.unwrap() >= 2_000_000,
         "watermark should not decrease, got {:?}",
@@ -434,19 +523,19 @@ fn test_watermark_fetch_max_semantics() {
     );
 
     // Set a higher value — should succeed
-    metrics::update_sink_watermark("postgres", "blocks", 3_000_000);
-    let wm = metrics::get_sink_watermark("postgres", "blocks");
+    metrics::update_sink_watermark(1, "postgres", "blocks", 3_000_000);
+    let wm = metrics::get_sink_watermark(1, "postgres", "blocks");
     assert!(wm.unwrap() >= 3_000_000);
 }
 
 #[test]
 fn test_watermark_all_tables() {
-    metrics::update_sink_watermark("postgres", "blocks", 4_000_000);
-    metrics::update_sink_watermark("postgres", "txs", 4_000_000);
-    metrics::update_sink_watermark("postgres", "logs", 3_999_000);
-    metrics::update_sink_watermark("postgres", "receipts", 3_998_000);
+    metrics::update_sink_watermark(1, "postgres", "blocks", 4_000_000);
+    metrics::update_sink_watermark(1, "postgres", "txs", 4_000_000);
+    metrics::update_sink_watermark(1, "postgres", "logs", 3_999_000);
+    metrics::update_sink_watermark(1, "postgres", "receipts", 3_998_000);
 
-    let (blocks, txs, logs, receipts) = metrics::get_sink_watermarks("postgres");
+    let (blocks, txs, logs, receipts) = metrics::get_sink_watermarks(1, "postgres");
     assert!(blocks.unwrap() >= 4_000_000);
     assert!(txs.unwrap() >= 4_000_000);
     assert!(logs.unwrap() >= 3_999_000);
