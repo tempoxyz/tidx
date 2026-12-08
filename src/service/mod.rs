@@ -474,7 +474,11 @@ pub async fn execute_query_tiered(
         boundary,
         boundary_ts,
         tip,
-    } = crate::db::tiered::fetch_prune_boundary(pool, chain_id).await?;
+    } = within_query_timeout(
+        options,
+        crate::db::tiered::fetch_prune_boundary(pool, chain_id),
+    )
+    .await?;
     if boundary <= 0 {
         // Nothing pruned yet: full history is hot in PostgreSQL.
         let mut result = execute_query_postgres(pool, sql, signatures, options).await?;
@@ -924,7 +928,7 @@ pub async fn execute_query_postgres_via_clickhouse(
 ) -> Result<QueryResult> {
     // Without the ch.* schema, bare table names would silently resolve to
     // public.* (plain PostgreSQL) — refuse instead.
-    if !crate::db::tiered::is_bootstrapped(pool).await? {
+    if !within_query_timeout(options, crate::db::tiered::is_bootstrapped(pool)).await? {
         return Err(anyhow!(
             "postgres-via-clickhouse requires tiered storage (ch.* foreign tables); enable tiered mode for this chain"
         ));
@@ -1092,6 +1096,22 @@ impl Drop for QueryConnectionCleanup {
     }
 }
 
+/// Runs a step that checks out a pooled connection before the query itself,
+/// giving up when the query's timeout runs out first. That is reported as a
+/// busy pool with the "Query timeout" message the API maps to 408.
+async fn within_query_timeout<T>(
+    options: &QueryOptions,
+    step: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(std::time::Duration::from_millis(options.timeout_ms), step)
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::Error::new(PostgresQueryFailure::Unavailable {
+                message: "Query timeout".to_string(),
+            }))
+        })
+}
+
 /// Run prepared SQL on PostgreSQL and stream the result rows into a
 /// [`QueryResult`]. `params` are bound to the query's `$n` placeholders, and
 /// `session_setup` statements (e.g. `SET LOCAL …`) run inside the
@@ -1106,11 +1126,17 @@ async fn run_pg_query(
     engine: &str,
 ) -> Result<QueryResult> {
     let sql = bound_row_size(sql)?;
-    let client = pool.get().await.map_err(|e| {
-        anyhow::Error::new(PostgresQueryFailure::Unavailable {
-            message: e.to_string(),
+    // Waiting for a pooled connection is bounded by the query's timeout too.
+    // Running out of it there is a busy pool, like a pool wait timeout: the
+    // tiered route still falls back, and the API reports the timeout.
+    let client = within_query_timeout(options, async {
+        pool.get().await.map_err(|e| {
+            anyhow::Error::new(PostgresQueryFailure::Unavailable {
+                message: e.to_string(),
+            })
         })
-    })?;
+    })
+    .await?;
     let mut conn = QueryConnection {
         client: Some(client),
         preparing: None,
