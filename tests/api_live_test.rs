@@ -498,6 +498,109 @@ async fn test_query_live_streams_each_new_block() {
     );
 }
 
+fn live_test_block(num: i64, now: chrono::DateTime<chrono::Utc>) -> tidx::types::BlockRow {
+    tidx::types::BlockRow {
+        num,
+        hash: vec![num as u8; 32],
+        parent_hash: vec![0; 32],
+        timestamp: now,
+        timestamp_ms: now.timestamp_millis(),
+        gas_limit: 1,
+        gas_used: 1,
+        miner: vec![0; 20],
+        extra_data: None,
+        consensus_proposer: None,
+    }
+}
+
+/// The stream continues from the head of its own chain: neither another
+/// chain's sync_state row nor the backfill pointer (`synced_num`) moves it.
+#[tokio::test]
+#[serial(db)]
+async fn test_query_live_continues_from_the_chains_head() {
+    let db = TestDb::empty().await;
+    db.truncate_all().await;
+    let now = chrono::Utc::now();
+    let blocks: Vec<_> = (1..=2).map(|num| live_test_block(num, now)).collect();
+    tidx::sync::writer::write_blocks(&db.pool, &blocks)
+        .await
+        .unwrap();
+    for state in [
+        // Another chain, listed first, far ahead.
+        tidx::types::SyncState {
+            chain_id: 0,
+            synced_num: 1_000,
+            tip_num: 1_000,
+            ..Default::default()
+        },
+        // This chain: head at block 2, backfill pointer ahead of it.
+        tidx::types::SyncState {
+            chain_id: 1,
+            synced_num: 100,
+            tip_num: 2,
+            ..Default::default()
+        },
+    ] {
+        tidx::sync::writer::save_sync_state(&db.pool, &state)
+            .await
+            .unwrap();
+    }
+
+    let broadcaster = Arc::new(Broadcaster::new());
+    let (pools, chain_id) = make_pools(db.pool.clone());
+    let mut app = make_test_service(pools, chain_id, broadcaster.clone()).await;
+    let response = app
+        .call(
+            Request::builder()
+                .method("GET")
+                .uri("/query?sql=SELECT%20num%20FROM%20blocks%20ORDER%20BY%20num&chainId=1&live=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let mut events = String::new();
+    let mut wait_for_results = async |count: usize| {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while events.matches("event: result").count() < count {
+                let chunk = futures::StreamExt::next(&mut body).await.unwrap().unwrap();
+                events.push_str(std::str::from_utf8(&chunk).unwrap());
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected {count} results, got: {events}"));
+        events.clone()
+    };
+    wait_for_results(1).await;
+
+    // Block 3 lands after the initial result and is announced.
+    tidx::sync::writer::write_blocks(&db.pool, &[live_test_block(3, now)])
+        .await
+        .unwrap();
+    broadcaster.send(BlockUpdate {
+        chain_id: 1,
+        block_num: 3,
+        block_hash: String::new(),
+        tx_count: 0,
+        log_count: 0,
+        timestamp: now.timestamp(),
+    });
+    let events = wait_for_results(2).await;
+
+    assert!(!events.contains("event: lagged"), "{events}");
+    let rows: Vec<serde_json::Value> = events
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str::<serde_json::Value>(data).unwrap()["rows"].clone())
+        .collect();
+    assert_eq!(
+        rows,
+        vec![serde_json::json!([[1], [2]]), serde_json::json!([[3]])]
+    );
+}
+
 #[tokio::test]
 #[serial(db)]
 async fn live_query_ends_after_one_block_query_preparation_error() {

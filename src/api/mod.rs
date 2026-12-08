@@ -711,7 +711,15 @@ async fn handle_query_live(
     let permits = state.query_permits.clone();
 
     let stream = async_stream::stream! {
-        let mut last_block_num: u64 = 0;
+        // The chain's announced head, read before the initial query: that
+        // query sees every block up to it, and each block announced after it
+        // is queried on its own. Read after the query instead, a block that
+        // arrived meanwhile would be in neither.
+        let mut last_block_num: u64 = head_poller::fetch_tip(&pool, params.chain_id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(0);
         let sigs: Vec<&str> = signatures.iter().map(String::as_str).collect();
         let mut block_query: Option<PostgresQuery> = None;
 
@@ -729,13 +737,6 @@ async fn handle_query_live(
                     .json_data(serde_json::json!({ "ok": false, "error": e.to_string() }))
                     .unwrap());
                 return;
-            }
-        }
-
-        // Get current head block
-        if let Ok(statuses) = crate::service::get_all_status(&pool).await {
-            if let Some(s) = statuses.first() {
-                last_block_num = s.synced_num as u64;
             }
         }
 
