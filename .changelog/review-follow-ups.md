@@ -9,4 +9,4 @@ Follow-ups to recent query, retention and streaming changes:
 - Steps that wait for a pooled connection share one deadline per request, so a tiered or archive query can no longer take several times its timeout across retries and fallbacks.
 - ClickHouse error text is shortened without scanning the whole message, and keeps its trailing error code.
 - `abi_bytes` compares offsets as 64-bit integers, so a large offset returns NULL instead of an integer overflow error.
-- Timestamp literal conversion for ClickHouse skips parsing queries over the length limit.
+- Timestamp literal conversion for ClickHouse leaves queries over the length limit unchanged without parsing them, so the length check still rejects them.
