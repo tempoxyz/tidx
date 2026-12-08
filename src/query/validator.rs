@@ -243,6 +243,24 @@ impl<'a> SourceCursor<'a> {
     /// Whether the query has `c` at `location` (1-based line and character
     /// column). Locations must not go backwards between calls.
     fn starts_with_at(&mut self, location: &sqlparser::tokenizer::Location, c: char) -> bool {
+        self.seek(location) && self.sql[self.offset..].starts_with(c)
+    }
+
+    /// The query text between two locations, as written (before sqlparser
+    /// decodes escapes). Locations must not go backwards between calls.
+    fn source_between(
+        &mut self,
+        start: &sqlparser::tokenizer::Location,
+        end: &sqlparser::tokenizer::Location,
+    ) -> &'a str {
+        self.seek(start);
+        let from = self.offset;
+        self.seek(end);
+        &self.sql[from..self.offset]
+    }
+
+    /// Moves to `location`, returning whether the query reaches it.
+    fn seek(&mut self, location: &sqlparser::tokenizer::Location) -> bool {
         while (self.line, self.column) < (location.line, location.column) {
             let Some(next) = self.sql[self.offset..].chars().next() else {
                 return false;
@@ -256,7 +274,6 @@ impl<'a> SourceCursor<'a> {
             }
         }
         (self.line, self.column) == (location.line, location.column)
-            && self.sql[self.offset..].starts_with(c)
     }
 }
 
@@ -361,8 +378,17 @@ fn reject_clickhouse_lexer_mismatch_tokens(sql: &str, tokens: &[TokenWithSpan]) 
     }
     let mut quoted_unusual = 0usize;
     let mut previous: Option<&Token> = None;
-    for token in tokens {
-        let token = &token.token;
+    let mut cursor = SourceCursor::new(sql);
+    for TokenWithSpan { token, span } in tokens {
+        // Count characters as the query writes them: sqlparser decodes
+        // escapes such as '\0' into control characters the text doesn't hold.
+        let mut count_quoted = || {
+            quoted_unusual += cursor
+                .source_between(&span.start, &span.end)
+                .chars()
+                .filter(|&c| unusual(c))
+                .count();
+        };
         if previous.is_some_and(is_atom) && is_atom(token) {
             return Err(anyhow!(
                 "Separate '{}' and '{token}' with a space",
@@ -372,15 +398,11 @@ fn reject_clickhouse_lexer_mismatch_tokens(sql: &str, tokens: &[TokenWithSpan]) 
         match token {
             Token::Word(word) => match word.quote_style {
                 None if is_plain_clickhouse_name(&word.value) => {}
-                Some('"' | '`') => {
-                    quoted_unusual += word.value.chars().filter(|&c| unusual(c)).count();
-                }
+                Some('"' | '`') => count_quoted(),
                 _ => return Err(anyhow!("Name '{word}' is not allowed")),
             },
             Token::Number(n, false) if is_plain_clickhouse_number(n) => {}
-            Token::SingleQuotedString(s) => {
-                quoted_unusual += s.chars().filter(|&c| unusual(c)).count();
-            }
+            Token::SingleQuotedString(_) => count_quoted(),
             Token::HexStringLiteral(hex) if hex.chars().all(|c| c.is_ascii_hexdigit()) => {}
             Token::Whitespace(Whitespace::Space | Whitespace::Tab | Whitespace::Newline) => {}
             Token::Whitespace(
@@ -4564,6 +4586,8 @@ mod tests {
             "SELECT 'a\\'b', 'c''d', \"num\", `num` FROM blocks",
             "SELECT 0x1F, x'ab', 1e5, .5, num::Int64, [1, 2] AS a FROM blocks",
             "SELECT 'a -- b /* c */' || 'd' AS s FROM blocks",
+            "SELECT trimRight(hash, '\\0'), '\\b\\f\\a\\Z\\t\\n' AS s FROM blocks",
+            "SELECT 'é\\0é' AS s, `naïve` FROM blocks",
         ] {
             assert!(validate_clickhouse_query(sql).is_ok(), "{sql:?}");
         }
