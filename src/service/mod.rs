@@ -197,8 +197,8 @@ impl Default for QueryOptions {
 const MAX_QUERY_RESULT_BYTES: usize = 10 * 1024 * 1024;
 
 /// Most bytes PostgreSQL may send for one result, counted by wire length. It
-/// bounds the bytes read for cells the response may drop, such as arrays and
-/// `jsonb`, which format as null. It is larger than [`MAX_QUERY_RESULT_BYTES`]
+/// bounds the bytes read for cells the response may drop, such as arrays,
+/// which format as null. It is larger than [`MAX_QUERY_RESULT_BYTES`]
 /// because such cells are not returned.
 const MAX_QUERY_WIRE_BYTES: usize = 4 * MAX_QUERY_RESULT_BYTES;
 const MAX_CELL_BYTES: usize = 1024 * 1024;
@@ -1498,6 +1498,9 @@ pub fn format_column_json(row: &tokio_postgres::Row, idx: usize) -> serde_json::
 /// a built-in's name, so such columns were already NULL.
 fn try_format_column_json(row: &tokio_postgres::Row, idx: usize) -> Result<serde_json::Value> {
     let value = match *row.columns()[idx].type_() {
+        Type::JSON | Type::JSONB => row
+            .try_get::<_, Option<serde_json::Value>>(idx)?
+            .unwrap_or_default(),
         Type::INT2 => row
             .try_get::<_, Option<i16>>(idx)
             .ok()

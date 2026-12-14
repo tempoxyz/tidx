@@ -1525,6 +1525,23 @@ async fn test_query_receipts() {
 
 #[tokio::test]
 #[serial(db)]
+async fn test_json_payloads() {
+    let db = TestDb::empty().await;
+    let result = execute_query_postgres(
+        &db.pool,
+        r#"SELECT '{"a":1}'::jsonb, '[true,null]'::json, NULL::jsonb"#,
+        &[],
+        &default_options(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::json!(result.rows),
+        serde_json::json!([[{"a":1},[true,null],null]])
+    );
+}
+
+#[tokio::test]
 async fn test_query_postgres_cell_json_formats() {
     let db = TestDb::empty().await;
     let opts = default_options();
