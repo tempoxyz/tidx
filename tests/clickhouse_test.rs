@@ -1089,6 +1089,13 @@ async fn regression_dynamic_bytes() {
         .await
         .unwrap();
     assert_eq!(result.rows[0][0], "0xff00");
+    for query in [
+        r#"SELECT "payload".payload FROM "payload""#,
+        "SELECT `payload`.payload FROM `payload`",
+    ] {
+        let r = engine.query_user(query, &[sig], 5000, 10).await.unwrap();
+        assert_eq!(r.rows, result.rows);
+    }
 }
 
 #[tokio::test]

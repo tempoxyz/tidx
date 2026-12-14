@@ -623,7 +623,6 @@ fn normalize_event_table_references(sigs: &[EventSignature], sql: &str) -> Strin
     let _ = sqlparser::ast::visit_relations(&statements, |relation| {
         if relation.0.len() == 1
             && let Some(id) = relation.0[0].as_ident()
-            && id.quote_style.is_none()
             && let Some(name) = names.get(&id.value.to_lowercase())
             && id.value != *name
         {
@@ -641,9 +640,6 @@ fn normalize_event_table_references(sigs: &[EventSignature], sql: &str) -> Strin
     }
     impl Qualifiers<'_> {
         fn mark(&mut self, id: &sqlparser::ast::Ident) {
-            if id.quote_style.is_some() {
-                return;
-            }
             let key = id.value.to_ascii_lowercase();
             if let Some(Some(target)) = self.scopes.iter().rev().find_map(|scope| scope.get(&key))
                 && id.value != *target
@@ -730,7 +726,13 @@ fn normalize_event_table_references(sigs: &[EventSignature], sql: &str) -> Strin
             && start >= last
         {
             out.push_str(&sql[last..start]);
-            out.push_str(name);
+            if let Some(quote @ ('"' | '`')) = sql[start..end].chars().next() {
+                out.push(quote);
+                out.push_str(name);
+                out.push(quote);
+            } else {
+                out.push_str(name);
+            }
             last = end;
         }
     }
@@ -2022,6 +2024,10 @@ mod tests {
     fn mixed_case_event_qualifiers() {
         let sig = EventSignature::parse("Transfer(address owner)").unwrap();
         for (sql, expected) in [
+            (
+                r#"SELECT "transfer".owner FROM "transfer""#,
+                r#"SELECT "Transfer".owner FROM "Transfer""#,
+            ),
             (
                 "SELECT transfer.owner, transfer.* FROM transfer",
                 "SELECT Transfer.owner, Transfer.* FROM Transfer",
