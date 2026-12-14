@@ -1541,6 +1541,7 @@ impl AbiType {
             AbiType::Bool => format!("abi_bool(substring(data FROM {start} FOR 32))"),
             AbiType::Bytes(Some(n)) => format!("substring(data FROM {start} FOR {n})"),
             AbiType::String => format!("abi_string(data, {offset})"),
+            AbiType::Bytes(None) => format!("abi_bytes(data, {offset})"),
             _ => format!("substring(data FROM {start} FOR 32)"),
         }
     }
@@ -1617,7 +1618,7 @@ impl AbiType {
             // String: offset word → length word → UTF-8 bytes, mirroring
             // PostgreSQL's abi_string (db/functions.sql). Offsets/lengths fit
             // u64, so read each word's last 8 bytes (16 hex chars).
-            AbiType::String => {
+            AbiType::String | AbiType::Bytes(None) => {
                 let off = format!(
                     "reinterpretAsUInt64(reverse(unhex(substring(data, {}, 16))))",
                     hex_start + 48
@@ -1625,7 +1626,21 @@ impl AbiType {
                 let len = format!(
                     "reinterpretAsUInt64(reverse(unhex(substring(data, 51 + 2 * {off}, 16))))"
                 );
-                format!("unhex(substring(data, 67 + 2 * {off}, 2 * {len}))")
+                if matches!(self, AbiType::Bytes(None)) {
+                    // Check the complete words before narrowing to byte indexes.
+                    let offset_word = format!(
+                        "reinterpretAsUInt256(reverse(unhex(substring(data, {hex_start}, 64))))"
+                    );
+                    let length_word = format!(
+                        "reinterpretAsUInt256(reverse(unhex(substring(data, 3 + 2 * {off}, 64))))"
+                    );
+                    format!(
+                        "if(length(data) >= {} AND {offset_word} <= intDiv(length(data), 2) AND 66 + 2 * {off} <= length(data) AND {length_word} <= intDiv(length(data) - (66 + 2 * {off}), 2), concat('0x', lower(substring(data, 67 + 2 * {off}, 2 * {len}))), NULL)",
+                        hex_start + 63
+                    )
+                } else {
+                    format!("unhex(substring(data, 67 + 2 * {off}, 2 * {len}))")
+                }
             }
             _ => format!("concat('0x', lower(substring(data, {hex_start}, 64)))"),
         }
@@ -1685,6 +1700,11 @@ impl AbiType {
             }
             AbiType::String => {
                 format!("abi_string(decode(substring(data FROM 3), 'hex'), {offset})")
+            }
+            AbiType::Bytes(None) => {
+                format!(
+                    "'0x' || encode(abi_bytes(decode(substring(data FROM 3), 'hex'), {offset}), 'hex')"
+                )
             }
             _ => format!("'0x' || lower(substring(data FROM {hex_start} FOR 64))"),
         }

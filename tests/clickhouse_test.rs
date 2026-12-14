@@ -1048,6 +1048,51 @@ async fn test_static_fixed_array_cte_offsets_later_params() {
 
 #[tokio::test]
 #[serial(clickhouse)]
+async fn regression_dynamic_bytes() {
+    let ch = TestClickHouse::new("tidx_test_dynamic_bytes").unwrap();
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse unavailable");
+        return;
+    }
+    ch.reset_database().await.unwrap();
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: ch.url.clone(),
+            database: Some(ch.database.clone()),
+            ..Default::default()
+        },
+        4217,
+    )
+    .unwrap();
+    ch.create_mock_logs_table().await.unwrap();
+    let sig = "Payload(bytes payload)";
+    let selector = format!("0x{}", EventSignature::parse(sig).unwrap().topic0_hex());
+    let zero = format!("0x{}", "00".repeat(32));
+    let data = format!("0x{:064x}{:064x}ff00{}", 32, 2, "00".repeat(30));
+    ch.insert_mock_log(
+        1,
+        0,
+        0,
+        &zero,
+        "0x1111111111111111111111111111111111111111",
+        &selector,
+        &zero,
+        &zero,
+        &zero,
+        &data,
+    )
+    .await
+    .unwrap();
+    let result = engine
+        .query_user("SELECT payload FROM Payload", &[sig], 5000, 10)
+        .await
+        .unwrap();
+    assert_eq!(result.rows[0][0], "0xff00");
+}
+
+#[tokio::test]
+#[serial(clickhouse)]
 async fn test_fixed_bytes_cte_returns_declared_width() {
     let ch =
         TestClickHouse::new("tidx_test_fixed_bytes").expect("Failed to create ClickHouse client");
