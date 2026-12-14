@@ -98,13 +98,14 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
             }
             Expr::Cast { data_type, .. } => bytea(data_type),
             Expr::TypedString(typed) => bytea(&typed.data_type),
+            Expr::Substring { expr, .. } => binary(expr, sources),
             Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("coalesce") => {
                 use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
                 matches!(&f.args,FunctionArguments::List(list) if list.args.iter().any(|arg| matches!(arg,FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) if binary(e,sources))))
             }
             Expr::Function(f) => matches!(
                 f.name.to_string().to_ascii_lowercase().as_str(),
-                "decode" | "abi_bytes"
+                "decode" | "abi_bytes" | "abi_address"
             ),
             _ => false,
         }
@@ -244,6 +245,27 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
                         mark(left);
                     }
                 }
+                Expr::Position { expr, r#in, .. } => {
+                    if binary(r#in, from) {
+                        mark(expr);
+                    }
+                    if binary(expr, from) {
+                        mark(r#in);
+                    }
+                }
+                Expr::Case {
+                    operand: Some(operand),
+                    conditions,
+                    ..
+                } => {
+                    if binary(operand, from) {
+                        for arm in conditions {
+                            mark(&arm.condition);
+                        }
+                    } else if conditions.iter().any(|arm| binary(&arm.condition, from)) {
+                        mark(operand);
+                    }
+                }
                 Expr::InList { expr, list, .. } if binary(expr, from) => {
                     list.iter().for_each(&mut mark);
                 }
@@ -259,17 +281,27 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
                 Expr::TypedString(typed) if bytea(&typed.data_type) => {
                     mark(&Expr::Value(typed.value.clone()));
                 }
-                Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. }
-                    if binary(left, from) =>
-                {
-                    match inner(right) {
-                        Expr::Array(array) => array.elem.iter().for_each(&mut mark),
-                        Expr::Cast { expr, .. } => {
-                            if let Expr::Array(array) = inner(expr) {
-                                array.elem.iter().for_each(&mut mark);
-                            }
+                Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
+                    use sqlparser::ast::{ArrayElemTypeDef, DataType};
+                    let mut array = inner(right);
+                    let mut is_binary = binary(left, from);
+                    if let Expr::Cast {
+                        expr, data_type, ..
+                    } = array
+                    {
+                        if let DataType::Array(ArrayElemTypeDef::SquareBracket(ty, _)) = data_type {
+                            is_binary = bytea(ty);
                         }
-                        _ => mark(right),
+                        array = inner(expr);
+                    }
+                    if let Expr::Array(items) = array {
+                        is_binary |= items.elem.iter().any(|e| binary(e, from));
+                        if is_binary {
+                            items.elem.iter().for_each(&mut mark);
+                        }
+                    }
+                    if is_binary {
+                        mark(left);
                     }
                 }
                 _ => {}

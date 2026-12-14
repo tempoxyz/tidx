@@ -2582,7 +2582,18 @@ async fn regression_hex_and_bytes() {
 async fn regression_binary_aliases() {
     let db = TestDb::empty().await;
     let h = "11".repeat(32);
+    let address = "11".repeat(20);
     for sql in [
+        format!("SELECT 1 WHERE abi_address(decode('{h}','hex'))='0x{address}'"),
+        format!("SELECT 1 WHERE substring(decode('{h}','hex') FROM 1 FOR 20)='0x{address}'"),
+        format!("SELECT 1 WHERE CASE decode('{h}','hex') WHEN '0x{h}' THEN true ELSE false END"),
+        format!("SELECT 1 WHERE position('0x{address}' IN decode('{h}','hex'))=1"),
+        format!("SELECT 1 WHERE '0x{h}' = ANY(ARRAY[decode('{h}','hex')]::bytea[])"),
+        format!("SELECT 1 WHERE decode('{h}','hex') = ANY(ARRAY['0x{h}']::bytea[])"),
+        format!(
+            "SELECT 1 WHERE position('0x{h}' IN '0x{h}'::text)=1 AND substring('0x{h}'::text FROM 1)='0x{h}'"
+        ),
+        format!("SELECT 1 WHERE CASE '0x{h}'::text WHEN '0x{h}' THEN true ELSE false END"),
         format!(
             "WITH q AS (SELECT decode('{h}','hex') AS owner) SELECT * FROM q WHERE (owner)=('0x{h}')"
         ),
