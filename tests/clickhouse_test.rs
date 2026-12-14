@@ -242,6 +242,21 @@ async fn exercise_view_cli(ch: &TestClickHouse, chain_id: u64) -> anyhow::Result
         if args[0] == "create" {
             let stdout = String::from_utf8_lossy(&output.stdout);
             anyhow::ensure!(stdout.contains("Backfilled 2 rows"), "{stdout}");
+            let repeat = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
+                .args(["views", "--url", &url])
+                .args(&args)
+                .output()
+                .await?;
+            anyhow::ensure!(
+                !repeat.status.success(),
+                "duplicate create should fail before backfill"
+            );
+            let listing = reqwest::get(format!("{url}/views?chainId={chain}"))
+                .await?
+                .error_for_status()?
+                .json::<serde_json::Value>()
+                .await?;
+            anyhow::ensure!(listing["views"][0]["name"] == "cli_blocks_mv", "{listing}");
             let view = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
                 .args(["views", "--url", &url, "get"])
                 .args(["--chain-id", &chain, "cli_blocks"])

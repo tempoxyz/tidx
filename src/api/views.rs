@@ -319,7 +319,7 @@ pub async fn create_view(
 
     // 2. Create target table (infer schema from SELECT ... LIMIT 0)
     let create_table = format!(
-        "CREATE TABLE IF NOT EXISTS {}.{} ENGINE = {} ORDER BY ({}) AS {} LIMIT 0",
+        "CREATE TABLE {}.{} ENGINE = {} ORDER BY ({}) AS {} LIMIT 0",
         database, table_name, req.engine, order_by, sql
     );
     clickhouse
@@ -329,7 +329,7 @@ pub async fn create_view(
 
     // 3. Create materialized view
     let create_mv = format!(
-        "CREATE MATERIALIZED VIEW IF NOT EXISTS {}.{} TO {}.{} AS {}",
+        "CREATE MATERIALIZED VIEW {}.{} TO {}.{} AS {}",
         database, mv_name, database, table_name, sql
     );
     clickhouse
