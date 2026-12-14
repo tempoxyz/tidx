@@ -2585,6 +2585,28 @@ async fn regression_binary_aliases() {
     let address = "11".repeat(20);
     for sql in [
         format!(
+            "SELECT 1 FROM (SELECT decode('{h}','hex') AS hash) a JOIN (SELECT 1 AS n) b ON hash='0x{h}' CROSS JOIN (SELECT 'text' AS hash) c"
+        ),
+        format!(
+            "SELECT 1 FROM (SELECT decode('{h}','hex') AS hash) a CROSS JOIN LATERAL (SELECT a.hash AS value) t WHERE t.value='0x{h}'"
+        ),
+        format!(
+            "SELECT 1 FROM (SELECT decode('{h}','hex') AS hash), (SELECT 1 AS n) WHERE hash='0x{h}'"
+        ),
+        format!(
+            "WITH q(owner) AS (SELECT decode('{h}','hex')) SELECT 1 FROM q WHERE owner='0x{h}'"
+        ),
+        format!("SELECT 1 FROM (SELECT decode('{h}','hex')) t(owner) WHERE owner='0x{h}'"),
+        format!(
+            "WITH q AS (SELECT decode('{h}','hex') AS hash) SELECT 1 FROM (WITH q AS (SELECT '0x{h}'::text AS hash) SELECT 1 FROM q WHERE hash='0x{h}') s"
+        ),
+        format!(
+            "SELECT 1 FROM (SELECT decode('{h}','hex') AS hash) a JOIN (SELECT decode('{h}','hex') AS hash) b USING(hash) WHERE hash='0x{h}'"
+        ),
+        format!(
+            "WITH q AS (SELECT a.* FROM (SELECT '0x{h}' AS hash) a CROSS JOIN (SELECT decode('{h}','hex') AS hash) b) SELECT 1 FROM q WHERE hash='0x{h}'"
+        ),
+        format!(
             "SELECT 1 FROM (SELECT decode('{h}','hex') AS hash) a WHERE hash='0x{h}' INTERSECT SELECT 1 FROM (SELECT decode('{h}','hex') AS hash) b WHERE hash='0x{h}'"
         ),
         format!(

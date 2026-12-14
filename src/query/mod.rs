@@ -122,16 +122,37 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
         }
         e
     }
-    type Scope = (Relations, Relations);
+    #[derive(Default)]
+    struct Inputs {
+        tables: Vec<(String, Arc<Columns>)>,
+        // ON sees only its own join group up to the current right input.
+        predicates: HashMap<*const Expr, std::ops::Range<usize>>,
+        active: Option<std::ops::Range<usize>>,
+    }
+    impl Inputs {
+        fn visible(&self) -> &[(String, Arc<Columns>)] {
+            self.active
+                .as_ref()
+                .map_or(&self.tables, |range| &self.tables[range.clone()])
+        }
+        fn get(&self, name: &str) -> Option<&Columns> {
+            self.visible()
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, cols)| cols.as_ref())
+        }
+    }
+    type Scope = (Relations, Inputs);
     fn binary(e: &Expr, sources: &[Scope]) -> bool {
         match inner(e) {
             Expr::Identifier(id) => {
                 let key = id.value.to_ascii_lowercase();
                 // An inner binding shadows an outer one, including text columns.
                 for (_, from) in sources.iter().rev() {
-                    let mut matches = from.values().filter_map(|cols| cols.get(&key));
+                    let mut matches = from.visible().iter().filter_map(|(_, cols)| cols.get(&key));
                     if let Some(is_binary) = matches.next() {
-                        return *is_binary && matches.next().is_none();
+                        // USING and NATURAL can expose a single merged column.
+                        return *is_binary && matches.all(|other| *other);
                     }
                 }
                 false
@@ -159,59 +180,110 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
             _ => false,
         }
     }
-    fn project(q: &Query, inherited: &Relations) -> Columns {
+    fn project(
+        q: &Query,
+        inherited: &Relations,
+        lateral: Option<&Inputs>,
+        alias: Option<&sqlparser::ast::TableAlias>,
+    ) -> Columns {
         let scope = resolve(q, inherited);
-        let sources = std::slice::from_ref(&scope);
+        let mut sources = Vec::new();
+        if let Some(outer) = lateral {
+            sources.push((
+                Relations::new(),
+                Inputs {
+                    tables: outer.visible().to_vec(),
+                    ..Default::default()
+                },
+            ));
+        }
+        sources.push(scope);
+        let current = sources.last().unwrap();
         let mut cols = Columns::new();
         let mut body = q.body.as_ref();
         while let SetExpr::SetOperation { left, .. } = body {
             body = left;
         }
         if let SetExpr::Query(first) = body {
-            return project(first, &scope.0);
+            return project(first, &current.0, lateral, alias);
         }
         if let SetExpr::Select(select) = body {
+            let mut position = 0;
+            let mut push = |cols: &mut Columns, name: Option<String>, ty| {
+                let renamed = alias
+                    .and_then(|a| a.columns.get(position))
+                    .map(|c| c.name.value.to_ascii_lowercase());
+                position += 1;
+                if let Some(key) = renamed.or(name) {
+                    cols.insert(key, ty);
+                }
+            };
             for item in &select.projection {
                 match item {
-                    SelectItem::ExprWithAlias { expr, alias } => {
-                        cols.insert(alias.value.to_ascii_lowercase(), binary(expr, sources));
-                    }
+                    SelectItem::ExprWithAlias { expr, alias } => push(
+                        &mut cols,
+                        Some(alias.value.to_ascii_lowercase()),
+                        binary(expr, &sources),
+                    ),
                     SelectItem::UnnamedExpr(e) => {
                         let id = match inner(e) {
                             Expr::Identifier(i) => Some(i),
                             Expr::CompoundIdentifier(ids) => ids.last(),
                             _ => None,
                         };
-                        if let Some(i) = id {
-                            cols.insert(i.value.to_ascii_lowercase(), binary(e, sources));
-                        }
+                        push(
+                            &mut cols,
+                            id.map(|i| i.value.to_ascii_lowercase()),
+                            binary(e, &sources),
+                        );
                     }
-                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
-                        for columns in scope.1.values() {
+                    SelectItem::Wildcard(_) => {
+                        for (_, columns) in current.1.visible() {
                             cols.extend(columns.as_ref().clone());
                         }
                     }
+                    SelectItem::QualifiedWildcard(
+                        sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name),
+                        _,
+                    ) => {
+                        if let Some(id) = name.0.last().and_then(|part| part.as_ident())
+                            && let Some(columns) = current.1.get(&id.value.to_ascii_lowercase())
+                        {
+                            cols.extend(columns.clone());
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
         cols
     }
-    fn resolve(q: &Query, inherited: &Relations) -> (Relations, Relations) {
+    fn resolve(q: &Query, inherited: &Relations) -> Scope {
         let mut names = inherited.clone();
         if let Some(with) = &q.with {
             for cte in &with.cte_tables {
                 let key = cte.alias.name.value.to_ascii_lowercase();
-                let cols = names
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or_else(|| Arc::new(project(&cte.query, &names)));
-                names.insert(key, cols);
+                let cols = project(&cte.query, &names, None, Some(&cte.alias));
+                names.insert(key, Arc::new(cols));
             }
         }
-        fn bind(group: &sqlparser::ast::TableWithJoins, names: &Relations, from: &mut Relations) {
-            for table in
-                std::iter::once(&group.relation).chain(group.joins.iter().map(|j| &j.relation))
-            {
+        let from = q
+            .body
+            .as_select()
+            .map(|s| inputs(s, &names))
+            .unwrap_or_default();
+        (names, from)
+    }
+    fn inputs(select: &Select, names: &Relations) -> Inputs {
+        fn bind(group: &sqlparser::ast::TableWithJoins, names: &Relations, from: &mut Inputs) {
+            use sqlparser::ast::{JoinConstraint, JoinOperator::*};
+            let start = from.tables.len();
+            for (table, join) in std::iter::once((&group.relation, None)).chain(
+                group
+                    .joins
+                    .iter()
+                    .map(|j| (&j.relation, Some(&j.join_operator))),
+            ) {
                 match table {
                     TableFactor::Table { name, alias, .. } => {
                         let Some(id) = name.0.last().and_then(|v| v.as_ident()) else {
@@ -222,54 +294,68 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
                             .get(&key)
                             .cloned()
                             .unwrap_or_else(|| Arc::new(tiered_split::binary_columns(&key)));
-                        from.insert(
+                        from.tables.push((
                             alias
                                 .as_ref()
                                 .map_or(key, |a| a.name.value.to_ascii_lowercase()),
                             cols,
-                        );
+                        ));
                     }
                     TableFactor::Derived {
-                        subquery, alias, ..
+                        subquery,
+                        alias,
+                        lateral,
+                        ..
                     } => {
-                        from.insert(
+                        let cols =
+                            project(subquery, names, lateral.then_some(&*from), alias.as_ref());
+                        from.tables.push((
                             alias
                                 .as_ref()
                                 .map_or_else(String::new, |a| a.name.value.to_ascii_lowercase()),
-                            Arc::new(project(subquery, names)),
-                        );
+                            Arc::new(cols),
+                        ));
                     }
                     TableFactor::NestedJoin {
                         table_with_joins,
                         alias,
                     } => {
                         if let Some(alias) = alias {
-                            let mut inputs = Relations::new();
-                            bind(table_with_joins, names, &mut inputs);
+                            let mut nested = Inputs::default();
+                            bind(table_with_joins, names, &mut nested);
                             let mut cols = Columns::new();
-                            for input in inputs.values() {
+                            for (_, input) in nested.visible() {
                                 for (key, value) in input.iter() {
                                     cols.entry(key.clone())
                                         .and_modify(|v| *v &= *value)
                                         .or_insert(*value);
                                 }
                             }
-                            from.insert(alias.name.value.to_ascii_lowercase(), Arc::new(cols));
+                            from.tables
+                                .push((alias.name.value.to_ascii_lowercase(), Arc::new(cols)));
                         } else {
                             bind(table_with_joins, names, from);
                         }
                     }
                     _ => {}
                 }
+                if let Some(
+                    Join(c) | Inner(c) | Left(c) | LeftOuter(c) | Right(c) | RightOuter(c)
+                    | FullOuter(c) | CrossJoin(c) | Semi(c) | LeftSemi(c) | RightSemi(c) | Anti(c)
+                    | LeftAnti(c) | RightAnti(c),
+                ) = join
+                    && let JoinConstraint::On(expr) = c
+                {
+                    from.predicates
+                        .insert(std::ptr::from_ref(expr), start..from.tables.len());
+                }
             }
         }
-        let mut from = Relations::new();
-        if let SetExpr::Select(select) = q.body.as_ref() {
-            for group in &select.from {
-                bind(group, &names, &mut from);
-            }
+        let mut from = Inputs::default();
+        for group in &select.from {
+            bind(group, names, &mut from);
         }
-        (names, from)
+        from
     }
     struct Compare {
         scopes: Vec<Scope>,
@@ -286,7 +372,18 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
             self.scopes.pop();
             ControlFlow::Continue(())
         }
+        fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            let scope = &mut self.scopes.last_mut().unwrap().1;
+            if scope.active.is_some() && scope.predicates.contains_key(&std::ptr::from_ref(expr)) {
+                scope.active = None;
+            }
+            ControlFlow::Continue(())
+        }
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            let scope = &mut self.scopes.last_mut().unwrap().1;
+            if let Some(range) = scope.predicates.get(&std::ptr::from_ref(expr)) {
+                scope.active = Some(range.clone());
+            }
             let from = &self.scopes;
             let mut mark = |e: &Expr| {
                 if let Expr::Value(value) = inner(e)
@@ -410,7 +507,7 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
         events.insert(sig.name.to_ascii_lowercase(), Arc::new(cols));
     }
     let mut visitor = Compare {
-        scopes: vec![(events, Relations::new())],
+        scopes: vec![(events, Inputs::default())],
         starts: Vec::new(),
     };
     let _ = statements.visit(&mut visitor);
