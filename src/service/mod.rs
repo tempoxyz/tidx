@@ -1337,6 +1337,7 @@ async fn run_pg_query(
         let mut rows = Vec::new();
         let mut result_bytes = 0usize;
         let mut result_cells = 0usize;
+        let mut json_budget = JSON_NODE_LIMIT;
         let mut wire_bytes = 0usize;
 
         while let Some(row) = stream.try_next().await? {
@@ -1356,7 +1357,7 @@ async fn run_pg_query(
             // holds no spare capacity for the rest of the request.
             let mut row_values = Vec::with_capacity(columns.len());
             for i in 0..columns.len() {
-                row_values.push(try_format_column_json(&row, i)?);
+                row_values.push(try_format_column_json(&row, i, &mut json_budget)?);
             }
             result_bytes = result_bytes.saturating_add(row_result_bytes(&row_values));
             if result_bytes > MAX_QUERY_RESULT_BYTES {
@@ -1491,18 +1492,91 @@ fn append_limit_if_missing(sql: &str, limit: i64) -> String {
 }
 
 pub fn format_column_json(row: &tokio_postgres::Row, idx: usize) -> serde_json::Value {
-    try_format_column_json(row, idx).unwrap_or(serde_json::Value::Null)
+    try_format_column_json(row, idx, &mut { JSON_NODE_LIMIT }).unwrap_or(serde_json::Value::Null)
+}
+
+// The wire budget alone does not bound the heap size of tiny nested values.
+// Charge containers and separators before allocating the result tree.
+const JSON_NODE_LIMIT: usize = 100_000;
+fn decode_pg_json(raw: &str, budget: &mut usize) -> Result<serde_json::Value> {
+    use serde_json::{Value, value::RawValue};
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    for byte in raw.bytes() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match byte {
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b'[' | b'{' | b',' | b':' => {
+                *budget = budget.checked_sub(1).ok_or_else(result_too_large)?;
+                if matches!(byte, b'[' | b'{') {
+                    depth += 1;
+                    anyhow::ensure!(depth <= 48, "JSON nesting exceeds 48 levels");
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    // Decode objects as maps, not Value's special raw-value representation.
+    // Keep numeric text when a JSON number cannot round-trip without loss.
+    fn value(s: &str) -> Result<Value> {
+        Ok(match s.as_bytes().first() {
+            Some(b'{') => {
+                let entries: std::collections::BTreeMap<String, &RawValue> =
+                    serde_json::from_str(s)?;
+                let mut out = serde_json::Map::new();
+                for (k, v) in entries {
+                    out.insert(k, value(v.get())?);
+                }
+                Value::Object(out)
+            }
+            Some(b'[') => {
+                let entries: Vec<&RawValue> = serde_json::from_str(s)?;
+                Value::Array(
+                    entries
+                        .into_iter()
+                        .map(|v| value(v.get()))
+                        .collect::<Result<_>>()?,
+                )
+            }
+            Some(b'-' | b'0'..=b'9') => match serde_json::from_str::<serde_json::Number>(s) {
+                Ok(n)
+                    if n.to_string() == s
+                        && n.as_f64()
+                            .is_some_and(|v| v.abs() <= 9_007_199_254_740_991.0) =>
+                {
+                    Value::Number(n)
+                }
+                _ => Value::String(s.to_owned()),
+            },
+            _ => serde_json::from_str(s)?,
+        })
+    }
+    value(raw.trim())
 }
 
 /// Cells decode as `Option<T>` so NULLs don't allocate a `WasNull` error.
 /// Dispatching on the built-in [`Type`] rather than the type name is
 /// equivalent: none of these decoders accept a custom type that merely shares
 /// a built-in's name, so such columns were already NULL.
-fn try_format_column_json(row: &tokio_postgres::Row, idx: usize) -> Result<serde_json::Value> {
+fn try_format_column_json(
+    row: &tokio_postgres::Row,
+    idx: usize,
+    json_budget: &mut usize,
+) -> Result<serde_json::Value> {
     let value = match *row.columns()[idx].type_() {
-        Type::JSON | Type::JSONB => row
-            .try_get::<_, Option<serde_json::Value>>(idx)?
-            .unwrap_or_default(),
+        Type::JSON | Type::JSONB => match row
+            .try_get::<_, Option<postgres_types::Json<&serde_json::value::RawValue>>>(idx)?
+        {
+            None => serde_json::Value::Null,
+            Some(raw) => decode_pg_json(raw.0.get(), json_budget)?,
+        },
         Type::INT2 => row
             .try_get::<_, Option<i16>>(idx)
             .ok()
@@ -2267,6 +2341,17 @@ LIMIT 50000"
     fn test_append_limit_preserves_existing_limit() {
         let sql = "SELECT * FROM blocks LIMIT 10";
         assert_eq!(append_limit_if_missing(sql, 100), sql);
+    }
+
+    #[test]
+    fn postgres_json_preserves_keys_and_numbers_and_bounds_nodes() {
+        let mut budget = 32;
+        let parsed=decode_pg_json(r#"{"$serde_json::private::RawValue":"42","n":123456789012345678901234567890,"huge":1e500,"array":[1,null]}"#,&mut budget).unwrap();
+        assert_eq!(parsed["$serde_json::private::RawValue"], "42");
+        assert_eq!(parsed["n"], "123456789012345678901234567890");
+        assert_eq!(parsed["huge"], "1e500");
+        assert_eq!(parsed["array"][0], 1);
+        assert!(decode_pg_json("[0,0,0]", &mut 2).is_err());
     }
 
     #[test]

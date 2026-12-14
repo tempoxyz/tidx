@@ -441,6 +441,9 @@ on the required relations and USAGE on their schemas. Do not grant CREATE
 on those schemas. Public PostgreSQL queries use read-only transactions;
 explicit core table references may use the `public` schema only.
 
+PostgreSQL JSON cells preserve wide or non-round-tripping numbers as strings.
+Nested JSON is limited to 48 levels and 100,000 structural entries per response.
+
 Finite PostgreSQL `NUMERIC` values and ClickHouse 128-bit and 256-bit integer
 columns are returned as exact decimal strings. This also applies to the hot and
 cold halves of a tiered query. SQL NULL is returned as JSON `null`.
