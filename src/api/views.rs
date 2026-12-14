@@ -174,44 +174,52 @@ pub async fn list_views(
 
     let database = format!("analytics_{}", params.chain_id);
 
-    // One bounded read regardless of the number of views. Never interpolate
+    // Page large catalogs under the same request deadline. Never interpolate
     // catalog identifiers back into a second statement.
-    let sql = format!(
-        "SELECT t.name, t.engine, c.name, c.type FROM system.tables AS t
+    const PAGE: usize = 2048;
+    let mut views: Vec<ViewInfo> = Vec::new();
+    let mut offset = 0;
+    loop {
+        let sql = format!(
+            "SELECT t.name, t.engine, c.name, c.type FROM system.tables AS t
          LEFT JOIN system.columns AS c ON c.database=t.database AND c.table=t.name
          WHERE t.database='{database}' AND t.engine IN ('View','MaterializedView')
-         ORDER BY t.name, c.position"
-    );
-    let result = clickhouse
-        .query_with_timeout(&sql, &[], 10_000)
-        .await
-        .map_err(|e| ApiError::QueryError(e.to_string()))?;
-    let mut views: Vec<ViewInfo> = Vec::new();
-    for row in &result.rows {
-        let [name, engine, column, ty] = row.as_slice() else {
-            return Err(ApiError::QueryError("Unexpected catalog row".into()));
-        };
-        let name = name.as_str().unwrap_or_default();
-        if views.last().is_none_or(|view| view.name != name) {
-            views.push(ViewInfo {
-                name: name.to_owned(),
-                engine: engine.as_str().unwrap_or_default().to_owned(),
-                database: database.clone(),
-                columns: vec![],
-            });
-        }
-        if let Some(column) = column.as_str().filter(|c| !c.is_empty()) {
-            views
-                .last_mut()
-                .expect("view just inserted")
-                .columns
-                .push(ColumnInfo {
-                    name: column.to_owned(),
-                    col_type: ty.as_str().unwrap_or_default().to_owned(),
+         ORDER BY t.name, c.position LIMIT {PAGE} OFFSET {offset}"
+        );
+        let result = clickhouse
+            .query_with_timeout(&sql, &[], 10_000)
+            .await
+            .map_err(|e| ApiError::QueryError(e.to_string()))?;
+        for row in &result.rows {
+            let [name, engine, column, ty] = row.as_slice() else {
+                return Err(ApiError::QueryError("Unexpected catalog row".into()));
+            };
+            let name = name.as_str().unwrap_or_default();
+            if views.last().is_none_or(|view| view.name != name) {
+                views.push(ViewInfo {
+                    name: name.to_owned(),
+                    engine: engine.as_str().unwrap_or_default().to_owned(),
+                    database: database.clone(),
+                    columns: vec![],
                 });
+            }
+            if let Some(column) = column.as_str().filter(|c| !c.is_empty()) {
+                views
+                    .last_mut()
+                    .expect("view just inserted")
+                    .columns
+                    .push(ColumnInfo {
+                        name: column.to_owned(),
+                        col_type: ty.as_str().unwrap_or_default().to_owned(),
+                    });
+            }
         }
-    }
 
+        if result.rows.len() < PAGE {
+            break;
+        }
+        offset += PAGE;
+    }
     Ok(Json(ListViewsResponse { ok: true, views }))
 }
 

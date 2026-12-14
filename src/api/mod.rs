@@ -167,11 +167,17 @@ pub fn parse_cidrs(cidrs: &[String]) -> AnyhowResult<Vec<(IpAddr, u8)>> {
                 }
                 _ => Ok((ip, prefix)),
             }?;
-            let aligned = match network {
-                IpAddr::V4(v4) => u32::from(v4).trailing_zeros() >= 32 - u32::from(bits),
-                IpAddr::V6(v6) => u128::from(v6).trailing_zeros() >= 128 - u32::from(bits),
+            // Legacy configs may specify a host address inside the range.
+            // Clear host bits exactly as the old membership test did.
+            let network = match network {
+                IpAddr::V4(v) => IpAddr::V4(
+                    (u32::from(v) & u32::MAX.checked_shl(32 - u32::from(bits)).unwrap_or(0)).into(),
+                ),
+                IpAddr::V6(v) => IpAddr::V6(
+                    (u128::from(v) & u128::MAX.checked_shl(128 - u32::from(bits)).unwrap_or(0))
+                        .into(),
+                ),
             };
-            anyhow::ensure!(aligned, "Invalid CIDR '{cidr}': network has host bits set");
             Ok((network, bits))
         })
         .collect()
@@ -1157,13 +1163,16 @@ mod tests {
     fn test_default_trust_and_mapped_peers() {
         let parsed = parse_cidrs(&HttpConfig::default().trusted_cidrs).unwrap();
         assert_eq!(parsed, [] as [(IpAddr, u8); 0]);
-        for bad in [
-            "::ffff:127.0.0.1/32",
-            "::ffff:192.0.2.1/120",
-            "10.1.2.3/8",
-            "::1/64",
+        assert!(parse_cidrs(&["::ffff:127.0.0.1/32".into()]).is_err());
+        for (cidr, network) in [
+            ("::ffff:192.0.2.1/120", "192.0.2.0"),
+            ("10.1.2.3/8", "10.0.0.0"),
+            ("::1/64", "::"),
         ] {
-            assert!(parse_cidrs(&[bad.into()]).is_err());
+            assert_eq!(
+                parse_cidrs(&[cidr.into()]).unwrap()[0].0,
+                network.parse::<IpAddr>().unwrap()
+            );
         }
         let (net, bits) = parse_cidrs(&["::ffff:192.0.2.0/120".into()]).unwrap()[0];
         assert!(ip_in_cidr(&"::ffff:192.0.2.1".parse().unwrap(), &net, bits));

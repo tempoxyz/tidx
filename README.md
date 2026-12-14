@@ -499,7 +499,7 @@ Manage ClickHouse materialized views for pre-computed analytics. Views are store
 
 **Note:** No networks are trusted by default, including loopback. To allow local
 administration, explicitly configure `trusted_cidrs = ["127.0.0.1/32", "::1/128"]`.
-Use network addresses with host bits clear. IPv4-mapped addresses match IPv4
+Host bits are normalized to the network address. IPv4-mapped addresses match IPv4
 networks. Repeating a create for an existing table fails without backfilling it.
 
 POST and DELETE require connection from a trusted IP (configured via `trusted_cidrs`). When the connection comes from a trusted proxy, the client is resolved from `X-Forwarded-For` by skipping trusted hops from the right; add every proxy hop to `trusted_cidrs`.

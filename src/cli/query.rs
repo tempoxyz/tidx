@@ -241,12 +241,13 @@ async fn run_via_http(base_url: &str, args: &Args) -> Result<()> {
     let mut resp = req.send().await?;
     let status = resp.status();
     // Bound decoded bytes (including compressed, chunked and error responses).
-    const MAX_RESPONSE: usize = 16 * 1024 * 1024;
+    // Tiered responses can contain two 10 MiB arms plus metadata.
+    const MAX_RESPONSE: usize = 32 * 1024 * 1024;
     let mut bytes = Vec::new();
     while let Some(chunk) = resp.chunk().await? {
         anyhow::ensure!(
             chunk.len() <= MAX_RESPONSE - bytes.len(),
-            "Remote response exceeds 16 MiB"
+            "Remote response exceeds 32 MiB"
         );
         bytes.extend_from_slice(&chunk);
     }
