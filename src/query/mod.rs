@@ -45,7 +45,104 @@ static HEX_LITERAL_RE: LazyLock<Regex> =
 /// Convert '0x...' hex literals to '\x...' for PostgreSQL bytea comparison.
 /// Only replaces hex values of 40+ chars (addresses, topics, hashes), not short '0x' prefixes.
 pub fn convert_hex_literals_postgres(sql: &str) -> String {
-    HEX_LITERAL_RE.replace_all(sql, r"'\x$1'").into_owned()
+    convert_hex_for_events(sql, &[])
+}
+
+pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
+    use sqlparser::ast::{BinaryOperator, Value, visit_expressions};
+    if !HEX_LITERAL_RE.is_match(sql) {
+        return sql.into();
+    }
+    let Ok(statements) = Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, sql) else {
+        return sql.into();
+    };
+    let mut params = HashMap::new();
+    for sig in signatures
+        .iter()
+        .filter_map(|s| EventSignature::parse(s).ok())
+    {
+        for (i, param) in sig.params.into_iter().enumerate() {
+            let binary = matches!(param.ty, AbiType::Address | AbiType::Bytes(_))
+                || (param.indexed && param.ty == AbiType::String);
+            let key = param
+                .name
+                .unwrap_or_else(|| format!("arg{i}"))
+                .to_ascii_lowercase();
+            params
+                .entry(key)
+                .and_modify(|v| *v &= binary)
+                .or_insert(binary);
+        }
+    }
+    let binary = |expr: &Expr| {
+        let id = match expr {
+            Expr::Identifier(id) => id,
+            Expr::CompoundIdentifier(ids) => &ids[ids.len() - 1],
+            _ => return false,
+        };
+        let key = id.value.to_ascii_lowercase();
+        params
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| tiered_split::byte_column(&key))
+    };
+    let mut starts = Vec::new();
+    let mut mark = |expr: &Expr| {
+        if let Expr::Value(value) = expr
+            && let Value::SingleQuotedString(s) = &value.value
+            && let Some(hex) = s.strip_prefix("0x")
+            && hex.len() >= 40
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            starts.push(value.span.start);
+        }
+    };
+    let _ = visit_expressions(&statements, |expr| {
+        match expr {
+            Expr::BinaryOp {
+                left,
+                op:
+                    BinaryOperator::Eq
+                    | BinaryOperator::NotEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq
+                    | BinaryOperator::Lt
+                    | BinaryOperator::LtEq,
+                right,
+            } => {
+                if binary(left) {
+                    mark(right);
+                }
+                if binary(right) {
+                    mark(left);
+                }
+            }
+            Expr::InList { expr, list, .. } if binary(expr) => list.iter().for_each(&mut mark),
+            Expr::Between {
+                expr, low, high, ..
+            } if binary(expr) => {
+                mark(low);
+                mark(high);
+            }
+            Expr::Cast {
+                expr,
+                data_type: sqlparser::ast::DataType::Bytea,
+                ..
+            } => mark(expr),
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let mut bytes = sql.as_bytes().to_vec();
+    for start in byte_indices_for_locations(sql, &starts)
+        .into_iter()
+        .flatten()
+    {
+        if bytes.get(start..start + 3) == Some(b"'0x") {
+            bytes[start + 1] = b'\\';
+        }
+    }
+    String::from_utf8(bytes).expect("only ASCII bytes changed")
 }
 
 /// Whether `sql` contains a 40+ digit '0x…' literal with uppercase hex.

@@ -2561,3 +2561,19 @@ async fn test_query_indexed_signed_int_decodes_as_signed() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn regression_hex_and_bytes() {
+    let db = TestDb::empty().await;
+    let address = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let sql = format!(
+        "SELECT '{address}' AS literal, '{address}'::bytea AS binary_value, '{address}'::text = '{address}' AS identical"
+    );
+    let result = execute_query_postgres(&db.pool, &sql, &[], &default_options())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::json!(result.rows),
+        serde_json::json!([[address, address, true]])
+    );
+}
