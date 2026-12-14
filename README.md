@@ -294,6 +294,8 @@ These optional settings tune the API per process. They default to tidx's previou
 |---|---|---|
 | `http.max_concurrent_queries` | 32 | API statements that may run at once in one process |
 | `http.max_live_connections` | 20 | Live query streams one process accepts |
+| `http.max_live_connections_per_client` | 0 | Optional limit per IPv4 or IPv6 /64; disabled by default. Configure proxy hops before enabling behind shared ingress. |
+| `http.live_proxy_ips` | [] | Exact proxy IPs trusted to append X-Forwarded-For, resolved right to left for stream accounting only. This grants no admin access. |
 | `chains.postgres.api_pool_size` | 16 | Connections in the API's own pool (`api_url` and `serve`) |
 | `chains.postgres.api_pool_wait_ms` | none | `serve` only: fail a request that waits this long for a connection |
 | `chains.clickhouse.api_user` / `api_password_env` | `user` / `password_env` | `serve`, and the tiered-storage user mapping `up` creates for the `postgres.api_url` role (so `up` needs the env var too, and must restart after the password rotates; the user must exist on the `fdw_url` host): ClickHouse user for queries. Use `readonly = 2` or SELECT-only grants: tidx sets query settings on every request, which `readonly = 1` refuses |

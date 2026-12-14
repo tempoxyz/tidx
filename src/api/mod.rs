@@ -56,8 +56,10 @@ const MAX_CONCURRENT_API_QUERIES: usize = 32;
 const MAX_LIVE_CONNECTIONS: usize = 20;
 
 /// Per-process API limits, from `[http]`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ApiLimits {
+    pub max_live_connections_per_client: usize,
+    pub live_proxy_ips: Vec<IpAddr>,
     /// API statements that may run at once.
     pub max_concurrent_queries: usize,
     /// Live query streams accepted at once.
@@ -72,6 +74,8 @@ impl Default for ApiLimits {
     fn default() -> Self {
         Self {
             max_concurrent_queries: MAX_CONCURRENT_API_QUERIES,
+            max_live_connections_per_client: 0,
+            live_proxy_ips: Vec::new(),
             max_live_connections: MAX_LIVE_CONNECTIONS,
             live_idle_timeout: Duration::from_secs(300),
             live_max_duration: Duration::from_secs(3600),
@@ -83,6 +87,8 @@ impl From<&HttpConfig> for ApiLimits {
     fn from(http: &HttpConfig) -> Self {
         Self {
             max_concurrent_queries: http.max_concurrent_queries.max(1),
+            max_live_connections_per_client: http.max_live_connections_per_client,
+            live_proxy_ips: http.live_proxy_ips.clone(),
             max_live_connections: http.max_live_connections.max(1),
             live_idle_timeout: Duration::from_secs(http.live_idle_timeout_secs.max(1)),
             live_max_duration: Duration::from_secs(http.live_max_duration_secs.max(1)),
@@ -232,7 +238,11 @@ pub fn router_with_options(
         live_max_duration: Duration::from_secs(http_config.live_max_duration_secs.max(1)),
     };
 
-    Ok(build_router(state, ApiMode::Full))
+    Ok(build_router(
+        state,
+        ApiMode::Full,
+        ApiLimits::from(http_config),
+    ))
 }
 
 /// Which routes a process serves.
@@ -293,10 +303,10 @@ pub fn router_shared_with_mode(
         live_max_duration: limits.live_max_duration,
     };
 
-    build_router(state, mode)
+    build_router(state, mode, limits)
 }
 
-fn build_router(state: AppState, mode: ApiMode) -> Router<()> {
+fn build_router(state: AppState, mode: ApiMode, limits: ApiLimits) -> Router<()> {
     let cors = CorsLayer::new()
         .allow_methods([Method::GET, Method::OPTIONS])
         .allow_headers([
@@ -317,9 +327,21 @@ fn build_router(state: AppState, mode: ApiMode) -> Router<()> {
     if mode != ApiMode::Sync {
         router = router.route(
             "/query",
-            get(handle_query).layer(GlobalConcurrencyLimitLayer::with_semaphore(
-                state.query_permits.clone(),
-            )),
+            get(handle_query)
+                .layer::<_, Infallible>(axum::Extension(LiveClients {
+                    limit: limits
+                        .max_live_connections_per_client
+                        .min(state.max_live_connections),
+                    proxies: limits
+                        .live_proxy_ips
+                        .into_iter()
+                        .map(|ip| ip.to_canonical())
+                        .collect(),
+                    ..Default::default()
+                }))
+                .layer(GlobalConcurrencyLimitLayer::with_semaphore(
+                    state.query_permits.clone(),
+                )),
         );
     }
 
@@ -529,7 +551,57 @@ struct QueryResponse {
     ok: bool,
 }
 
+#[derive(Clone, Default)]
+struct LiveClients {
+    slots: Arc<std::sync::Mutex<HashMap<IpAddr, std::sync::Weak<Semaphore>>>>,
+    limit: usize,
+    proxies: Vec<IpAddr>,
+}
+
+impl LiveClients {
+    fn client(&self, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+        let mut ip = peer.to_canonical();
+        // Walk from the known peer, stopping at the first untrusted hop.
+        for value in headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            let Ok(value) = value.to_str() else { return ip };
+            for hop in value.rsplit(',') {
+                if !self.proxies.contains(&ip) {
+                    return ip;
+                }
+                let Ok(next) = hop.trim().parse::<IpAddr>() else {
+                    return ip;
+                };
+                ip = next.to_canonical();
+            }
+        }
+        ip
+    }
+    fn acquire(&self, peer: IpAddr, capacity: usize) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let mut clients = self.slots.lock().ok()?;
+        clients.retain(|_, slots| slots.strong_count() > 0);
+        let key = match peer.to_canonical() {
+            IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & (u128::MAX << 64)).into()),
+            v4 @ IpAddr::V4(_) => v4,
+        };
+        let entry = clients.entry(key).or_default();
+        let slots = entry.upgrade().unwrap_or_else(|| {
+            let slots = Arc::new(Semaphore::new(capacity.min(Semaphore::MAX_PERMITS)));
+            *entry = Arc::downgrade(&slots);
+            slots
+        });
+        slots.try_acquire_owned().ok()
+    }
+}
+
 async fn handle_query(
+    axum::Extension(clients): axum::Extension<LiveClients>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     State(state): State<AppState>,
     headers: HeaderMap,
     uri: axum::http::Uri,
@@ -542,7 +614,26 @@ async fn handle_query(
     let request_id = QueryTag::new("query", None, header(QueryTag::REQUEST_ID_HEADER_NAME))
         .request_id()
         .to_owned();
-    let mut response = Box::pin(route_query(state, uri, params, caller, request_id.clone())).await;
+    let live_slot = if params.live && clients.limit > 0 {
+        let ip = peer
+            .map(|axum::Extension(addr)| clients.client(addr.0.ip(), &headers))
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        let Some(slot) = clients.acquire(ip, clients.limit) else {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        };
+        Some(slot)
+    } else {
+        None
+    };
+    let mut response = Box::pin(route_query(
+        state,
+        uri,
+        params,
+        caller,
+        request_id.clone(),
+        live_slot,
+    ))
+    .await;
     if let Ok(value) = HeaderValue::from_str(&request_id) {
         response.headers_mut().insert(
             HeaderName::from_static(crate::query::tag::REQUEST_ID_HEADER),
@@ -558,6 +649,7 @@ async fn route_query(
     params: QueryParams,
     caller: Option<String>,
     request_id: String,
+    live_slot: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Response {
     let signatures = extract_signatures(uri.query());
 
@@ -585,7 +677,7 @@ async fn route_query(
             .into_response();
         }
         let tag = QueryTag::new("query.live", caller.as_deref(), Some(&request_id));
-        handle_query_live(state, params, signatures, tag)
+        handle_query_live(state, params, signatures, tag, live_slot)
             .await
             .into_response()
     } else {
@@ -703,6 +795,7 @@ async fn handle_query_live(
     params: QueryParams,
     signatures: Vec<String>,
     tag: QueryTag,
+    live_slot: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Sse<KeepAliveStream<SseStream>> {
     let mut rx = state.broadcaster.subscribe();
     if state.broadcaster.receiver_count() > state.max_live_connections {
@@ -738,6 +831,7 @@ async fn handle_query_live(
     let max_duration = state.live_max_duration;
 
     let stream = async_stream::stream! {
+        let _slot = live_slot;
         // The chain's announced head, read before the initial query: that
         // query sees every block up to it, and each block announced after it
         // is queried on its own. Read after the query instead, a block that
@@ -1136,6 +1230,40 @@ mod tests {
     }
 
     #[test]
+    fn live_proxy_trust_is_separate() {
+        let mut clients = LiveClients::default();
+        let peer = "192.0.2.1".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            "198.51.100.9, 192.0.2.2".parse().unwrap(),
+        );
+        assert_eq!(clients.client(peer, &headers), peer);
+        clients.proxies.push(peer);
+        assert_eq!(
+            clients.client("::ffff:192.0.2.1".parse().unwrap(), &headers),
+            "192.0.2.2".parse::<IpAddr>().unwrap()
+        );
+        let _slot = clients.acquire("2001:db8::1".parse().unwrap(), 1).unwrap();
+        assert!(clients.acquire("2001:db8::2".parse().unwrap(), 1).is_none());
+    }
+
+    #[test]
+    fn live_clients_release_on_disconnect() {
+        let clients = LiveClients::default();
+        let ip = "192.0.2.3".parse().unwrap();
+        let slot = clients.acquire(ip, 1).unwrap();
+        assert!(
+            clients
+                .acquire("::ffff:192.0.2.3".parse().unwrap(), 4)
+                .is_none()
+        );
+        assert!(clients.acquire("192.0.2.4".parse().unwrap(), 4).is_some());
+        drop(slot);
+        assert!(clients.acquire(ip, 1).is_some());
+    }
+
+    #[test]
     fn test_ip_in_cidr_v4() {
         let network: IpAddr = "100.64.0.0".parse().unwrap();
 
@@ -1217,6 +1345,7 @@ mod tests {
             params,
             vec![],
             QueryTag::new("query.live", None, None),
+            None,
         )
         .await
         .into_response()
@@ -1280,6 +1409,7 @@ mod tests {
             },
             vec![],
             QueryTag::new("query.live", None, None),
+            None,
         )
         .await;
         let response = sse.into_response();
