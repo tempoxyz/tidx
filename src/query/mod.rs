@@ -1036,6 +1036,26 @@ fn normalize_set_output_references(expr: &mut Expr, references: &SetOutputRefere
 /// arm. Non-matching queries are returned unchanged. Fails when the rewrite
 /// cannot be rendered back to the same query.
 pub fn hoist_set_operation_order_by_clickhouse(sql: &str) -> anyhow::Result<String> {
+    let Ok(mut statements) = Parser::parse_sql(&ClickHouseDialect {}, sql) else {
+        return Ok(sql.to_string());
+    };
+    let [statement] = statements.as_mut_slice() else {
+        return Ok(sql.to_string());
+    };
+    hoist_validated(sql, statement, &[])
+}
+
+pub(crate) fn prepare_clickhouse_order(sql: &str) -> anyhow::Result<String> {
+    let mut ends = Vec::new();
+    let mut statement = validator::validated_clickhouse(sql, &mut ends)?;
+    hoist_validated(sql, &mut statement, &ends)
+}
+
+fn hoist_validated(
+    sql: &str,
+    statement: &mut Statement,
+    ends: &[sqlparser::tokenizer::Location],
+) -> anyhow::Result<String> {
     // A fully parenthesized set expression parses as nested `SetExpr::Query`
     // layers; unwrap them to find the set operation. Inner clauses (its own
     // ORDER BY/LIMIT) stay inside the derived table.
@@ -1047,15 +1067,16 @@ pub fn hoist_set_operation_order_by_clickhouse(sql: &str) -> anyhow::Result<Stri
         }
     }
 
-    let Ok(mut statements) = Parser::parse_sql(&ClickHouseDialect {}, sql) else {
-        return Ok(sql.to_string());
-    };
-    let [Statement::Query(query)] = statements.as_mut_slice() else {
-        return Ok(sql.to_string());
+    let changed = !ends.is_empty() && apply_null_defaults(statement);
+    let Statement::Query(query) = statement else {
+        return Ok(sql.to_owned());
     };
     if !is_set_operation(query.body.as_ref())
         || (query.order_by.is_none() && query.limit_clause.is_none() && query.fetch.is_none())
     {
+        if changed {
+            return insert_null_defaults(sql, ends, statement);
+        }
         return Ok(sql.to_string());
     }
     let output_references = SetOutputReferences::from_set(query.body.as_ref());
@@ -1101,9 +1122,9 @@ pub fn hoist_set_operation_order_by_clickhouse(sql: &str) -> anyhow::Result<Stri
     // literal's boundaries. Send the rewrite only if it parses back to the
     // same tree. The original form cannot be sent instead: ClickHouse would
     // reject it or apply the trailing clauses to the last arm only.
-    let hoisted = statements[0].to_string();
+    let hoisted = statement.to_string();
     match validator::parse_single_statement(&ClickHouseDialect {}, &hoisted) {
-        Ok(reparsed) if reparsed == statements[0] => Ok(hoisted),
+        Ok(reparsed) if reparsed == *statement => Ok(hoisted),
         _ => Err(anyhow::anyhow!(
             "This set operation with ORDER BY, LIMIT or OFFSET cannot be run on ClickHouse;              remove backslash escapes from its string literals"
         )),
@@ -1112,15 +1133,7 @@ pub fn hoist_set_operation_order_by_clickhouse(sql: &str) -> anyhow::Result<Stri
 
 /// ClickHouse sorts NULL last even on descending keys. Match PostgreSQL
 /// without changing explicit NULLS LAST or touching quoted text.
-pub(crate) fn postgres_null_order(sql: &str) -> anyhow::Result<String> {
-    if !sql
-        .as_bytes()
-        .windows(4)
-        .any(|w| w.eq_ignore_ascii_case(b"desc"))
-    {
-        return Ok(sql.to_owned());
-    }
-    use sqlparser::tokenizer::{Token, Tokenizer};
+fn apply_null_defaults(statement: &mut Statement) -> bool {
     struct Defaults(bool);
     impl VisitorMut for Defaults {
         type Break = ();
@@ -1138,6 +1151,31 @@ pub(crate) fn postgres_null_order(sql: &str) -> anyhow::Result<String> {
             ControlFlow::Continue(())
         }
         fn pre_visit_query(&mut self, query: &mut sqlparser::ast::Query) -> ControlFlow<()> {
+            fn named_windows(body: &mut SetExpr, changed: &mut bool) {
+                match body {
+                    SetExpr::SetOperation { left, right, .. } => {
+                        named_windows(left, changed);
+                        named_windows(right, changed);
+                    }
+                    SetExpr::Select(select) => {
+                        for window in &mut select.named_window {
+                            if let sqlparser::ast::NamedWindowExpr::WindowSpec(spec) = &mut window.1
+                            {
+                                for key in &mut spec.order_by {
+                                    if key.options.asc == Some(false)
+                                        && key.options.nulls_first.is_none()
+                                    {
+                                        key.options.nulls_first = Some(true);
+                                        *changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            named_windows(&mut query.body, &mut self.0);
             if let Some(order) = &mut query.order_by
                 && let OrderByKind::All(options) = &mut order.kind
                 && options.asc == Some(false)
@@ -1159,36 +1197,27 @@ pub(crate) fn postgres_null_order(sql: &str) -> anyhow::Result<String> {
             ControlFlow::Continue(())
         }
     }
-    let dialect = ClickHouseDialect {};
-    let mut statement = validator::parse_single_statement(&dialect, sql)?;
     let mut defaults = Defaults(false);
     let _ = statement.visit(&mut defaults);
-    if !defaults.0 {
-        return Ok(sql.to_owned());
-    }
-    // Never serialize the AST: its formatter can lose ClickHouse escapes.
-    // Edit only unquoted tokens, and require exactly the intended AST delta.
-    let tokens = Tokenizer::new(&dialect, sql).tokenize_with_location()?;
-    let mut significant = tokens
-        .iter()
-        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
-        .peekable();
-    let mut ends = Vec::new();
-    while let Some(t) = significant.next() {
-        if matches!(&t.token,Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("DESC"))
-            && !significant.peek().is_some_and(|next| matches!(&next.token,Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("NULLS"))) {
-            ends.push(t.span.end);
-        }
-    }
+    defaults.0
+}
+
+fn insert_null_defaults(
+    sql: &str,
+    ends: &[sqlparser::tokenizer::Location],
+    statement: &Statement,
+) -> anyhow::Result<String> {
+    // Reparse only the edited SQL and require exactly the intended AST delta.
+    let dialect = ClickHouseDialect {};
     let mut result = String::with_capacity(sql.len());
     let mut last = 0;
-    for end in byte_indices_for_locations(sql, &ends).into_iter().flatten() {
+    for end in byte_indices_for_locations(sql, ends).into_iter().flatten() {
         result.push_str(&sql[last..end]);
         result.push_str(" NULLS FIRST");
         last = end;
     }
     result.push_str(&sql[last..]);
-    if validator::parse_single_statement(&dialect, &result).is_ok_and(|parsed| parsed == statement)
+    if validator::parse_single_statement(&dialect, &result).is_ok_and(|parsed| parsed == *statement)
     {
         return Ok(result);
     }

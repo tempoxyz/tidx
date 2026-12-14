@@ -4046,6 +4046,8 @@ async fn regression_query_defaults() {
         4217,
     )
     .unwrap();
+    let ranked = engine.query_user("SELECT n, row_number() OVER w FROM (SELECT NULL AS n UNION ALL SELECT 1 AS n) t WINDOW w AS (ORDER BY n DESC) ORDER BY n DESC", &[], 5000, 10).await.unwrap();
+    assert!(ranked.rows[0][0].is_null());
     let escaped = engine
         .query_user(r"SELECT '\\' AS path ORDER BY path DESC", &[], 5000, 10)
         .await

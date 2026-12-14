@@ -17,7 +17,7 @@ use tracing::{debug, error, info, warn};
 use crate::config::ClickHouseConfig;
 use crate::query::{
     HARD_LIMIT_MAX, apply_event_signature_ctes_clickhouse, convert_timestamp_literals_clickhouse,
-    hoist_set_operation_order_by_clickhouse, prepare_blocking, validate_clickhouse_query,
+    prepare_blocking, prepare_clickhouse_order,
 };
 
 const MAX_QUERY_RESULT_BYTES: usize = 10 * 1024 * 1024;
@@ -190,11 +190,7 @@ impl ClickHouseEngine {
     ) -> Result<QueryResult> {
         let sql = prepare_blocking(sql, signatures, move |sql, signatures| {
             let sql = Self::prepare_query(sql, signatures)?;
-            validate_clickhouse_query(&sql)?;
-            // The rewrite only re-renders the validated tree inside a wrapper and
-            // fails unless its output parses back to that tree.
-            let sql = hoist_set_operation_order_by_clickhouse(&sql)?;
-            let sql = crate::query::postgres_null_order(&sql)?;
+            let sql = prepare_clickhouse_order(&sql)?;
             Ok(Self::wrap_user_query_with_limit(
                 &sql,
                 limit.clamp(1, HARD_LIMIT_MAX),
@@ -1030,7 +1026,10 @@ mod tests {
         assert!(sql.starts_with("WITH Transfer AS ("));
         assert!(sql.contains("), recent AS ("));
         assert_eq!(sql.matches("WITH ").count(), 1);
-        assert!(validate_clickhouse_query(&sql).is_ok(), "got: {sql}");
+        assert!(
+            crate::query::validate_clickhouse_query(&sql).is_ok(),
+            "got: {sql}"
+        );
     }
 
     #[test]
