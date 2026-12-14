@@ -202,7 +202,9 @@ async fn run_via_http(base_url: &str, args: &Args) -> Result<()> {
         .chain_id
         .ok_or_else(|| anyhow::anyhow!("--chain-id required when using --url"))?;
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
     let mut url = reqwest::Url::parse(&format!("{}/query", base_url.trim_end_matches('/')))?;
 
     // Extract basic auth credentials from URL before building the request
