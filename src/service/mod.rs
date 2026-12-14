@@ -1499,66 +1499,63 @@ pub fn format_column_json(row: &tokio_postgres::Row, idx: usize) -> serde_json::
 // Charge containers and separators before allocating the result tree.
 const JSON_NODE_LIMIT: usize = 100_000;
 fn decode_pg_json(raw: &str, budget: &mut usize) -> Result<serde_json::Value> {
-    use serde_json::{Value, value::RawValue};
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut depth = 0usize;
-    for byte in raw.bytes() {
-        if escaped {
-            escaped = false;
-            continue;
+    use jiter::{Jiter, Peek};
+    use serde_json::Value;
+
+    // Advance one cursor through the cell. Never parse a nested subtree again
+    // or interpret an ordinary object key as a serde_json marker.
+    fn value(input: &mut Jiter<'_>, peek: Peek, depth: usize, budget: &mut usize) -> Result<Value> {
+        *budget = budget.checked_sub(1).ok_or_else(result_too_large)?;
+        if matches!(peek, Peek::Array | Peek::Object) {
+            anyhow::ensure!(depth < 48, "JSON nesting exceeds 48 levels");
         }
-        match byte {
-            b'\\' if quoted => escaped = true,
-            b'"' => quoted = !quoted,
-            _ if quoted => {}
-            b'[' | b'{' | b',' | b':' => {
-                *budget = budget.checked_sub(1).ok_or_else(result_too_large)?;
-                if matches!(byte, b'[' | b'{') {
-                    depth += 1;
-                    anyhow::ensure!(depth <= 48, "JSON nesting exceeds 48 levels");
-                }
-            }
-            b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    // Decode objects as maps, not Value's special raw-value representation.
-    // Keep numeric text when a JSON number cannot round-trip without loss.
-    fn value(s: &str) -> Result<Value> {
-        Ok(match s.as_bytes().first() {
-            Some(b'{') => {
-                let entries: std::collections::BTreeMap<String, &RawValue> =
-                    serde_json::from_str(s)?;
+        Ok(match peek {
+            Peek::Object => {
                 let mut out = serde_json::Map::new();
-                for (k, v) in entries {
-                    out.insert(k, value(v.get())?);
+                let mut next = input.known_object()?;
+                while let Some(key) = next {
+                    let key = key.to_owned();
+                    let item = input.peek()?;
+                    out.insert(key, value(input, item, depth + 1, budget)?);
+                    next = input.next_key()?;
                 }
                 Value::Object(out)
             }
-            Some(b'[') => {
-                let entries: Vec<&RawValue> = serde_json::from_str(s)?;
-                Value::Array(
-                    entries
-                        .into_iter()
-                        .map(|v| value(v.get()))
-                        .collect::<Result<_>>()?,
-                )
-            }
-            Some(b'-' | b'0'..=b'9') => match serde_json::from_str::<serde_json::Number>(s) {
-                Ok(n)
-                    if n.to_string() == s
-                        && n.as_f64()
-                            .is_some_and(|v| v.abs() <= 9_007_199_254_740_991.0) =>
-                {
-                    Value::Number(n)
+            Peek::Array => {
+                let mut out = Vec::new();
+                let mut next = input.known_array()?;
+                while let Some(item) = next {
+                    out.push(value(input, item, depth + 1, budget)?);
+                    next = input.array_step()?;
                 }
-                _ => Value::String(s.to_owned()),
-            },
-            _ => serde_json::from_str(s)?,
+                Value::Array(out)
+            }
+            Peek::Null => {
+                input.known_null()?;
+                Value::Null
+            }
+            Peek::True | Peek::False => Value::Bool(input.known_bool(peek)?),
+            Peek::String => Value::String(input.known_str()?.to_owned()),
+            _ => {
+                let s = std::str::from_utf8(input.known_number_bytes(peek)?)?;
+                match serde_json::from_str::<serde_json::Number>(s) {
+                    Ok(n)
+                        if n.to_string() == s
+                            && n.as_f64()
+                                .is_some_and(|v| v.abs() <= 9_007_199_254_740_991.0) =>
+                    {
+                        Value::Number(n)
+                    }
+                    _ => Value::String(s.to_owned()),
+                }
+            }
         })
     }
-    value(raw.trim())
+    let mut input = Jiter::new(raw.as_bytes());
+    let peek = input.peek()?;
+    let decoded = value(&mut input, peek, 0, budget)?;
+    input.finish()?;
+    Ok(decoded)
 }
 
 /// Cells decode as `Option<T>` so NULLs don't allocate a `WasNull` error.
@@ -2341,6 +2338,22 @@ LIMIT 50000"
     fn test_append_limit_preserves_existing_limit() {
         let sql = "SELECT * FROM blocks LIMIT 10";
         assert_eq!(append_limit_if_missing(sql, 100), sql);
+    }
+
+    #[test]
+    fn nested_json_consumes_one_node_per_value() {
+        let raw = format!(
+            r#"{}"{}"{}"#,
+            "[".repeat(48),
+            "x".repeat(500_000),
+            "]".repeat(48)
+        );
+        let mut budget = 49;
+        let parsed = decode_pg_json(&raw, &mut budget).unwrap();
+        assert_eq!(budget, 0);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), raw);
+        assert!(decode_pg_json(&format!("[{raw}]"), &mut 100).is_err());
+        assert!(decode_pg_json("true false", &mut 100).is_err());
     }
 
     #[test]
