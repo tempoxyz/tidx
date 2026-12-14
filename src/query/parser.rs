@@ -542,16 +542,19 @@ fn apply_event_signature_ctes(
         Some(&table_names),
     );
     let ctes: Vec<String> = match dialect {
-        EventCteDialect::Postgres => {
-            let used_columns = projection_columns(&rewritten_sql);
-            let filter = if used_columns.is_empty() {
-                None
-            } else {
-                Some(&used_columns)
-            };
+        EventCteDialect::Postgres | EventCteDialect::Tiered => {
+            let columns = references(&rewritten_sql);
             sigs.iter()
                 .zip(&pushdowns)
-                .map(|(sig, pushdown)| sig.to_cte_sql_postgres_with_pushdown(filter, pushdown))
+                .map(|(sig, pushdown)| {
+                    let filter = columns.as_ref().and_then(|c| c.filter(&sig.name));
+                    match dialect {
+                        EventCteDialect::Postgres => {
+                            sig.to_cte_sql_postgres_with_pushdown(filter, pushdown)
+                        }
+                        _ => sig.to_cte_sql_tiered_with_pushdown(filter, pushdown),
+                    }
+                })
                 .collect()
         }
         EventCteDialect::ClickHouse => sigs
@@ -559,18 +562,6 @@ fn apply_event_signature_ctes(
             .zip(&pushdowns)
             .map(|(sig, pushdown)| sig.to_cte_sql_clickhouse_with_pushdown(None, pushdown))
             .collect(),
-        EventCteDialect::Tiered => {
-            let used_columns = projection_columns(&rewritten_sql);
-            let filter = if used_columns.is_empty() {
-                None
-            } else {
-                Some(&used_columns)
-            };
-            sigs.iter()
-                .zip(&pushdowns)
-                .map(|(sig, pushdown)| sig.to_cte_sql_tiered_with_pushdown(filter, pushdown))
-                .collect()
-        }
     };
 
     merge_event_ctes(&rewritten_sql, &ctes, &event_names, dialect)
@@ -861,54 +852,90 @@ pub(crate) fn byte_index_for_location(sql: &str, location: Location) -> Option<u
     }
 }
 
-// Empty means keep all decoded columns. Only a projection wildcard
-// expands the output; COUNT(*) and arithmetic do not.
-fn projection_columns(sql: &str) -> HashSet<String> {
-    references(sql, true)
+#[derive(Default)]
+struct References {
+    columns: HashSet<String>,
+    expanded: HashSet<String>,
 }
-struct Wildcard;
-impl Visitor for Wildcard {
+
+impl References {
+    fn filter(&self, event: &str) -> Option<&HashSet<String>> {
+        (!self.expanded.contains(&event.to_lowercase())).then_some(&self.columns)
+    }
+}
+
+// Bind projection stars to their SELECT's inputs. A derived table's own
+// projection is visited separately. Unknown join shapes disable pruning.
+impl Visitor for References {
     type Break = ();
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
         let mut selects = Vec::new();
         super::collect_set_selects(&query.body, &mut selects);
-        if selects.iter().any(|select| {
-            select
-                .projection
-                .iter()
-                .any(super::set_item_expands_columns)
-        }) {
-            return ControlFlow::Break(());
+        for select in selects {
+            let mut all = false;
+            let mut aliases = HashSet::new();
+            for item in &select.projection {
+                match item {
+                    SelectItem::Wildcard(_) => all = true,
+                    SelectItem::QualifiedWildcard(
+                        sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name),
+                        _,
+                    ) => {
+                        let Some(id) = name.0.last().and_then(|n| n.as_ident()) else {
+                            return ControlFlow::Break(());
+                        };
+                        aliases.insert(id.value.to_lowercase());
+                    }
+                    SelectItem::QualifiedWildcard(..) => return ControlFlow::Break(()),
+                    _ => {}
+                }
+            }
+            if !all && aliases.is_empty() {
+                continue;
+            }
+            for from in &select.from {
+                for table in
+                    std::iter::once(&from.relation).chain(from.joins.iter().map(|j| &j.relation))
+                {
+                    match table {
+                        TableFactor::Table { name, alias, .. } => {
+                            let Some(id) = name.0.last().and_then(|n| n.as_ident()) else {
+                                return ControlFlow::Break(());
+                            };
+                            let binding = alias.as_ref().map_or(id, |a| &a.name);
+                            if all || aliases.contains(&binding.value.to_lowercase()) {
+                                self.expanded.insert(id.value.to_lowercase());
+                            }
+                        }
+                        TableFactor::Derived { .. } => {}
+                        _ => return ControlFlow::Break(()),
+                    }
+                }
+            }
         }
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        extract_idents_from_expr(expr, &mut self.columns);
         ControlFlow::Continue(())
     }
 }
 
 pub fn extract_column_references(sql: &str) -> HashSet<String> {
-    references(sql, false)
-}
-
-/// Extract all column/identifier references from a SQL query.
-/// Returns a set of lowercase column names referenced in the query.
-fn references(sql: &str, pruning: bool) -> HashSet<String> {
     let mut columns = HashSet::new();
-
-    let dialect = GenericDialect {};
-    let Ok(statements) = Parser::parse_sql(&dialect, sql) else {
-        return columns;
-    };
-
-    if pruning && statements.visit(&mut Wildcard).is_break() {
-        return columns;
-    }
-    for stmt in &statements {
-        let _ = visit_expressions(stmt, |expr| {
+    if let Ok(statements) = Parser::parse_sql(&GenericDialect {}, sql) {
+        let _ = visit_expressions(&statements, |expr| {
             extract_idents_from_expr(expr, &mut columns);
             ControlFlow::<()>::Continue(())
         });
     }
-
     columns
+}
+
+fn references(sql: &str) -> Option<References> {
+    let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let mut refs = References::default();
+    statements.visit(&mut refs).is_continue().then_some(refs)
 }
 
 /// Recursively extract identifiers from an expression.
@@ -2042,6 +2069,33 @@ mod tests {
             ),
         ] {
             assert_eq!(sig.normalize_table_references(sql), expected);
+        }
+    }
+
+    #[test]
+    fn unrelated_stars_do_not_expand_large_events() {
+        let fields = (0..1400)
+            .map(|i| format!("uint256 field{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sig = format!("Big({fields})");
+        for rewrite in [
+            apply_event_signature_ctes_postgres,
+            apply_event_signature_ctes_tiered,
+        ] {
+            for sql in [
+                "SELECT b.*, e.field0 FROM Big e JOIN blocks b ON e.block_num=b.num",
+                "SELECT field0 FROM Big WHERE EXISTS (SELECT * FROM blocks)",
+                "SELECT b.*, e.field0 FROM Big e JOIN Small b ON e.block_num=b.block_num",
+            ] {
+                let result = rewrite(sql, &[&sig, "Small(uint256 value)"]).unwrap();
+                assert!(result.len() < MAX_QUERY_LENGTH);
+                assert!(result.contains("AS \"field0\""));
+                assert!(!result.contains("field1399"));
+                if sql.contains("JOIN Small") {
+                    assert!(result.contains("AS \"value\""));
+                }
+            }
         }
     }
 
