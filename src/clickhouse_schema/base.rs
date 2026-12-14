@@ -681,4 +681,24 @@ pub const POST_DERIVED_MIGRATIONS: &[ClickHouseObject] = &[
         block_column: None,
         backfill: None,
     },
+    ClickHouseObject {
+        name: "token_balances_20261214_limb_sums",
+        kind: ClickHouseObjectKind::Migration(include_str!(
+            "../../db/clickhouse/migrations/20261214_token_balances.sql"
+        )),
+        depends_on: &["token_balances"],
+        public_query: false,
+        block_column: None,
+        backfill: None,
+    },
+    ClickHouseObject {
+        name: "token_balances_snapshot_20261214_limb_sums",
+        kind: ClickHouseObjectKind::Migration(include_str!(
+            "../../db/clickhouse/migrations/20261214_token_balances_snapshot.sql"
+        )),
+        depends_on: &["token_balances_snapshot"],
+        public_query: false,
+        block_column: None,
+        backfill: None,
+    },
 ];
