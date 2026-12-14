@@ -317,9 +317,11 @@ fn build_router(state: AppState, mode: ApiMode) -> Router<()> {
     if mode != ApiMode::Sync {
         router = router.route(
             "/query",
-            get(handle_query).layer(GlobalConcurrencyLimitLayer::with_semaphore(
-                state.query_permits.clone(),
-            )),
+            get(handle_query)
+                .layer::<_, Infallible>(axum::Extension(LiveClients::default()))
+                .layer(GlobalConcurrencyLimitLayer::with_semaphore(
+                    state.query_permits.clone(),
+                )),
         );
     }
 
@@ -529,7 +531,26 @@ struct QueryResponse {
     ok: bool,
 }
 
+#[derive(Clone, Default)]
+struct LiveClients(Arc<std::sync::Mutex<HashMap<IpAddr, std::sync::Weak<Semaphore>>>>);
+
+impl LiveClients {
+    fn acquire(&self, peer: IpAddr, capacity: usize) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let mut clients = self.0.lock().ok()?;
+        clients.retain(|_, slots| slots.strong_count() > 0);
+        let entry = clients.entry(peer.to_canonical()).or_default();
+        let slots = entry.upgrade().unwrap_or_else(|| {
+            let slots = Arc::new(Semaphore::new((capacity / 4).max(1)));
+            *entry = Arc::downgrade(&slots);
+            slots
+        });
+        slots.try_acquire_owned().ok()
+    }
+}
+
 async fn handle_query(
+    axum::Extension(clients): axum::Extension<LiveClients>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     State(state): State<AppState>,
     headers: HeaderMap,
     uri: axum::http::Uri,
@@ -542,7 +563,26 @@ async fn handle_query(
     let request_id = QueryTag::new("query", None, header(QueryTag::REQUEST_ID_HEADER_NAME))
         .request_id()
         .to_owned();
-    let mut response = Box::pin(route_query(state, uri, params, caller, request_id.clone())).await;
+    let live_slot = if params.live {
+        let ip = peer
+            .and_then(|axum::Extension(addr)| views::admin_client_ip(&headers, &state, &addr.0))
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        let Some(slot) = clients.acquire(ip, state.max_live_connections) else {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        };
+        Some(slot)
+    } else {
+        None
+    };
+    let mut response = Box::pin(route_query(
+        state,
+        uri,
+        params,
+        caller,
+        request_id.clone(),
+        live_slot,
+    ))
+    .await;
     if let Ok(value) = HeaderValue::from_str(&request_id) {
         response.headers_mut().insert(
             HeaderName::from_static(crate::query::tag::REQUEST_ID_HEADER),
@@ -558,6 +598,7 @@ async fn route_query(
     params: QueryParams,
     caller: Option<String>,
     request_id: String,
+    live_slot: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Response {
     let signatures = extract_signatures(uri.query());
 
@@ -585,7 +626,7 @@ async fn route_query(
             .into_response();
         }
         let tag = QueryTag::new("query.live", caller.as_deref(), Some(&request_id));
-        handle_query_live(state, params, signatures, tag)
+        handle_query_live(state, params, signatures, tag, live_slot)
             .await
             .into_response()
     } else {
@@ -703,6 +744,7 @@ async fn handle_query_live(
     params: QueryParams,
     signatures: Vec<String>,
     tag: QueryTag,
+    live_slot: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Sse<KeepAliveStream<SseStream>> {
     let mut rx = state.broadcaster.subscribe();
     if state.broadcaster.receiver_count() > state.max_live_connections {
@@ -738,6 +780,7 @@ async fn handle_query_live(
     let max_duration = state.live_max_duration;
 
     let stream = async_stream::stream! {
+        let _slot = live_slot;
         // The chain's announced head, read before the initial query: that
         // query sees every block up to it, and each block announced after it
         // is queried on its own. Read after the query instead, a block that
@@ -1136,6 +1179,21 @@ mod tests {
     }
 
     #[test]
+    fn live_clients_release_on_disconnect() {
+        let clients = LiveClients::default();
+        let ip = "192.0.2.3".parse().unwrap();
+        let slot = clients.acquire(ip, 4).unwrap();
+        assert!(
+            clients
+                .acquire("::ffff:192.0.2.3".parse().unwrap(), 4)
+                .is_none()
+        );
+        assert!(clients.acquire("192.0.2.4".parse().unwrap(), 4).is_some());
+        drop(slot);
+        assert!(clients.acquire(ip, 4).is_some());
+    }
+
+    #[test]
     fn test_ip_in_cidr_v4() {
         let network: IpAddr = "100.64.0.0".parse().unwrap();
 
@@ -1217,6 +1275,7 @@ mod tests {
             params,
             vec![],
             QueryTag::new("query.live", None, None),
+            None,
         )
         .await
         .into_response()
@@ -1280,6 +1339,7 @@ mod tests {
             },
             vec![],
             QueryTag::new("query.live", None, None),
+            None,
         )
         .await;
         let response = sse.into_response();

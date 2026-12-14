@@ -62,7 +62,11 @@ fn require_admin_mutation(
 ///
 /// Returns `None` when the peer is a trusted proxy but the forwarded client
 /// cannot be determined (malformed headers), so callers fail closed.
-fn admin_client_ip(headers: &HeaderMap, state: &AppState, addr: &SocketAddr) -> Option<IpAddr> {
+pub(super) fn admin_client_ip(
+    headers: &HeaderMap,
+    state: &AppState,
+    addr: &SocketAddr,
+) -> Option<IpAddr> {
     let peer_ip = addr.ip();
     if !state.is_trusted_ip(&peer_ip) {
         return Some(peer_ip);
