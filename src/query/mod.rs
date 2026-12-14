@@ -1110,6 +1110,48 @@ pub fn hoist_set_operation_order_by_clickhouse(sql: &str) -> anyhow::Result<Stri
     }
 }
 
+/// ClickHouse sorts NULL last even on descending keys. Match PostgreSQL
+/// without changing explicit NULLS LAST or touching quoted text.
+pub(crate) fn postgres_null_order(sql: &str) -> anyhow::Result<String> {
+    if !sql
+        .as_bytes()
+        .windows(4)
+        .any(|w| w.eq_ignore_ascii_case(b"desc"))
+    {
+        return Ok(sql.to_owned());
+    }
+    struct Defaults(bool);
+    impl VisitorMut for Defaults {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &mut sqlparser::ast::Query) -> ControlFlow<()> {
+            if let Some(order) = &mut query.order_by
+                && let OrderByKind::Expressions(items) = &mut order.kind
+            {
+                for item in items {
+                    if item.options.asc == Some(false) && item.options.nulls_first.is_none() {
+                        item.options.nulls_first = Some(true);
+                        self.0 = true;
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let dialect = ClickHouseDialect {};
+    let mut statement = validator::parse_single_statement(&dialect, sql)?;
+    let mut defaults = Defaults(false);
+    let _ = statement.visit(&mut defaults);
+    if !defaults.0 {
+        return Ok(sql.to_owned());
+    }
+    let rendered = statement.to_string();
+    anyhow::ensure!(
+        validator::parse_single_statement(&dialect, &rendered)? == statement,
+        "Cannot preserve descending order expression"
+    );
+    Ok(rendered)
+}
+
 /// Runs the CPU-bound preparation of a user query (signature rewrite, parsing
 /// and validation) on the blocking pool, so that a large query cannot stall
 /// an async worker thread.

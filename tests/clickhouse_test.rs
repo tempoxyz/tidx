@@ -4026,3 +4026,50 @@ async fn test_backfill_idempotent() {
     assert_eq!(ch.table_count("blocks").await.unwrap(), 10);
     assert_eq!(ch.table_count("txs").await.unwrap(), 10);
 }
+
+#[tokio::test]
+#[serial(clickhouse)]
+async fn regression_query_defaults() {
+    let ch = TestClickHouse::new("tidx_test_query_defaults").unwrap();
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse unavailable");
+        return;
+    }
+    ch.reset_database().await.unwrap();
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: ch.url.clone(),
+            database: Some(ch.database.clone()),
+            ..Default::default()
+        },
+        4217,
+    )
+    .unwrap();
+    for (op, rhs) in [("INTERSECT", 1), ("EXCEPT", 2)] {
+        for (mode, count) in [("", 1), (" DISTINCT", 1), (" ALL", 2)] {
+            let sql = format!(
+                "(SELECT 1 AS n UNION ALL SELECT 1) {op}{mode} (SELECT {rhs} AS n UNION ALL SELECT {rhs})"
+            );
+            assert_eq!(
+                engine
+                    .query_user(&sql, &[], 5000, 10)
+                    .await
+                    .unwrap()
+                    .rows
+                    .len(),
+                count,
+                "{sql}"
+            );
+        }
+    }
+    for (suffix, first_null) in [("", true), (" NULLS FIRST", true), (" NULLS LAST", false)] {
+        let sql = format!(
+            "SELECT n FROM (SELECT NULL AS n UNION ALL SELECT 1 AS n) t ORDER BY n DESC{suffix}"
+        );
+        assert_eq!(
+            engine.query_user(&sql, &[], 5000, 10).await.unwrap().rows[0][0].is_null(),
+            first_null
+        );
+    }
+}
