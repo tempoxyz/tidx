@@ -108,9 +108,7 @@ mod tests {
             .find(|object| object.name == "token_balances")
             .unwrap()
             .ddl();
-        assert!(
-            view_ddl.contains("sumIf(balance_delta, leg = 1) - sumIf(balance_delta, leg = -1)")
-        );
+        assert!(view_ddl.contains("high_net + intDiv(low_net, radix)"));
         assert!(!view_ddl.contains("sum(balance_delta)"));
     }
 
