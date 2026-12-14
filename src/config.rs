@@ -47,6 +47,12 @@ pub struct HttpConfig {
     /// Live query streams this process accepts at once (default: 20).
     #[serde(default = "default_max_live_connections")]
     pub max_live_connections: usize,
+    /// Optional limit per IPv4 address or IPv6 /64. Zero disables it.
+    #[serde(default)]
+    pub max_live_connections_per_client: usize,
+    /// Exact proxy addresses trusted only for live stream accounting.
+    #[serde(default)]
+    pub live_proxy_ips: Vec<std::net::IpAddr>,
 
     /// Idle timeout for live query streams in seconds (default: 300).
     /// Streams that receive no new blocks within this window are closed.
@@ -68,6 +74,8 @@ impl Default for HttpConfig {
             trusted_cidrs: default_trusted_cidrs(),
             max_concurrent_queries: default_max_concurrent_queries(),
             max_live_connections: default_max_live_connections(),
+            max_live_connections_per_client: 0,
+            live_proxy_ips: Vec::new(),
             live_idle_timeout_secs: default_live_idle_timeout_secs(),
             live_max_duration_secs: default_live_max_duration_secs(),
         }
