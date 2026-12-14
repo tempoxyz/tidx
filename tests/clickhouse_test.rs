@@ -4046,6 +4046,11 @@ async fn regression_query_defaults() {
         4217,
     )
     .unwrap();
+    let escaped = engine
+        .query_user(r"SELECT '\\' AS path ORDER BY path DESC", &[], 5000, 10)
+        .await
+        .unwrap();
+    assert_eq!(escaped.rows[0][0], "\\");
     for (op, rhs) in [("INTERSECT", 1), ("EXCEPT", 2)] {
         for (mode, count) in [("", 1), (" DISTINCT", 1), (" ALL", 2)] {
             let sql = format!(

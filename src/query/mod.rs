@@ -1120,9 +1120,23 @@ pub(crate) fn postgres_null_order(sql: &str) -> anyhow::Result<String> {
     {
         return Ok(sql.to_owned());
     }
+    use sqlparser::tokenizer::{Token, Tokenizer};
     struct Defaults(bool);
     impl VisitorMut for Defaults {
         type Break = ();
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if let Expr::Function(function) = expr
+                && let Some(sqlparser::ast::WindowType::WindowSpec(spec)) = &mut function.over
+            {
+                for key in &mut spec.order_by {
+                    if key.options.asc == Some(false) && key.options.nulls_first.is_none() {
+                        key.options.nulls_first = Some(true);
+                        self.0 = true;
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        }
         fn pre_visit_query(&mut self, query: &mut sqlparser::ast::Query) -> ControlFlow<()> {
             if let Some(order) = &mut query.order_by
                 && let OrderByKind::Expressions(items) = &mut order.kind
@@ -1144,12 +1158,34 @@ pub(crate) fn postgres_null_order(sql: &str) -> anyhow::Result<String> {
     if !defaults.0 {
         return Ok(sql.to_owned());
     }
-    let rendered = statement.to_string();
-    anyhow::ensure!(
-        validator::parse_single_statement(&dialect, &rendered)? == statement,
-        "Cannot preserve descending order expression"
-    );
-    Ok(rendered)
+    // Never serialize the AST: its formatter can lose ClickHouse escapes.
+    // Edit only unquoted tokens, and require exactly the intended AST delta.
+    let tokens = Tokenizer::new(&dialect, sql).tokenize_with_location()?;
+    let mut significant = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .peekable();
+    let mut ends = Vec::new();
+    while let Some(t) = significant.next() {
+        if matches!(&t.token,Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("DESC"))
+            && !significant.peek().is_some_and(|next| matches!(&next.token,Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("NULLS"))) {
+            ends.push(t.span.end);
+        }
+    }
+    let mut result = String::with_capacity(sql.len());
+    let mut last = 0;
+    for end in byte_indices_for_locations(sql, &ends).into_iter().flatten() {
+        result.push_str(&sql[last..end]);
+        result.push_str(" NULLS FIRST");
+        last = end;
+    }
+    result.push_str(&sql[last..]);
+    if validator::parse_single_statement(&dialect, &result).is_ok_and(|parsed| parsed == statement)
+    {
+        return Ok(result);
+    }
+    // Unsupported ordering scopes retain the original engine behavior.
+    Ok(sql.to_owned())
 }
 
 /// Runs the CPU-bound preparation of a user query (signature rewrite, parsing
