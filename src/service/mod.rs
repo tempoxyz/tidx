@@ -1262,7 +1262,9 @@ async fn run_pg_query(
         .client
         .as_mut()
         .expect("checked-out client")
-        .transaction()
+        .build_transaction()
+        .read_only(true)
+        .start()
         .await
         .map_err(classify_postgres_error)?;
 

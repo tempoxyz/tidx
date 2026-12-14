@@ -436,6 +436,11 @@ part. Otherwise the formatter uses 3, 6 or 9 digits, whichever shortest group
 preserves the stored precision. For example, 123 milliseconds is formatted as
 `2026-09-11T22:38:08.123+00:00`.
 
+Run the API with a separate PostgreSQL `api_url` login granted only SELECT
+on the required relations and USAGE on their schemas. Do not grant CREATE
+on those schemas. Public PostgreSQL queries use read-only transactions;
+explicit core table references may use the `public` schema only.
+
 Finite PostgreSQL `NUMERIC` values and ClickHouse 128-bit and 256-bit integer
 columns are returned as exact decimal strings. This also applies to the hot and
 cold halves of a tiered query. SQL NULL is returned as JSON `null`.

@@ -1820,6 +1820,14 @@ fn validate_table_name(name: &ObjectName, cte_names: &HashSet<String>) -> Result
 
     let bare_name = name_parts.last().cloned().unwrap_or_default();
 
+    if name_parts.len() > 1
+        && !(name_parts.len() == 2
+            && name.0[0]
+                .as_ident()
+                .is_some_and(|id| postgres_relation_key(id) == "public"))
+    {
+        return Err(anyhow!("Only public schema references are supported"));
+    }
     if POSTGRES_ALLOWED_TABLES.contains(&bare_name.as_str()) {
         return Ok(());
     }
@@ -3207,6 +3215,14 @@ mod tests {
     #[test]
     fn test_allows_schema_qualified_tables() {
         assert!(validate_query("SELECT * FROM public.blocks").is_ok());
+        for table in [
+            "ch.blocks",
+            "secret.blocks",
+            "db.public.blocks",
+            r#""Public".blocks"#,
+        ] {
+            assert!(validate_query(&format!("SELECT * FROM {table}")).is_err());
+        }
     }
 
     #[test]
