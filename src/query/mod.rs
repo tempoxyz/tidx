@@ -155,44 +155,67 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
                 names.insert(key, cols);
             }
         }
+        fn bind(group: &sqlparser::ast::TableWithJoins, names: &Relations, from: &mut Relations) {
+            for table in
+                std::iter::once(&group.relation).chain(group.joins.iter().map(|j| &j.relation))
+            {
+                match table {
+                    TableFactor::Table { name, alias, .. } => {
+                        let Some(id) = name.0.last().and_then(|v| v.as_ident()) else {
+                            continue;
+                        };
+                        let key = id.value.to_ascii_lowercase();
+                        let cols = names
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_else(|| Arc::new(tiered_split::binary_columns(&key)));
+                        from.insert(
+                            alias
+                                .as_ref()
+                                .map_or(key, |a| a.name.value.to_ascii_lowercase()),
+                            cols,
+                        );
+                    }
+                    TableFactor::Derived {
+                        subquery, alias, ..
+                    } => {
+                        from.insert(
+                            alias
+                                .as_ref()
+                                .map_or_else(String::new, |a| a.name.value.to_ascii_lowercase()),
+                            Arc::new(project(subquery, names)),
+                        );
+                    }
+                    TableFactor::NestedJoin {
+                        table_with_joins,
+                        alias,
+                    } => {
+                        if let Some(alias) = alias {
+                            let mut inputs = Relations::new();
+                            bind(table_with_joins, names, &mut inputs);
+                            let mut cols = Columns::new();
+                            for input in inputs.values() {
+                                for (key, value) in input.iter() {
+                                    cols.entry(key.clone())
+                                        .and_modify(|v| *v &= *value)
+                                        .or_insert(*value);
+                                }
+                            }
+                            from.insert(alias.name.value.to_ascii_lowercase(), Arc::new(cols));
+                        } else {
+                            bind(table_with_joins, names, from);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut from = Relations::new();
         let mut selects = Vec::new();
         collect_set_selects(&q.body, &mut selects);
         for select in selects {
             for group in &select.from {
-                for table in
-                    std::iter::once(&group.relation).chain(group.joins.iter().map(|j| &j.relation))
-                {
-                    match table {
-                        TableFactor::Table { name, alias, .. } => {
-                            let Some(id) = name.0.last().and_then(|v| v.as_ident()) else {
-                                continue;
-                            };
-                            let key = id.value.to_ascii_lowercase();
-                            let cols = names
-                                .get(&key)
-                                .cloned()
-                                .unwrap_or_else(|| Arc::new(tiered_split::binary_columns(&key)));
-                            from.insert(
-                                alias
-                                    .as_ref()
-                                    .map_or(key, |a| a.name.value.to_ascii_lowercase()),
-                                cols,
-                            );
-                        }
-                        TableFactor::Derived {
-                            subquery, alias, ..
-                        } => {
-                            from.insert(
-                                alias.as_ref().map_or_else(String::new, |a| {
-                                    a.name.value.to_ascii_lowercase()
-                                }),
-                                Arc::new(project(subquery, &names)),
-                            );
-                        }
-                        _ => {}
-                    }
-                }
+                bind(group, &names, &mut from);
             }
         }
         (names, from)

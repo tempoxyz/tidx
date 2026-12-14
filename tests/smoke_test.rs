@@ -2584,6 +2584,12 @@ async fn regression_binary_aliases() {
     let h = "11".repeat(32);
     let address = "11".repeat(20);
     for sql in [
+        format!(
+            "SELECT 1 FROM ((SELECT decode('{h}','hex') AS hash) t CROSS JOIN (SELECT 1 AS n) b) WHERE t.hash='0x{h}'"
+        ),
+        format!(
+            "SELECT 1 FROM ((SELECT decode('{h}','hex') AS hash) t CROSS JOIN (SELECT 1 AS n) b) j WHERE j.hash='0x{h}'"
+        ),
         format!("SELECT 1 WHERE abi_address(decode('{h}','hex'))='0x{address}'"),
         format!("SELECT 1 WHERE substring(decode('{h}','hex') FROM 1 FOR 20)='0x{address}'"),
         format!("SELECT 1 WHERE CASE decode('{h}','hex') WHEN '0x{h}' THEN true ELSE false END"),
