@@ -631,6 +631,92 @@ fn normalize_event_table_references(sigs: &[EventSignature], sql: &str) -> Strin
         }
         ControlFlow::<()>::Continue(())
     });
+    // Qualifiers on unaliased event tables must follow the relation's case.
+    // Keep an explicit alias (including an alias that spells an event name)
+    // untouched, and do not let nested query bindings escape their scope.
+    struct Qualifiers<'a> {
+        names: &'a HashMap<String, &'a str>,
+        scopes: Vec<HashMap<String, Option<&'a str>>>,
+        edits: Vec<(sqlparser::tokenizer::Span, &'a str)>,
+    }
+    impl Qualifiers<'_> {
+        fn mark(&mut self, id: &sqlparser::ast::Ident) {
+            if id.quote_style.is_some() {
+                return;
+            }
+            let key = id.value.to_ascii_lowercase();
+            if let Some(Some(target)) = self.scopes.iter().rev().find_map(|scope| scope.get(&key))
+                && id.value != *target
+            {
+                self.edits.push((id.span, *target));
+            }
+        }
+    }
+    impl Visitor for Qualifiers<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            let mut scope = HashMap::new();
+            let mut selects = Vec::new();
+            super::collect_set_selects(&q.body, &mut selects);
+            for select in &selects {
+                for from in &select.from {
+                    for table in std::iter::once(&from.relation)
+                        .chain(from.joins.iter().map(|j| &j.relation))
+                    {
+                        match table {
+                            TableFactor::Table { alias: Some(a), .. }
+                            | TableFactor::Derived { alias: Some(a), .. } => {
+                                scope.insert(a.name.value.to_ascii_lowercase(), None);
+                            }
+                            TableFactor::Table { name, .. } if name.0.len() == 1 => {
+                                if let Some(id) = name.0[0].as_ident() {
+                                    let key = id.value.to_ascii_lowercase();
+                                    scope
+                                        .entry(key.clone())
+                                        .or_insert_with(|| self.names.get(&key).copied());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            self.scopes.push(scope);
+            for select in selects {
+                for item in &select.projection {
+                    if let SelectItem::QualifiedWildcard(
+                        sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name),
+                        _,
+                    ) = item
+                        && name.0.len() == 1
+                        && let Some(id) = name.0[0].as_ident()
+                    {
+                        self.mark(id);
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.scopes.pop();
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            if let Expr::CompoundIdentifier(ids) = e
+                && ids.len() == 2
+            {
+                self.mark(&ids[0]);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut qualifiers = Qualifiers {
+        names: &names,
+        scopes: Vec::new(),
+        edits: Vec::new(),
+    };
+    let _ = statements.visit(&mut qualifiers);
+    edits.extend(qualifiers.edits);
     edits.sort_unstable_by_key(|(span, _)| span.start);
     let locations = edits
         .iter()
@@ -1930,6 +2016,27 @@ mod tests {
             sql.ends_with("SELECT deposited, redeemeds FROM Deposited JOIN Redeemed ON true"),
             "{sql}"
         );
+    }
+
+    #[test]
+    fn mixed_case_event_qualifiers() {
+        let sig = EventSignature::parse("Transfer(address owner)").unwrap();
+        for (sql, expected) in [
+            (
+                "SELECT transfer.owner, transfer.* FROM transfer",
+                "SELECT Transfer.owner, Transfer.* FROM Transfer",
+            ),
+            (
+                "SELECT transfer.owner FROM transfer AS transfer",
+                "SELECT transfer.owner FROM Transfer AS transfer",
+            ),
+            (
+                "SELECT transfer.owner FROM transfer WHERE EXISTS (SELECT transfer.num FROM blocks AS transfer)",
+                "SELECT Transfer.owner FROM Transfer WHERE EXISTS (SELECT transfer.num FROM blocks AS transfer)",
+            ),
+        ] {
+            assert_eq!(sig.normalize_table_references(sql), expected);
+        }
     }
 
     #[test]

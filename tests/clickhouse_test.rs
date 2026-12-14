@@ -1085,7 +1085,7 @@ async fn regression_dynamic_bytes() {
     .await
     .unwrap();
     let result = engine
-        .query_user("SELECT payload FROM Payload", &[sig], 5000, 10)
+        .query_user("SELECT payload.payload FROM payload", &[sig], 5000, 10)
         .await
         .unwrap();
     assert_eq!(result.rows[0][0], "0xff00");
