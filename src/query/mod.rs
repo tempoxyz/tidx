@@ -1139,6 +1139,14 @@ pub(crate) fn postgres_null_order(sql: &str) -> anyhow::Result<String> {
         }
         fn pre_visit_query(&mut self, query: &mut sqlparser::ast::Query) -> ControlFlow<()> {
             if let Some(order) = &mut query.order_by
+                && let OrderByKind::All(options) = &mut order.kind
+                && options.asc == Some(false)
+                && options.nulls_first.is_none()
+            {
+                options.nulls_first = Some(true);
+                self.0 = true;
+            }
+            if let Some(order) = &mut query.order_by
                 && let OrderByKind::Expressions(items) = &mut order.kind
             {
                 for item in items {

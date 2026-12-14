@@ -4068,6 +4068,16 @@ async fn regression_query_defaults() {
             );
         }
     }
+    let rows = engine
+        .query_user(
+            "SELECT n FROM (SELECT NULL AS n UNION ALL SELECT 1 AS n) t ORDER BY ALL DESC",
+            &[],
+            5000,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(rows.rows[0][0].is_null());
     for (suffix, first_null) in [("", true), (" NULLS FIRST", true), (" NULLS LAST", false)] {
         let sql = format!(
             "SELECT n FROM (SELECT NULL AS n UNION ALL SELECT 1 AS n) t ORDER BY n DESC{suffix}"

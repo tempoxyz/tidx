@@ -430,7 +430,7 @@ tidx upgrade
 
 tidx exposes an HTTP API for querying the indexer.
 
-Query results default to NULLS FIRST for descending keys and NULLS LAST for
+Top-level ORDER BY defaults to NULLS FIRST for descending keys and NULLS LAST for
 ascending keys. Use explicit NULLS FIRST/LAST to override. Bare INTERSECT and
 EXCEPT use DISTINCT; specify ALL to retain duplicates.
 
