@@ -16,7 +16,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::ClickHouseConfig;
 use crate::query::{
-    HARD_LIMIT_MAX, apply_event_signature_ctes_clickhouse, convert_timestamp_literals_clickhouse,
+    HARD_LIMIT_MAX, apply_event_signature_ctes_clickhouse, checked_timestamp_literals,
     hoist_set_operation_order_by_clickhouse, prepare_blocking, validate_clickhouse_query,
 };
 
@@ -224,7 +224,7 @@ impl ClickHouseEngine {
     }
 
     fn prepare_query(sql: &str, signatures: &[&str]) -> Result<String> {
-        let sql = convert_timestamp_literals_clickhouse(sql, signatures);
+        let sql = checked_timestamp_literals(sql, signatures)?;
         apply_event_signature_ctes_clickhouse(&sql, signatures)
     }
 

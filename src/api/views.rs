@@ -11,7 +11,7 @@ use std::net::{IpAddr, SocketAddr};
 use super::{ADMIN_MUTATION_HEADER, ApiError, AppState};
 use crate::clickhouse::QueryResult;
 use crate::query::{
-    EventSignature, apply_event_signature_ctes_clickhouse, convert_timestamp_literals_clickhouse,
+    EventSignature, apply_event_signature_ctes_clickhouse, checked_timestamp_literals,
     validate_clickhouse_query,
 };
 
@@ -21,7 +21,8 @@ use crate::query::{
 /// converted on its own.
 fn prepare_view_sql(sql: &str, signature: Option<&str>) -> Result<String, ApiError> {
     let signatures: Vec<&str> = signature.into_iter().collect();
-    let sql = convert_timestamp_literals_clickhouse(sql, &signatures);
+    let sql = checked_timestamp_literals(sql, &signatures)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     let sql = if signatures.is_empty() {
         sql
     } else {
