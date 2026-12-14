@@ -2585,6 +2585,12 @@ async fn regression_binary_aliases() {
     let address = "11".repeat(20);
     for sql in [
         format!(
+            "SELECT 1 FROM (SELECT decode('{h}','hex') AS hash) a WHERE hash='0x{h}' INTERSECT SELECT 1 FROM (SELECT decode('{h}','hex') AS hash) b WHERE hash='0x{h}'"
+        ),
+        format!(
+            "SELECT 1 FROM (SELECT decode('{h}','hex') AS hash) a WHERE hash='0x{h}' INTERSECT SELECT 1 FROM (SELECT '0x{h}'::text AS hash) a WHERE hash='0x{h}'"
+        ),
+        format!(
             "SELECT 1 FROM (SELECT decode('{h}','hex') AS hash) t WHERE EXISTS (SELECT 1 WHERE t.hash='0x{h}')"
         ),
         format!(

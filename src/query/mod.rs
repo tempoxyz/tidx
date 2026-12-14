@@ -53,10 +53,49 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
     if !HEX_LITERAL_RE.is_match(sql) {
         return sql.into();
     }
-    let Ok(statements) = Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, sql) else {
+    let Ok(mut statements) = Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, sql) else {
         return sql.into();
     };
     use sqlparser::ast::{Query, Visit, Visitor};
+    // sqlparser has query hooks but no SELECT hooks. Give each set arm
+    // its own query scope in the analysis tree only; SQL is never rendered.
+    struct SetScopes;
+    impl sqlparser::ast::VisitorMut for SetScopes {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+            fn split(body: &mut SetExpr) {
+                if let SetExpr::SetOperation { left, right, .. } = body {
+                    for arm in [left, right] {
+                        if matches!(arm.as_ref(), SetExpr::Select(_)) {
+                            let mut scoped = Query {
+                                with: None,
+                                body: Box::new(SetExpr::Values(sqlparser::ast::Values {
+                                    explicit_row: false,
+                                    value_keyword: false,
+                                    rows: vec![],
+                                })),
+                                order_by: None,
+                                limit_clause: None,
+                                fetch: None,
+                                locks: vec![],
+                                for_clause: None,
+                                settings: None,
+                                format_clause: None,
+                                pipe_operators: vec![],
+                            };
+                            std::mem::swap(arm, &mut scoped.body);
+                            **arm = SetExpr::Query(Box::new(scoped));
+                        } else {
+                            split(arm);
+                        }
+                    }
+                }
+            }
+            split(&mut query.body);
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = sqlparser::ast::VisitMut::visit(&mut statements, &mut SetScopes);
     // Resolve references against each SELECT's inputs, not a global set of
     // column names. A CTE/derived table exposes its projected names only.
     type Columns = HashMap<String, bool>;
@@ -127,6 +166,9 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
         let mut body = q.body.as_ref();
         while let SetExpr::SetOperation { left, .. } = body {
             body = left;
+        }
+        if let SetExpr::Query(first) = body {
+            return project(first, &scope.0);
         }
         if let SetExpr::Select(select) = body {
             for item in &select.projection {
@@ -222,9 +264,7 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
             }
         }
         let mut from = Relations::new();
-        let mut selects = Vec::new();
-        collect_set_selects(&q.body, &mut selects);
-        for select in selects {
+        if let SetExpr::Select(select) = q.body.as_ref() {
             for group in &select.from {
                 bind(group, &names, &mut from);
             }
