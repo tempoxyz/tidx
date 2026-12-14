@@ -277,6 +277,18 @@ async fn exercise_view_cli(ch: &TestClickHouse, chain_id: u64) -> anyhow::Result
             args[0]
         );
     }
+    // A name collision must fail the first DROP and leave the target intact.
+    ch.query("CREATE TABLE occupied_mv (n UInt8) ENGINE=Memory")
+        .await?;
+    ch.query("CREATE TABLE occupied (n UInt8) ENGINE=Memory")
+        .await?;
+    let response = reqwest::Client::new()
+        .delete(format!("{url}/views/occupied?chainId={chain}"))
+        .header("x-tidx-admin", "1")
+        .send()
+        .await?;
+    anyhow::ensure!(response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    anyhow::ensure!(ch.query("EXISTS TABLE occupied").await?.trim() == "1");
     Ok(())
 }
 

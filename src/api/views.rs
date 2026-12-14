@@ -402,15 +402,19 @@ pub async fn delete_view(
 
     // Drop MV first
     let drop_mv = format!("DROP VIEW IF EXISTS {}.{}", database, mv_name);
-    if clickhouse.query(&drop_mv, &[]).await.is_ok() {
-        deleted.push(mv_name);
-    }
+    clickhouse
+        .query(&drop_mv, &[])
+        .await
+        .map_err(|e| ApiError::QueryError(format!("Failed to drop view: {e}")))?;
+    deleted.push(mv_name);
 
     // Drop target table
     let drop_table = format!("DROP TABLE IF EXISTS {}.{}", database, name);
-    if clickhouse.query(&drop_table, &[]).await.is_ok() {
-        deleted.push(name);
-    }
+    clickhouse
+        .query(&drop_table, &[])
+        .await
+        .map_err(|e| ApiError::QueryError(format!("Failed to drop target table: {e}")))?;
+    deleted.push(name);
 
     Ok(Json(DeleteViewResponse { ok: true, deleted }))
 }
