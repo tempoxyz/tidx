@@ -238,15 +238,25 @@ async fn run_via_http(base_url: &str, args: &Args) -> Result<()> {
         req = req.basic_auth(user, password.as_deref());
     }
 
-    let resp = req.send().await?;
+    let mut resp = req.send().await?;
     let status = resp.status();
-    let body = resp.text().await?;
+    // Bound decoded bytes (including compressed, chunked and error responses).
+    const MAX_RESPONSE: usize = 16 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        anyhow::ensure!(
+            chunk.len() <= MAX_RESPONSE - bytes.len(),
+            "Remote response exceeds 16 MiB"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    let body = std::str::from_utf8(&bytes)?;
 
     if !status.is_success() {
         anyhow::bail!("HTTP {}: {}", status, body);
     }
 
-    let parsed: serde_json::Value = serde_json::from_str(&body)?;
+    let parsed: serde_json::Value = serde_json::from_str(body)?;
 
     if !parsed["ok"].as_bool().unwrap_or(false) {
         let err = parsed["error"].as_str().unwrap_or("Unknown error");
