@@ -83,16 +83,26 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
         }
         e
     }
-    fn binary(e: &Expr, sources: &Relations) -> bool {
+    type Scope = (Relations, Relations);
+    fn binary(e: &Expr, sources: &[Scope]) -> bool {
         match inner(e) {
             Expr::Identifier(id) => {
                 let key = id.value.to_ascii_lowercase();
-                let mut matches = sources.values().filter_map(|cols| cols.get(&key));
-                matches.next() == Some(&true) && matches.next().is_none()
+                // An inner binding shadows an outer one, including text columns.
+                for (_, from) in sources.iter().rev() {
+                    let mut matches = from.values().filter_map(|cols| cols.get(&key));
+                    if let Some(is_binary) = matches.next() {
+                        return *is_binary && matches.next().is_none();
+                    }
+                }
+                false
             }
             Expr::CompoundIdentifier(ids) if ids.len() == 2 => {
+                let alias = ids[0].value.to_ascii_lowercase();
                 sources
-                    .get(&ids[0].value.to_ascii_lowercase())
+                    .iter()
+                    .rev()
+                    .find_map(|(_, from)| from.get(&alias))
                     .and_then(|c| c.get(&ids[1].value.to_ascii_lowercase()))
                     == Some(&true)
             }
@@ -111,7 +121,8 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
         }
     }
     fn project(q: &Query, inherited: &Relations) -> Columns {
-        let (_, from) = resolve(q, inherited);
+        let scope = resolve(q, inherited);
+        let sources = std::slice::from_ref(&scope);
         let mut cols = Columns::new();
         let mut body = q.body.as_ref();
         while let SetExpr::SetOperation { left, .. } = body {
@@ -121,7 +132,7 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
             for item in &select.projection {
                 match item {
                     SelectItem::ExprWithAlias { expr, alias } => {
-                        cols.insert(alias.value.to_ascii_lowercase(), binary(expr, &from));
+                        cols.insert(alias.value.to_ascii_lowercase(), binary(expr, sources));
                     }
                     SelectItem::UnnamedExpr(e) => {
                         let id = match inner(e) {
@@ -130,11 +141,11 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
                             _ => None,
                         };
                         if let Some(i) = id {
-                            cols.insert(i.value.to_ascii_lowercase(), binary(e, &from));
+                            cols.insert(i.value.to_ascii_lowercase(), binary(e, sources));
                         }
                     }
                     SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
-                        for columns in from.values() {
+                        for columns in scope.1.values() {
                             cols.extend(columns.as_ref().clone());
                         }
                     }
@@ -221,7 +232,7 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
         (names, from)
     }
     struct Compare {
-        scopes: Vec<(Relations, Relations)>,
+        scopes: Vec<Scope>,
         starts: Vec<sqlparser::tokenizer::Location>,
     }
     impl Visitor for Compare {
@@ -236,7 +247,7 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
             ControlFlow::Continue(())
         }
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-            let from = &self.scopes.last().unwrap().1;
+            let from = &self.scopes;
             let mut mark = |e: &Expr| {
                 if let Expr::Value(value) = inner(e)
                     && let Value::SingleQuotedString(s) = &value.value
