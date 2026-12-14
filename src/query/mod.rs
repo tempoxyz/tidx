@@ -49,90 +49,227 @@ pub fn convert_hex_literals_postgres(sql: &str) -> String {
 }
 
 pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
-    use sqlparser::ast::{BinaryOperator, Value, visit_expressions};
+    use sqlparser::ast::{BinaryOperator, Value};
     if !HEX_LITERAL_RE.is_match(sql) {
         return sql.into();
     }
     let Ok(statements) = Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, sql) else {
         return sql.into();
     };
-    let mut params = HashMap::new();
+    use sqlparser::ast::{Query, Visit, Visitor};
+    // Resolve references against each SELECT's inputs, not a global set of
+    // column names. A CTE/derived table exposes its projected names only.
+    type Columns = HashMap<String, bool>;
+    type Relations = HashMap<String, Columns>;
+    fn inner(mut e: &Expr) -> &Expr {
+        while let Expr::Nested(n) = e {
+            e = n;
+        }
+        e
+    }
+    fn binary(e: &Expr, sources: &Relations) -> bool {
+        match inner(e) {
+            Expr::Identifier(id) => {
+                let key = id.value.to_ascii_lowercase();
+                let mut matches = sources.values().filter_map(|cols| cols.get(&key));
+                matches.next() == Some(&true) && matches.next().is_none()
+            }
+            Expr::CompoundIdentifier(ids) if ids.len() == 2 => {
+                sources
+                    .get(&ids[0].value.to_ascii_lowercase())
+                    .and_then(|c| c.get(&ids[1].value.to_ascii_lowercase()))
+                    == Some(&true)
+            }
+            Expr::Cast {
+                data_type: sqlparser::ast::DataType::Bytea,
+                ..
+            } => true,
+            Expr::Function(f) => matches!(
+                f.name.to_string().to_ascii_lowercase().as_str(),
+                "decode" | "abi_bytes"
+            ),
+            _ => false,
+        }
+    }
+    fn project(q: &Query, inherited: &Relations) -> Columns {
+        let (_, from) = resolve(q, inherited);
+        let mut cols = Columns::new();
+        let mut body = q.body.as_ref();
+        while let SetExpr::SetOperation { left, .. } = body {
+            body = left;
+        }
+        if let SetExpr::Select(select) = body {
+            for item in &select.projection {
+                match item {
+                    SelectItem::ExprWithAlias { expr, alias } => {
+                        cols.insert(alias.value.to_ascii_lowercase(), binary(expr, &from));
+                    }
+                    SelectItem::UnnamedExpr(e) => {
+                        let id = match inner(e) {
+                            Expr::Identifier(i) => Some(i),
+                            Expr::CompoundIdentifier(ids) => ids.last(),
+                            _ => None,
+                        };
+                        if let Some(i) = id {
+                            cols.insert(i.value.to_ascii_lowercase(), binary(e, &from));
+                        }
+                    }
+                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
+                        for columns in from.values() {
+                            cols.extend(columns.clone());
+                        }
+                    }
+                }
+            }
+        }
+        cols
+    }
+    fn resolve(q: &Query, inherited: &Relations) -> (Relations, Relations) {
+        let mut names = inherited.clone();
+        if let Some(with) = &q.with {
+            for cte in &with.cte_tables {
+                let key = cte.alias.name.value.to_ascii_lowercase();
+                let cols = names
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| project(&cte.query, &names));
+                names.insert(key, cols);
+            }
+        }
+        let mut from = Relations::new();
+        let mut selects = Vec::new();
+        collect_set_selects(&q.body, &mut selects);
+        for select in selects {
+            for group in &select.from {
+                for table in
+                    std::iter::once(&group.relation).chain(group.joins.iter().map(|j| &j.relation))
+                {
+                    match table {
+                        TableFactor::Table { name, alias, .. } => {
+                            let Some(id) = name.0.last().and_then(|v| v.as_ident()) else {
+                                continue;
+                            };
+                            let key = id.value.to_ascii_lowercase();
+                            let cols = names
+                                .get(&key)
+                                .cloned()
+                                .unwrap_or_else(|| tiered_split::binary_columns(&key));
+                            from.insert(
+                                alias
+                                    .as_ref()
+                                    .map_or(key, |a| a.name.value.to_ascii_lowercase()),
+                                cols,
+                            );
+                        }
+                        TableFactor::Derived {
+                            subquery, alias, ..
+                        } => {
+                            from.insert(
+                                alias.as_ref().map_or_else(String::new, |a| {
+                                    a.name.value.to_ascii_lowercase()
+                                }),
+                                project(subquery, &names),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        (names, from)
+    }
+    struct Compare {
+        scopes: Vec<(Relations, Relations)>,
+        starts: Vec<sqlparser::tokenizer::Location>,
+    }
+    impl Visitor for Compare {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            let scope = resolve(q, &self.scopes.last().unwrap().0);
+            self.scopes.push(scope);
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.scopes.pop();
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            let from = &self.scopes.last().unwrap().1;
+            let mut mark = |e: &Expr| {
+                if let Expr::Value(value) = inner(e)
+                    && let Value::SingleQuotedString(s) = &value.value
+                    && let Some(hex) = s.strip_prefix("0x")
+                    && hex.len() >= 40
+                    && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    self.starts.push(value.span.start);
+                }
+            };
+            match expr {
+                Expr::BinaryOp {
+                    left,
+                    op:
+                        BinaryOperator::Eq
+                        | BinaryOperator::NotEq
+                        | BinaryOperator::Gt
+                        | BinaryOperator::GtEq
+                        | BinaryOperator::Lt
+                        | BinaryOperator::LtEq,
+                    right,
+                }
+                | Expr::IsDistinctFrom(left, right)
+                | Expr::IsNotDistinctFrom(left, right) => {
+                    if binary(left, from) {
+                        mark(right);
+                    }
+                    if binary(right, from) {
+                        mark(left);
+                    }
+                }
+                Expr::InList { expr, list, .. } if binary(expr, from) => {
+                    list.iter().for_each(&mut mark);
+                }
+                Expr::Between {
+                    expr, low, high, ..
+                } if binary(expr, from) => {
+                    mark(low);
+                    mark(high);
+                }
+                Expr::Cast {
+                    expr,
+                    data_type: sqlparser::ast::DataType::Bytea,
+                    ..
+                } => mark(expr),
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut events = Relations::new();
     for sig in signatures
         .iter()
         .filter_map(|s| EventSignature::parse(s).ok())
     {
+        let mut cols = tiered_split::binary_columns("logs");
         for (i, param) in sig.params.into_iter().enumerate() {
             let binary = matches!(param.ty, AbiType::Address | AbiType::Bytes(_))
                 || (param.indexed && param.ty == AbiType::String);
-            let key = param
-                .name
-                .unwrap_or_else(|| format!("arg{i}"))
-                .to_ascii_lowercase();
-            params
-                .entry(key)
-                .and_modify(|v| *v &= binary)
-                .or_insert(binary);
+            cols.insert(
+                param
+                    .name
+                    .unwrap_or_else(|| format!("arg{i}"))
+                    .to_ascii_lowercase(),
+                binary,
+            );
         }
+        events.insert(sig.name.to_ascii_lowercase(), cols);
     }
-    let binary = |expr: &Expr| {
-        let id = match expr {
-            Expr::Identifier(id) => id,
-            Expr::CompoundIdentifier(ids) => &ids[ids.len() - 1],
-            _ => return false,
-        };
-        let key = id.value.to_ascii_lowercase();
-        params
-            .get(&key)
-            .copied()
-            .unwrap_or_else(|| tiered_split::byte_column(&key))
+    let mut visitor = Compare {
+        scopes: vec![(events, Relations::new())],
+        starts: Vec::new(),
     };
-    let mut starts = Vec::new();
-    let mut mark = |expr: &Expr| {
-        if let Expr::Value(value) = expr
-            && let Value::SingleQuotedString(s) = &value.value
-            && let Some(hex) = s.strip_prefix("0x")
-            && hex.len() >= 40
-            && hex.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            starts.push(value.span.start);
-        }
-    };
-    let _ = visit_expressions(&statements, |expr| {
-        match expr {
-            Expr::BinaryOp {
-                left,
-                op:
-                    BinaryOperator::Eq
-                    | BinaryOperator::NotEq
-                    | BinaryOperator::Gt
-                    | BinaryOperator::GtEq
-                    | BinaryOperator::Lt
-                    | BinaryOperator::LtEq,
-                right,
-            } => {
-                if binary(left) {
-                    mark(right);
-                }
-                if binary(right) {
-                    mark(left);
-                }
-            }
-            Expr::InList { expr, list, .. } if binary(expr) => list.iter().for_each(&mut mark),
-            Expr::Between {
-                expr, low, high, ..
-            } if binary(expr) => {
-                mark(low);
-                mark(high);
-            }
-            Expr::Cast {
-                expr,
-                data_type: sqlparser::ast::DataType::Bytea,
-                ..
-            } => mark(expr),
-            _ => {}
-        }
-        ControlFlow::<()>::Continue(())
-    });
+    let _ = statements.visit(&mut visitor);
+    let starts = visitor.starts;
     let mut bytes = sql.as_bytes().to_vec();
     for start in byte_indices_for_locations(sql, &starts)
         .into_iter()

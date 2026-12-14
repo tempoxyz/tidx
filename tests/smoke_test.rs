@@ -2577,3 +2577,23 @@ async fn regression_hex_and_bytes() {
         serde_json::json!([[address, address, true]])
     );
 }
+
+#[tokio::test]
+async fn regression_binary_aliases() {
+    let db = TestDb::empty().await;
+    let h = "11".repeat(32);
+    for sql in [
+        format!(
+            "WITH q AS (SELECT decode('{h}','hex') AS owner) SELECT * FROM q WHERE (owner)=('0x{h}')"
+        ),
+        format!(
+            "SELECT * FROM (SELECT decode('{h}','hex') AS h) t WHERE t.h IS NOT DISTINCT FROM '0x{h}'"
+        ),
+        format!("SELECT * FROM (SELECT '0x{h}' AS hash) t WHERE hash='0x{h}'"),
+    ] {
+        let result = execute_query_postgres(&db.pool, &sql, &[], &default_options())
+            .await
+            .unwrap();
+        assert_eq!(result.rows.len(), 1, "{sql}");
+    }
+}

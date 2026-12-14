@@ -96,12 +96,12 @@ use ColKind::{Blocked, Hex, Num, NumText, Selector, Text, Ts};
 /// Per-table column kinds, mirroring `db/*.sql` against `db/clickhouse/*.sql`.
 /// Columns absent here (e.g. ClickHouse-only `receipts.type`/`fee_token`)
 /// don't resolve, making any query that references them ineligible.
-pub(super) fn byte_column(name: &str) -> bool {
-    CORE_TABLES
+pub(super) fn binary_columns(table: &str) -> HashMap<String, bool> {
+    core_columns(table)
+        .unwrap_or_default()
         .iter()
-        .filter_map(|table| core_columns(table))
-        .flatten()
-        .any(|(col, kind)| *col == name && matches!(kind, Hex | Selector))
+        .map(|(name, kind)| ((*name).to_string(), matches!(kind, Hex | Selector)))
+        .collect()
 }
 
 fn core_columns(table: &str) -> Option<&'static [(&'static str, ColKind)]> {
