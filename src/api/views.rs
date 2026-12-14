@@ -173,63 +173,42 @@ pub async fn list_views(
 
     let database = format!("analytics_{}", params.chain_id);
 
-    // Query system.tables for views in analytics database
+    // One bounded read regardless of the number of views. Never interpolate
+    // catalog identifiers back into a second statement.
     let sql = format!(
-        "SELECT name, engine FROM system.tables WHERE database = '{}' AND engine IN ('View', 'MaterializedView') ORDER BY name",
-        database
+        "SELECT t.name, t.engine, c.name, c.type FROM system.tables AS t
+         LEFT JOIN system.columns AS c ON c.database=t.database AND c.table=t.name
+         WHERE t.database='{database}' AND t.engine IN ('View','MaterializedView')
+         ORDER BY t.name, c.position"
     );
-
     let result = clickhouse
-        .query(&sql, &[])
+        .query_with_timeout(&sql, &[], 10_000)
         .await
         .map_err(|e| ApiError::QueryError(e.to_string()))?;
-
-    let mut views = Vec::new();
+    let mut views: Vec<ViewInfo> = Vec::new();
     for row in &result.rows {
-        let name = row
-            .first()
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let engine = row
-            .get(1)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        // Get columns for this view
-        let columns_sql = format!(
-            "SELECT name, type FROM system.columns WHERE database = '{}' AND table = '{}' ORDER BY position",
-            database, name
-        );
-        let columns_result = clickhouse
-            .query(&columns_sql, &[])
-            .await
-            .map_err(|e| ApiError::QueryError(e.to_string()))?;
-
-        let columns: Vec<ColumnInfo> = columns_result
-            .rows
-            .iter()
-            .map(|col_row| ColumnInfo {
-                name: col_row
-                    .first()
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                col_type: col_row
-                    .get(1)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-            })
-            .collect();
-
-        views.push(ViewInfo {
-            name,
-            engine,
-            database: database.clone(),
-            columns,
-        });
+        let [name, engine, column, ty] = row.as_slice() else {
+            return Err(ApiError::QueryError("Unexpected catalog row".into()));
+        };
+        let name = name.as_str().unwrap_or_default();
+        if views.last().is_none_or(|view| view.name != name) {
+            views.push(ViewInfo {
+                name: name.to_owned(),
+                engine: engine.as_str().unwrap_or_default().to_owned(),
+                database: database.clone(),
+                columns: vec![],
+            });
+        }
+        if let Some(column) = column.as_str().filter(|c| !c.is_empty()) {
+            views
+                .last_mut()
+                .expect("view just inserted")
+                .columns
+                .push(ColumnInfo {
+                    name: column.to_owned(),
+                    col_type: ty.as_str().unwrap_or_default().to_owned(),
+                });
+        }
     }
 
     Ok(Json(ListViewsResponse { ok: true, views }))
@@ -472,7 +451,7 @@ pub async fn get_view(
         database, name
     );
     let result = clickhouse
-        .query(&sql, &[])
+        .query_with_timeout(&sql, &[], 10000)
         .await
         .map_err(|e| ApiError::QueryError(e.to_string()))?;
 
@@ -495,9 +474,10 @@ pub async fn get_view(
     // Get row count
     let count_sql = format!("SELECT count() FROM {}.{}", database, name);
     let row_count = clickhouse
-        .query(&count_sql, &[])
+        .query_with_timeout(&count_sql, &[], 10000)
         .await
-        .map_or(0, |result| count_value(&result));
+        .map(|result| count_value(&result))
+        .map_err(|e| ApiError::QueryError(e.to_string()))?;
 
     Ok(Json(GetViewResponse {
         ok: true,

@@ -215,7 +215,12 @@ impl ClickHouseEngine {
         timeout_ms: u64,
     ) -> Result<QueryResult> {
         let sql = Self::prepare_query(sql, signatures)?;
-        self.execute_prepared_query(&sql, Some(timeout_ms)).await
+        self.execute_prepared_query_with_settings(
+            &sql,
+            Some(timeout_ms),
+            &[("max_memory_usage", &MAX_USER_QUERY_MEMORY_BYTES.to_string())],
+        )
+        .await
     }
 
     fn prepare_query(sql: &str, signatures: &[&str]) -> Result<String> {

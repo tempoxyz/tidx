@@ -335,22 +335,35 @@ fn build_router(state: AppState, mode: ApiMode) -> Router<()> {
         );
     }
 
+    // Share admission with /query and bound the entire catalog walk, not
+    // just each individual ClickHouse statement.
+    let budget = axum::middleware::from_fn_with_state(state.query_permits.clone(), view_budget);
+    let list = get(views::list_views).layer::<_, Infallible>(budget.clone());
+    let detail = get(views::get_view).layer::<_, Infallible>(budget);
     router = match mode {
-        ApiMode::Serve => router
-            .route("/views", get(views::list_views))
-            .route("/views/{name}", get(views::get_view)),
+        ApiMode::Serve => router.route("/views", list).route("/views/{name}", detail),
         ApiMode::Full | ApiMode::Sync => router
-            .route("/views", get(views::list_views).post(views::create_view))
-            .route(
-                "/views/{name}",
-                get(views::get_view).delete(views::delete_view),
-            ),
+            .route("/views", list.post(views::create_view))
+            .route("/views/{name}", detail.delete(views::delete_view)),
     };
 
     router
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+async fn view_budget(
+    State(permits): State<Arc<Semaphore>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Ok(_permit) = permits.try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    tokio::time::timeout(Duration::from_secs(10), next.run(req))
+        .await
+        .unwrap_or_else(|_| StatusCode::GATEWAY_TIMEOUT.into_response())
 }
 
 /// Fails while a realtime sync tick in this process has been stuck for
