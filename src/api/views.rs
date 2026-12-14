@@ -174,24 +174,24 @@ pub async fn list_views(
 
     let database = format!("analytics_{}", params.chain_id);
 
-    // Page large catalogs under the same request deadline. Never interpolate
-    // catalog identifiers back into a second statement.
+    // Seek past the last column instead of counting rows: DDL on earlier
+    // views must not shift the page boundary. Encode names as data, not SQL.
     const PAGE: usize = 2048;
     let mut views: Vec<ViewInfo> = Vec::new();
-    let mut offset = 0;
+    let mut after = String::new();
     loop {
         let sql = format!(
-            "SELECT t.name, t.engine, c.name, c.type FROM system.tables AS t
+            "SELECT t.name, t.engine, c.name, c.type, toUInt32(c.position) FROM system.tables AS t
          LEFT JOIN system.columns AS c ON c.database=t.database AND c.table=t.name
          WHERE t.database='{database}' AND t.engine IN ('View','MaterializedView')
-         ORDER BY t.name, c.position LIMIT {PAGE} OFFSET {offset}"
+         {after} ORDER BY t.name, c.position LIMIT {PAGE}"
         );
         let result = clickhouse
             .query_with_timeout(&sql, &[], 10_000)
             .await
             .map_err(|e| ApiError::QueryError(e.to_string()))?;
         for row in &result.rows {
-            let [name, engine, column, ty] = row.as_slice() else {
+            let [name, engine, column, ty, _] = row.as_slice() else {
                 return Err(ApiError::QueryError("Unexpected catalog row".into()));
             };
             let name = name.as_str().unwrap_or_default();
@@ -218,7 +218,14 @@ pub async fn list_views(
         if result.rows.len() < PAGE {
             break;
         }
-        offset += PAGE;
+        let row = &result.rows[PAGE - 1];
+        let (Some(name), Some(position)) = (row[0].as_str(), row[4].as_u64()) else {
+            return Err(ApiError::QueryError("Invalid catalog cursor".into()));
+        };
+        after = format!(
+            "AND (t.name, c.position) > (unhex('{}'), {position})",
+            hex::encode(name)
+        );
     }
     Ok(Json(ListViewsResponse { ok: true, views }))
 }

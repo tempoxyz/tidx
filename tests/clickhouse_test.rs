@@ -251,12 +251,25 @@ async fn exercise_view_cli(ch: &TestClickHouse, chain_id: u64) -> anyhow::Result
                 !repeat.status.success(),
                 "duplicate create should fail before backfill"
             );
+            // Cross a page boundary inside a single view.
+            let fields = (0..2050)
+                .map(|i| format!("{i} AS field{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            ch.query(&format!("CREATE VIEW wide_catalog AS SELECT {fields}"))
+                .await?;
             let listing = reqwest::get(format!("{url}/views?chainId={chain}"))
                 .await?
                 .error_for_status()?
                 .json::<serde_json::Value>()
                 .await?;
             anyhow::ensure!(listing["views"][0]["name"] == "cli_blocks_mv", "{listing}");
+            let columns = listing["views"][1]["columns"].as_array().unwrap();
+            assert_eq!(columns.len(), 2050);
+            for (index, column) in columns.iter().enumerate() {
+                assert_eq!(column["name"], format!("field{index}"));
+            }
+            ch.query("DROP VIEW wide_catalog").await?;
             let view = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
                 .args(["views", "--url", &url, "get"])
                 .args(["--chain-id", &chain, "cli_blocks"])
