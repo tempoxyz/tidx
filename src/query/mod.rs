@@ -60,7 +60,23 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
     // Resolve references against each SELECT's inputs, not a global set of
     // column names. A CTE/derived table exposes its projected names only.
     type Columns = HashMap<String, bool>;
-    type Relations = HashMap<String, Columns>;
+    type Relations = HashMap<String, Arc<Columns>>;
+    fn bytea(ty: &sqlparser::ast::DataType) -> bool {
+        use sqlparser::ast::DataType;
+        match ty {
+            DataType::Bytea => true,
+            DataType::Custom(name, _) => {
+                let names: Vec<_> = name
+                    .0
+                    .iter()
+                    .filter_map(|p| p.as_ident())
+                    .map(validator::postgres_relation_key)
+                    .collect();
+                names == ["bytea"] || names == ["pg_catalog", "bytea"]
+            }
+            _ => false,
+        }
+    }
     fn inner(mut e: &Expr) -> &Expr {
         while let Expr::Nested(n) = e {
             e = n;
@@ -80,10 +96,12 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
                     .and_then(|c| c.get(&ids[1].value.to_ascii_lowercase()))
                     == Some(&true)
             }
-            Expr::Cast {
-                data_type: sqlparser::ast::DataType::Bytea,
-                ..
-            } => true,
+            Expr::Cast { data_type, .. } => bytea(data_type),
+            Expr::TypedString(typed) => bytea(&typed.data_type),
+            Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("coalesce") => {
+                use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+                matches!(&f.args,FunctionArguments::List(list) if list.args.iter().any(|arg| matches!(arg,FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) if binary(e,sources))))
+            }
             Expr::Function(f) => matches!(
                 f.name.to_string().to_ascii_lowercase().as_str(),
                 "decode" | "abi_bytes"
@@ -116,7 +134,7 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
                     }
                     SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
                         for columns in from.values() {
-                            cols.extend(columns.clone());
+                            cols.extend(columns.as_ref().clone());
                         }
                     }
                 }
@@ -132,7 +150,7 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
                 let cols = names
                     .get(&key)
                     .cloned()
-                    .unwrap_or_else(|| project(&cte.query, &names));
+                    .unwrap_or_else(|| Arc::new(project(&cte.query, &names)));
                 names.insert(key, cols);
             }
         }
@@ -153,7 +171,7 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
                             let cols = names
                                 .get(&key)
                                 .cloned()
-                                .unwrap_or_else(|| tiered_split::binary_columns(&key));
+                                .unwrap_or_else(|| Arc::new(tiered_split::binary_columns(&key)));
                             from.insert(
                                 alias
                                     .as_ref()
@@ -168,7 +186,7 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
                                 alias.as_ref().map_or_else(String::new, |a| {
                                     a.name.value.to_ascii_lowercase()
                                 }),
-                                project(subquery, &names),
+                                Arc::new(project(subquery, &names)),
                             );
                         }
                         _ => {}
@@ -236,10 +254,24 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
                     mark(high);
                 }
                 Expr::Cast {
-                    expr,
-                    data_type: sqlparser::ast::DataType::Bytea,
-                    ..
-                } => mark(expr),
+                    expr, data_type, ..
+                } if bytea(data_type) => mark(expr),
+                Expr::TypedString(typed) if bytea(&typed.data_type) => {
+                    mark(&Expr::Value(typed.value.clone()));
+                }
+                Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. }
+                    if binary(left, from) =>
+                {
+                    match inner(right) {
+                        Expr::Array(array) => array.elem.iter().for_each(&mut mark),
+                        Expr::Cast { expr, .. } => {
+                            if let Expr::Array(array) = inner(expr) {
+                                array.elem.iter().for_each(&mut mark);
+                            }
+                        }
+                        _ => mark(right),
+                    }
+                }
                 _ => {}
             }
             ControlFlow::Continue(())
@@ -252,8 +284,15 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
     {
         let mut cols = tiered_split::binary_columns("logs");
         for (i, param) in sig.params.into_iter().enumerate() {
-            let binary = matches!(param.ty, AbiType::Address | AbiType::Bytes(_))
-                || (param.indexed && param.ty == AbiType::String);
+            let binary = match param.ty {
+                AbiType::Uint(_) | AbiType::Int(_) | AbiType::Bool => false,
+                AbiType::String => param.indexed,
+                AbiType::Address
+                | AbiType::Bytes(_)
+                | AbiType::Tuple(_)
+                | AbiType::FixedArray(..)
+                | AbiType::DynamicArray(_) => true,
+            };
             cols.insert(
                 param
                     .name
@@ -262,7 +301,7 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
                 binary,
             );
         }
-        events.insert(sig.name.to_ascii_lowercase(), cols);
+        events.insert(sig.name.to_ascii_lowercase(), Arc::new(cols));
     }
     let mut visitor = Compare {
         scopes: vec![(events, Relations::new())],

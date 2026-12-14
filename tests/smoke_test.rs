@@ -2590,6 +2590,9 @@ async fn regression_binary_aliases() {
             "SELECT * FROM (SELECT decode('{h}','hex') AS h) t WHERE t.h IS NOT DISTINCT FROM '0x{h}'"
         ),
         format!("SELECT * FROM (SELECT '0x{h}' AS hash) t WHERE hash='0x{h}'"),
+        format!("SELECT 1 WHERE COALESCE(decode('{h}','hex'),NULL)='0x{h}'"),
+        format!("SELECT 1 WHERE BYTEA '0x{h}'=decode('{h}','hex')"),
+        format!("SELECT 1 WHERE '0x{h}'::pg_catalog.bytea=decode('{h}','hex')"),
     ] {
         let result = execute_query_postgres(&db.pool, &sql, &[], &default_options())
             .await
