@@ -169,6 +169,14 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
             Expr::Cast { data_type, .. } => bytea(data_type),
             Expr::TypedString(typed) => bytea(&typed.data_type),
             Expr::Substring { expr, .. } => binary(expr, sources),
+            Expr::Case {
+                conditions,
+                else_result,
+                ..
+            } => {
+                conditions.iter().any(|arm| binary(&arm.result, sources))
+                    || else_result.as_deref().is_some_and(|e| binary(e, sources))
+            }
             Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("coalesce") => {
                 use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
                 matches!(&f.args,FunctionArguments::List(list) if list.args.iter().any(|arg| matches!(arg,FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) if binary(e,sources))))
@@ -357,6 +365,54 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
         }
         from
     }
+    fn mark_hex(e: &Expr, starts: &mut Vec<sqlparser::tokenizer::Location>) {
+        if let Expr::Value(value) = inner(e)
+            && let Value::SingleQuotedString(s) = &value.value
+            && let Some(hex) = s.strip_prefix("0x")
+            && hex.len() >= 40
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            starts.push(value.span.start);
+        }
+    }
+    // PostgreSQL resolves set-operation types by output position. Do not
+    // guess positions after a wildcard, or change text in adjacent columns.
+    fn set_literals(
+        q: &Query,
+        names: &Relations,
+        starts: &mut Vec<sqlparser::tokenizer::Location>,
+    ) {
+        if !matches!(&*q.body, SetExpr::SetOperation { .. }) {
+            return;
+        }
+        let mut arms = Vec::new();
+        collect_set_selects(&q.body, &mut arms);
+        let mut outputs: Vec<(bool, Vec<&Expr>)> = Vec::new();
+        for arm in arms {
+            let scope = [(Relations::new(), inputs(arm, names))];
+            for (index, item) in arm.projection.iter().enumerate() {
+                let expr = match item {
+                    SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+                    _ => return,
+                };
+                if index == outputs.len() {
+                    outputs.push((false, vec![]));
+                }
+                let (is_binary, values) = &mut outputs[index];
+                *is_binary |= binary(expr, &scope);
+                if matches!(inner(expr), Expr::Value(_)) {
+                    values.push(expr);
+                }
+            }
+        }
+        for (is_binary, values) in outputs {
+            if is_binary {
+                for value in values {
+                    mark_hex(value, starts);
+                }
+            }
+        }
+    }
     struct Compare {
         scopes: Vec<Scope>,
         starts: Vec<sqlparser::tokenizer::Location>,
@@ -365,6 +421,7 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
         type Break = ();
         fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
             let scope = resolve(q, &self.scopes.last().unwrap().0);
+            set_literals(q, &scope.0, &mut self.starts);
             self.scopes.push(scope);
             ControlFlow::Continue(())
         }
@@ -385,16 +442,7 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
                 scope.active = Some(range.clone());
             }
             let from = &self.scopes;
-            let mut mark = |e: &Expr| {
-                if let Expr::Value(value) = inner(e)
-                    && let Value::SingleQuotedString(s) = &value.value
-                    && let Some(hex) = s.strip_prefix("0x")
-                    && hex.len() >= 40
-                    && hex.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    self.starts.push(value.span.start);
-                }
-            };
+            let mut mark = |e: &Expr| mark_hex(e, &mut self.starts);
             match expr {
                 Expr::BinaryOp {
                     left,
@@ -409,6 +457,16 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
                 }
                 | Expr::IsDistinctFrom(left, right)
                 | Expr::IsNotDistinctFrom(left, right) => {
+                    if let (Expr::Tuple(a), Expr::Tuple(b)) = (inner(left), inner(right)) {
+                        for (l, r) in a.iter().zip(b) {
+                            if binary(l, from) {
+                                mark(r);
+                            }
+                            if binary(r, from) {
+                                mark(l);
+                            }
+                        }
+                    }
                     if binary(left, from) {
                         mark(right);
                     }
@@ -424,20 +482,47 @@ pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
                         mark(r#in);
                     }
                 }
-                Expr::Case {
-                    operand: Some(operand),
-                    conditions,
-                    ..
-                } => {
-                    if binary(operand, from) {
-                        for arm in conditions {
-                            mark(&arm.condition);
+                Expr::Function(f)
+                    if f.name.to_string().eq_ignore_ascii_case("coalesce")
+                        && binary(expr, from) =>
+                {
+                    use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+                    if let FunctionArguments::List(list) = &f.args {
+                        for arg in &list.args {
+                            if let FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) = arg {
+                                mark(value);
+                            }
                         }
-                    } else if conditions.iter().any(|arm| binary(&arm.condition, from)) {
-                        mark(operand);
                     }
                 }
-                Expr::InList { expr, list, .. } if binary(expr, from) => {
+                Expr::Case {
+                    operand,
+                    conditions,
+                    else_result,
+                    ..
+                } => {
+                    if let Some(operand) = operand {
+                        if binary(operand, from) {
+                            for arm in conditions {
+                                mark(&arm.condition);
+                            }
+                        } else if conditions.iter().any(|arm| binary(&arm.condition, from)) {
+                            mark(operand);
+                        }
+                    }
+                    if binary(expr, from) {
+                        for arm in conditions {
+                            mark(&arm.result);
+                        }
+                        if let Some(otherwise) = else_result {
+                            mark(otherwise);
+                        }
+                    }
+                }
+                Expr::InList { expr, list, .. }
+                    if binary(expr, from) || list.iter().any(|e| binary(e, from)) =>
+                {
+                    mark(expr);
                     list.iter().for_each(&mut mark);
                 }
                 Expr::Between {

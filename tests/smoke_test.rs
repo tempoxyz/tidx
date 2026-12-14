@@ -2584,6 +2584,17 @@ async fn regression_binary_aliases() {
     let h = "11".repeat(32);
     let address = "11".repeat(20);
     for sql in [
+        format!("SELECT 1 WHERE octet_length(COALESCE(NULL::bytea,'0x{h}'))=32"),
+        format!("SELECT 1 WHERE octet_length(CASE WHEN true THEN '0x{h}' ELSE NULL::bytea END)=32"),
+        format!(
+            "SELECT 1 WHERE octet_length(CASE WHEN false THEN NULL::bytea ELSE '0x{h}' END)=32"
+        ),
+        format!(
+            "SELECT 1 FROM (SELECT NULL::bytea AS v, '0x{h}'::text AS t UNION ALL SELECT '0x{h}', '0x{h}') u WHERE octet_length(v)=32 AND octet_length(t)=66"
+        ),
+        format!("SELECT 1 WHERE octet_length(COALESCE(NULL::text,'0x{h}'))=66"),
+        format!("SELECT 1 WHERE '0x{h}' IN (decode('{h}','hex'), NULL)"),
+        format!("SELECT 1 WHERE (decode('{h}','hex'),1)=('0x{h}',1)"),
         format!(
             "SELECT 1 FROM (SELECT decode('{h}','hex') AS hash) a JOIN (SELECT 1 AS n) b ON hash='0x{h}' CROSS JOIN (SELECT 'text' AS hash) c"
         ),
