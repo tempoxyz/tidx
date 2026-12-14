@@ -181,6 +181,20 @@ async fn exercise_view_cli(ch: &TestClickHouse, chain_id: u64) -> anyhow::Result
         )
         .await
     });
+    ch.create_mock_logs_table().await?;
+    let created = reqwest::Client::new()
+        .post(format!("{url}/views"))
+        .header(api::ADMIN_MUTATION_HEADER, "1")
+        .json(&serde_json::json!({
+            "chainId": chain_id, "engine":"MergeTree()", "name":"sorted_payload",
+            "signature":"Payload(bytes payload)", "orderBy":["sort_key"],
+            "sql":"SELECT payload AS sort_key FROM Payload"
+        }))
+        .send()
+        .await?;
+    anyhow::ensure!(created.status().is_success(), "{}", created.text().await?);
+    let ty = ch.query("SELECT type FROM system.columns WHERE database=currentDatabase() AND table='sorted_payload' AND name='sort_key'").await?;
+    assert_eq!(ty.trim(), "Nullable(String)");
     let chain = chain_id.to_string();
     for command in ["get", "delete"] {
         let invalid_name = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
