@@ -543,7 +543,7 @@ fn apply_event_signature_ctes(
     );
     let ctes: Vec<String> = match dialect {
         EventCteDialect::Postgres => {
-            let used_columns = extract_column_references(&rewritten_sql);
+            let used_columns = projection_columns(&rewritten_sql);
             let filter = if used_columns.is_empty() {
                 None
             } else {
@@ -560,7 +560,7 @@ fn apply_event_signature_ctes(
             .map(|(sig, pushdown)| sig.to_cte_sql_clickhouse_with_pushdown(None, pushdown))
             .collect(),
         EventCteDialect::Tiered => {
-            let used_columns = extract_column_references(&rewritten_sql);
+            let used_columns = projection_columns(&rewritten_sql);
             let filter = if used_columns.is_empty() {
                 None
             } else {
@@ -612,16 +612,44 @@ fn normalize_event_table_references(sigs: &[EventSignature], sql: &str) -> Strin
         .iter()
         .map(|sig| (sig.name.to_lowercase(), sig.name.as_str()))
         .collect();
-    let alternatives: Vec<String> = sigs
+    // Only replace actual relation tokens. Formatting the entire AST can
+    // change string escapes; matching words also rewrites aliases and data.
+    let Ok(statements) = Parser::parse_sql(&GenericDialect {}, sql)
+        .or_else(|_| Parser::parse_sql(&ClickHouseDialect {}, sql))
+    else {
+        return sql.to_owned();
+    };
+    let mut edits = Vec::new();
+    let _ = sqlparser::ast::visit_relations(&statements, |relation| {
+        if relation.0.len() == 1
+            && let Some(id) = relation.0[0].as_ident()
+            && id.quote_style.is_none()
+            && let Some(name) = names.get(&id.value.to_lowercase())
+            && id.value != *name
+        {
+            edits.push((id.span, *name));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    edits.sort_unstable_by_key(|(span, _)| span.start);
+    let locations = edits
         .iter()
-        .map(|sig| regex_lite::escape(&sig.name))
-        .collect();
-    let re = regex_lite::Regex::new(&format!(r"(?i)\b(?:{})\b", alternatives.join("|")))
-        .expect("escaped event names form a valid regex");
-    re.replace_all(sql, |caps: &regex_lite::Captures<'_>| {
-        names[&caps[0].to_lowercase()].to_string()
-    })
-    .into_owned()
+        .flat_map(|(span, _)| [span.start, span.end])
+        .collect::<Vec<_>>();
+    let positions = super::byte_indices_for_locations(sql, &locations);
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0;
+    for ((_, name), pos) in edits.into_iter().zip(positions.chunks_exact(2)) {
+        if let (Some(start), Some(end)) = (pos[0], pos[1])
+            && start >= last
+        {
+            out.push_str(&sql[last..start]);
+            out.push_str(name);
+            last = end;
+        }
+    }
+    out.push_str(&sql[last..]);
+    out
 }
 
 struct UserWithInfo {
@@ -745,9 +773,36 @@ pub(crate) fn byte_index_for_location(sql: &str, location: Location) -> Option<u
     }
 }
 
+// Empty means keep all decoded columns. Only a projection wildcard
+// expands the output; COUNT(*) and arithmetic do not.
+fn projection_columns(sql: &str) -> HashSet<String> {
+    references(sql, true)
+}
+struct Wildcard;
+impl Visitor for Wildcard {
+    type Break = ();
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        let mut selects = Vec::new();
+        super::collect_set_selects(&query.body, &mut selects);
+        if selects.iter().any(|select| {
+            select
+                .projection
+                .iter()
+                .any(super::set_item_expands_columns)
+        }) {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+pub fn extract_column_references(sql: &str) -> HashSet<String> {
+    references(sql, false)
+}
+
 /// Extract all column/identifier references from a SQL query.
 /// Returns a set of lowercase column names referenced in the query.
-pub fn extract_column_references(sql: &str) -> HashSet<String> {
+fn references(sql: &str, pruning: bool) -> HashSet<String> {
     let mut columns = HashSet::new();
 
     let dialect = GenericDialect {};
@@ -755,6 +810,9 @@ pub fn extract_column_references(sql: &str) -> HashSet<String> {
         return columns;
     };
 
+    if pruning && statements.visit(&mut Wildcard).is_break() {
+        return columns;
+    }
     for stmt in &statements {
         let _ = visit_expressions(stmt, |expr| {
             extract_idents_from_expr(expr, &mut columns);
@@ -1849,9 +1907,27 @@ mod tests {
         )
         .unwrap();
         assert!(
-            sql.ends_with("SELECT Deposited, redeemeds FROM Deposited JOIN Redeemed ON true"),
+            sql.ends_with("SELECT deposited, redeemeds FROM Deposited JOIN Redeemed ON true"),
             "{sql}"
         );
+    }
+
+    #[test]
+    fn event_projection_and_join_scope() {
+        let one = "One(address indexed owner,uint256 amount)";
+        let two = "Two(uint256 indexed id,address indexed owner,uint256 amount)";
+        let sql = r#"SELECT a.*, 'one' AS two FROM one a JOIN two b ON a.owner=b.owner WHERE b.owner='0x1111111111111111111111111111111111111111'"#;
+        for sigs in [[one, two], [two, one]] {
+            let result = apply_event_signature_ctes_postgres(sql, &sigs).unwrap();
+            assert!(
+                result.ends_with(
+                    &sql.replace("FROM one", "FROM One")
+                        .replace("JOIN two", "JOIN Two")
+                ),
+                "{result}"
+            );
+            assert!(result.contains("amount"));
+        }
     }
 
     #[test]
