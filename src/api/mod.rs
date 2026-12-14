@@ -152,22 +152,34 @@ pub fn parse_cidrs(cidrs: &[String]) -> AnyhowResult<Vec<(IpAddr, u8)>> {
             let prefix: u8 = prefix
                 .parse()
                 .map_err(|e| anyhow!("Invalid CIDR '{cidr}': invalid prefix: {e}"))?;
-            match ip {
+            let (network, bits) = match ip {
                 IpAddr::V4(_) if prefix > 32 => {
                     Err(anyhow!("Invalid CIDR '{cidr}': IPv4 prefix exceeds 32"))
                 }
                 IpAddr::V6(_) if prefix > 128 => {
                     Err(anyhow!("Invalid CIDR '{cidr}': IPv6 prefix exceeds 128"))
                 }
+                IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => {
+                    let bits = prefix.checked_sub(96).ok_or_else(|| {
+                        anyhow!("Invalid mapped IPv4 CIDR '{cidr}': prefix must be at least 96")
+                    })?;
+                    Ok((ip.to_canonical(), bits))
+                }
                 _ => Ok((ip, prefix)),
-            }
+            }?;
+            let aligned = match network {
+                IpAddr::V4(v4) => u32::from(v4).trailing_zeros() >= 32 - u32::from(bits),
+                IpAddr::V6(v6) => u128::from(v6).trailing_zeros() >= 128 - u32::from(bits),
+            };
+            anyhow::ensure!(aligned, "Invalid CIDR '{cidr}': network has host bits set");
+            Ok((network, bits))
         })
         .collect()
 }
 
 /// Check if an IP is within a CIDR range
 fn ip_in_cidr(ip: &IpAddr, network: &IpAddr, prefix_len: u8) -> bool {
-    match (ip, network) {
+    match (&ip.to_canonical(), network) {
         (IpAddr::V4(ip), IpAddr::V4(net)) => {
             if prefix_len > 32 {
                 return false;
@@ -1129,10 +1141,25 @@ mod tests {
     }
 
     #[test]
-    fn test_http_config_default_trusts_only_loopback() {
+    fn test_default_trust_and_mapped_peers() {
         let parsed = parse_cidrs(&HttpConfig::default().trusted_cidrs).unwrap();
-        assert!(parsed.contains(&("127.0.0.1".parse().unwrap(), 32)));
-        assert!(parsed.contains(&("::1".parse().unwrap(), 128)));
+        assert_eq!(parsed, [] as [(IpAddr, u8); 0]);
+        for bad in [
+            "::ffff:127.0.0.1/32",
+            "::ffff:192.0.2.1/120",
+            "10.1.2.3/8",
+            "::1/64",
+        ] {
+            assert!(parse_cidrs(&[bad.into()]).is_err());
+        }
+        let (net, bits) = parse_cidrs(&["::ffff:192.0.2.0/120".into()]).unwrap()[0];
+        assert!(ip_in_cidr(&"::ffff:192.0.2.1".parse().unwrap(), &net, bits));
+        assert!(!ip_in_cidr(&"192.0.3.1".parse().unwrap(), &net, bits));
+        assert!(!ip_in_cidr(
+            &"::ffff:192.0.2.1".parse().unwrap(),
+            &"::".parse().unwrap(),
+            0
+        ));
     }
 
     #[test]
