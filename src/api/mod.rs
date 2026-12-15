@@ -24,7 +24,6 @@ use axum::{
 use chrono::Utc;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
-use tower::limit::GlobalConcurrencyLimitLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
@@ -317,8 +316,9 @@ fn build_router(state: AppState, mode: ApiMode) -> Router<()> {
     if mode != ApiMode::Sync {
         router = router.route(
             "/query",
-            get(handle_query).layer(GlobalConcurrencyLimitLayer::with_semaphore(
+            get(handle_query).layer(axum::middleware::from_fn_with_state(
                 state.query_permits.clone(),
+                limit_query,
             )),
         );
     }
@@ -527,6 +527,19 @@ struct QueryResponse {
     #[serde(flatten)]
     result: QueryResult,
     ok: bool,
+}
+
+async fn limit_query(
+    State(permits): State<Arc<Semaphore>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Ok(permit) = permits.acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    crate::service::QUERY_PERMIT
+        .scope(Arc::new(permit), next.run(request))
+        .await
 }
 
 async fn handle_query(
@@ -910,27 +923,35 @@ async fn handle_query_live(
 /// starts, so each statement the stream runs afterwards takes a permit from
 /// the same budget for as long as it executes.
 async fn execute_live_query(
-    permits: &Semaphore,
+    permits: &Arc<Semaphore>,
     pool: &Pool,
     sql: &str,
     signatures: &[&str],
     options: &QueryOptions,
 ) -> AnyhowResult<QueryResult> {
-    let _permit = permits.acquire().await?;
-    crate::service::execute_query_postgres(pool, sql, signatures, options).await
+    let permit = Arc::new(permits.clone().acquire_owned().await?);
+    crate::service::QUERY_PERMIT
+        .scope(
+            permit,
+            crate::service::execute_query_postgres(pool, sql, signatures, options),
+        )
+        .await
 }
 
 /// Runs a prepared block query under the same API query permit budget.
 async fn execute_live_block_query(
-    permits: &Semaphore,
+    permits: &Arc<Semaphore>,
     pool: &Pool,
     query: &PostgresQuery,
     block_num: i64,
     options: &QueryOptions,
 ) -> AnyhowResult<QueryResult> {
-    let _permit = permits.acquire().await?;
-    query
-        .execute(pool, &[(&block_num, Type::INT8)], options)
+    let permit = Arc::new(permits.clone().acquire_owned().await?);
+    crate::service::QUERY_PERMIT
+        .scope(
+            permit,
+            query.execute(pool, &[(&block_num, Type::INT8)], options),
+        )
         .await
 }
 

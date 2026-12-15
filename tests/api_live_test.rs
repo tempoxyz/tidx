@@ -874,3 +874,156 @@ async fn test_live_stream_closes_after_max_duration() {
         "should close with duration limit error: {body_str}"
     );
 }
+
+#[tokio::test]
+#[serial(db)]
+async fn disconnected_queries_keep_the_permit_until_postgres_drains() {
+    use futures::StreamExt;
+
+    let db = TestDb::empty().await;
+    db.truncate_all().await;
+    let observer = db.pool.get().await.unwrap();
+    for (live, per_block) in [(false, false), (true, false), (true, true)] {
+        // A session-local view makes an allowed SELECT block during execution,
+        // not during prepare. Fast recycling preserves it between checkouts.
+        let config = std::env::var("DATABASE_URL").unwrap().parse().unwrap();
+        let manager = deadpool_postgres::Manager::new(config, tokio_postgres::NoTls);
+        let pool = tidx::db::Pool::builder(manager)
+            .max_size(1)
+            .build()
+            .unwrap();
+        let client = pool.get().await.unwrap();
+        let pid: i32 = client
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let slow =
+            "CREATE OR REPLACE TEMP VIEW txs AS SELECT 1::bigint AS block_num FROM pg_sleep(1)";
+        client
+            .batch_execute(if per_block {
+                "CREATE TEMP VIEW txs AS SELECT 1::bigint AS block_num"
+            } else {
+                slow
+            })
+            .await
+            .unwrap();
+        drop(client);
+
+        let broadcaster = Arc::new(Broadcaster::new());
+        let (pools, chain) = make_pools(pool.clone());
+        let http = HttpConfig {
+            max_concurrent_queries: 1,
+            ..Default::default()
+        };
+        let mut app = make_test_service_with_config(pools, chain, broadcaster.clone(), &http).await;
+        let request = app.call(Request::builder()
+            .uri(format!("/query?chainId=1&source=postgres&live={live}&timeout_ms=30000&sql=SELECT%20block_num%20FROM%20txs"))
+            .body(Body::empty()).unwrap());
+        let mut read = Box::pin(async {
+            let mut body = request.await.unwrap().into_body().into_data_stream();
+            if per_block {
+                let first = body.next().await.unwrap().unwrap();
+                assert!(
+                    std::str::from_utf8(&first)
+                        .unwrap()
+                        .contains("event: result")
+                );
+                pool.get().await.unwrap().batch_execute(slow).await.unwrap();
+                broadcaster.send(BlockUpdate {
+                    chain_id: chain,
+                    block_num: 1,
+                    block_hash: String::new(),
+                    tx_count: 0,
+                    log_count: 0,
+                    timestamp: 0,
+                });
+            }
+            body.next().await
+        });
+        let sleeping = async {
+            loop {
+                let active: bool = observer.query_one(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pid=$1 AND wait_event='PgSleep')", &[&pid]
+                ).await.unwrap().get(0);
+                if active {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            result = &mut read => panic!("query finished before disconnect: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), sleeping) => result.unwrap(),
+        }
+        drop(read);
+        // This request needs a permit but no checkout. It must remain
+        // queued while the abandoned statement finishes on the server.
+        let mut next = Box::pin(
+            app.call(
+                Request::builder()
+                    .uri("/query?chainId=2&sql=SELECT%201")
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut next)
+                .await
+                .is_err()
+        );
+        let response = tokio::time::timeout(Duration::from_secs(3), next)
+            .await
+            .expect("release the permit after the query drains")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let backend: i32 = pool
+            .get()
+            .await
+            .unwrap()
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(backend, pid, "reuse the drained session");
+    }
+}
+
+#[tokio::test]
+#[serial(db)]
+async fn result_limit_reuses_the_drained_session() {
+    let _db = TestDb::empty().await;
+    let pool = tidx::db::connect_pool(&std::env::var("DATABASE_URL").unwrap(), 1)
+        .await
+        .unwrap();
+    async fn pid(pool: &tidx::db::Pool) -> i32 {
+        pool.get()
+            .await
+            .unwrap()
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0)
+    }
+    let before = pid(&pool).await;
+    let (pools, chain) = make_pools(pool.clone());
+    let mut app = make_test_service(pools, chain, Arc::new(Broadcaster::new())).await;
+    let response = app.call(Request::builder()
+        .uri("/query?chainId=1&source=postgres&limit=1&sql=SELECT%201%20UNION%20ALL%20SELECT%202%20LIMIT%202")
+        .body(Body::empty()).unwrap()).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("more than 1 rows"),
+        "{body:?}"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), pid(&pool))
+            .await
+            .unwrap(),
+        before
+    );
+}

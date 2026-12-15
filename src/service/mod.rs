@@ -6,8 +6,9 @@ use futures::TryStreamExt;
 use serde::Serialize;
 use sqlparser::dialect::GenericDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
+use std::sync::Arc;
 use std::task::Poll;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql, Type};
 
@@ -1062,32 +1063,50 @@ fn set_config_statement(settings: &[(&str, &str)]) -> String {
     format!("SELECT {}", calls.join(", "))
 }
 
-/// A named prepare can reach PostgreSQL before the driver receives its Statement
-/// handle. Discard that session if the request ends during this window: a
-/// rollback alone does not remove a session-level prepared statement.
-struct QueryConnection {
-    client: Option<deadpool_postgres::Client>,
-    preparing: Option<tokio::runtime::Handle>,
+tokio::task_local! {
+    // Snapshot this before dispatch: a dropped request can outlive its task-local scope.
+    pub(crate) static QUERY_PERMIT: Arc<tokio::sync::OwnedSemaphorePermit>;
 }
 
-impl Drop for QueryConnection {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.preparing.take()
-            && let Some(client) = self.client.take()
-        {
-            let started = tokio::time::Instant::now();
-            runtime.spawn(QueryConnectionCleanup(Some(client)).drain(started));
+/// Keep the checkout and the API permit together until the statement is done.
+/// During prepare we may also have a named statement without a driver handle.
+struct QueryConnection {
+    client: Option<deadpool_postgres::Client>,
+    permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    runtime: Option<tokio::runtime::Handle>,
+    preparing: bool,
+}
+
+impl QueryConnection {
+    fn cleanup(&mut self) -> QueryConnectionCleanup {
+        QueryConnectionCleanup {
+            client: self.client.take(),
+            _permit: self.permit.take(),
         }
     }
 }
 
-/// Own the pool slot while waiting for PostgreSQL to finish the interrupted
-/// prepare. Retire the connection unless the reuse check confirms it is clean.
-struct QueryConnectionCleanup(Option<deadpool_postgres::Client>);
+impl Drop for QueryConnection {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take()
+            && self.client.is_some()
+        {
+            let started = tokio::time::Instant::now();
+            let reusable = !self.preparing;
+            runtime.spawn(self.cleanup().drain(started, reusable));
+        }
+    }
+}
+
+/// Retire the session unless cleanup positively confirms it can be reused.
+struct QueryConnectionCleanup {
+    client: Option<deadpool_postgres::Client>,
+    _permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+}
 
 impl QueryConnectionCleanup {
     async fn verify_reuse(mut self, sql: String, started: tokio::time::Instant) {
-        let client = self.0.as_ref().expect("checked-out client");
+        let client = self.client.as_ref().expect("checked-out client");
         let params: &[(&(dyn ToSql + Sync), Type)] = &[(&sql, Type::TEXT)];
         let check = client.query_typed_one(
             "SELECT NOT EXISTS (SELECT FROM pg_catalog.pg_prepared_statements WHERE statement = $1)",
@@ -1098,29 +1117,22 @@ impl QueryConnectionCleanup {
             && row.try_get(0).unwrap_or(false)
         {
             // Confirmed clean. Dropping the checkout returns it to the pool.
-            drop(self.0.take());
+            drop(self.client.take());
         } else {
-            self.drain(started).await;
+            self.drain(started, false).await;
         }
     }
 
-    async fn drain(self, started: tokio::time::Instant) {
-        // Transaction::drop has already queued ROLLBACK. An empty simple
-        // query waits for its own ReadyForQuery after all that earlier work.
-        // The existing server statement timeout also applies to the prepare.
-        let client = self.0.as_ref().expect("retiring connection");
-        let token = client.cancel_token();
-        match wait_for_prepare_drain(
-            started,
-            client.batch_execute(""),
-            token.cancel_query(tokio_postgres::NoTls),
-        )
-        .await
-        {
+    async fn drain(mut self, started: tokio::time::Instant, reusable: bool) {
+        // Even the plain PostgreSQL route can read foreign tables. Cancelling
+        // during a pg_clickhouse scan can crash PostgreSQL. Instead, wait for
+        // ReadyForQuery after the queued rollback, keeping the permit and slot.
+        let client = self.client.as_ref().expect("checked-out client");
+        match wait_for_query_drain(started, client.batch_execute("")).await {
+            Ok(Ok(())) if reusable => drop(self.client.take()),
+            // An interrupted prepare may have leaked a named statement.
             Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::debug!(%error, "could not drain retiring PostgreSQL connection");
-            }
+            Ok(Err(error)) => tracing::debug!(%error, "could not drain PostgreSQL connection"),
             Err(_) => {
                 tracing::warn!("retiring unresponsive PostgreSQL connection after drain deadline");
             }
@@ -1128,32 +1140,18 @@ impl QueryConnectionCleanup {
     }
 }
 
-async fn wait_for_prepare_drain<F: Future>(
+async fn wait_for_query_drain<F: Future>(
     started: tokio::time::Instant,
     drain: F,
-    cancel: impl Future,
 ) -> Result<F::Output, tokio::time::error::Elapsed> {
-    // The pool's default server statement timeout is 60 seconds. If it
-    // still hasn't answered, try cancellation on a separate connection.
-    let cancel_if_stalled = async {
-        tokio::time::sleep_until(started + std::time::Duration::from_secs(60)).await;
-        let _ = cancel.await;
-    };
-    let finish = async {
-        tokio::pin!(drain);
-        tokio::select! {
-            result = &mut drain => result,
-            () = cancel_if_stalled => drain.await,
-        }
-    };
     // A proxy can keep TCP alive without delivering protocol replies.
-    // Give cancellation another ten seconds, then close the connection.
-    tokio::time::timeout_at(started + std::time::Duration::from_secs(70), finish).await
+    // Retire the connection after the 60s server limit plus 10s grace.
+    tokio::time::timeout_at(started + Duration::from_secs(70), drain).await
 }
 
 impl Drop for QueryConnectionCleanup {
     fn drop(&mut self) {
-        if let Some(client) = self.0.take() {
+        if let Some(client) = self.client.take() {
             drop(deadpool_postgres::Client::take(client));
         }
     }
@@ -1256,7 +1254,9 @@ async fn run_pg_query(
     .await?;
     let mut conn = QueryConnection {
         client: Some(client),
-        preparing: None,
+        permit: QUERY_PERMIT.try_with(Arc::clone).ok(),
+        runtime: None,
+        preparing: false,
     };
     let tx = conn
         .client
@@ -1308,7 +1308,8 @@ async fn run_pg_query(
         futures::pin_mut!(setup, set_config, prepare);
         let setup_sent = futures::poll!(setup.as_mut());
         let set_config_sent = futures::poll!(set_config.as_mut());
-        conn.preparing = Some(tokio::runtime::Handle::current());
+        conn.runtime = Some(tokio::runtime::Handle::current());
+        conn.preparing = true;
         let prepare_sent = futures::poll!(prepare.as_mut());
         match setup_sent {
             Poll::Ready(result) => result?,
@@ -1322,7 +1323,7 @@ async fn run_pg_query(
             Poll::Ready(result) => result?,
             Poll::Pending => prepare.await?,
         };
-        conn.preparing = None;
+        conn.preparing = false;
         let columns: Vec<String> = statement
             .columns()
             .iter()
@@ -1375,13 +1376,18 @@ async fn run_pg_query(
         Ok(Err(e)) => {
             // Report the query error immediately. The pool's reuse check has
             // its own budget and keeps the checkout until it is safe to reuse.
-            if conn.preparing.is_some()
-                && e.downcast_ref::<tokio_postgres::Error>()
-                    .is_some_and(|e| e.as_db_error().is_some())
+            if e.downcast_ref::<tokio_postgres::Error>()
+                .is_some_and(|e| e.as_db_error().is_some())
             {
+                if !conn.preparing {
+                    // PostgreSQL itself finished the statement with an error.
+                    // No cancellation or session retirement is needed.
+                    conn.runtime = None;
+                    return Err(classify_query_execution_error(e));
+                }
                 // Dropping the transaction queues ROLLBACK before the check.
                 drop(tx);
-                let cleanup = QueryConnectionCleanup(conn.client.take());
+                let cleanup = conn.cleanup();
                 tokio::spawn(cleanup.verify_reuse(sql, tokio::time::Instant::now()));
             }
             return Err(classify_query_execution_error(e));
@@ -1390,6 +1396,7 @@ async fn run_pg_query(
     };
 
     tx.commit().await.map_err(classify_postgres_error)?;
+    conn.runtime = None;
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     let row_count = result_rows.len();
@@ -1901,23 +1908,54 @@ mod tests {
         assert!(!polled.load(std::sync::atomic::Ordering::SeqCst));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn prepare_drain_deadline_also_bounds_unanswered_cancellation() {
-        use std::{future::pending, time::Duration};
-        let (started, mut observed) = tokio::sync::oneshot::channel();
-        let cancel = async {
-            started.send(()).unwrap();
-            pending::<()>().await;
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a test PostgreSQL instance"]
+    async fn fdw_timeout_keeps_permit_until_statement_finishes() {
+        // Exercise the FDW timeout policy on a real backend without requiring
+        // pg_clickhouse: PostgreSQL's deadline exceeds the client's by 5s.
+        let pool = crate::db::connect_pool(&std::env::var("DATABASE_URL").unwrap(), 2)
+            .await
+            .unwrap();
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::new(permits.clone().acquire_owned().await.unwrap());
+        let options = QueryOptions {
+            timeout_ms: 100,
+            limit: 1,
         };
-        let started_at = tokio::time::Instant::now();
-        let drain = wait_for_prepare_drain(started_at, pending::<()>(), cancel);
+        let result = QUERY_PERMIT
+            .scope(
+                permit,
+                run_pg_query(
+                    &pool,
+                    "SELECT 1 FROM pg_sleep(1)",
+                    &[],
+                    &options,
+                    &["SET LOCAL statement_timeout = 5100"],
+                    &[],
+                    "postgres-via-clickhouse",
+                ),
+            )
+            .await;
+        assert_eq!(result.unwrap_err().to_string(), "Query timeout");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), permits.acquire())
+                .await
+                .is_err()
+        );
+        let _next = tokio::time::timeout(Duration::from_secs(3), permits.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pool.status().available, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_query_drain_is_bounded() {
+        let drain = wait_for_query_drain(tokio::time::Instant::now(), std::future::pending::<()>());
         tokio::pin!(drain);
+        tokio::time::advance(Duration::from_secs(69)).await;
+        assert!(futures::poll!(drain.as_mut()).is_pending());
         tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(futures::poll!(drain.as_mut()).is_pending());
-        tokio::time::advance(Duration::from_secs(59)).await;
-        assert!(futures::poll!(drain.as_mut()).is_pending());
-        observed.try_recv().expect("attempted cancellation");
-        tokio::time::advance(Duration::from_secs(10)).await;
         assert!(matches!(futures::poll!(drain), Poll::Ready(Err(_))));
     }
 

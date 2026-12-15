@@ -415,28 +415,23 @@ impl ClickHouseEngine {
         if let Some(ref password) = inst.password {
             req = req.header("X-ClickHouse-Key", password);
         }
-        let send = req.send();
-        let resp = if let Some(timeout) = request_timeout {
-            tokio::time::timeout(timeout, send)
-                .await
-                .map_err(|_| timeout_error(timeout))?
-                .map_err(|e| send_error(e, Some(timeout)))?
+        // Keep only this attempt alive on disconnect, not the failover loop.
+        // The deadline covers both headers and body. Build the URL above so
+        // the tag from the calling task is preserved.
+        let json_response = if let (Some(timeout), Ok(permit)) = (
+            request_timeout,
+            crate::service::QUERY_PERMIT.try_with(Arc::clone),
+        ) {
+            let database = self.database.clone();
+            let req = req.query(&[("cancel_http_readonly_queries_on_client_close", "1")]);
+            tokio::spawn(async move {
+                let _permit = permit;
+                Self::read_query(req, Some(timeout), &database).await
+            })
+            .await??
         } else {
-            send.await.map_err(|e| send_error(e, None))?
+            Self::read_query(req, request_timeout, &self.database).await?
         };
-
-        if !resp.status().is_success() {
-            let error_text = read_limited_response(resp).await.unwrap_or_default();
-            // Debug-formatted: the body is the server's text and may hold
-            // line breaks or control characters.
-            debug!(error = ?error_text, database = %self.database, "ClickHouse query failed");
-            return Err(anyhow!(
-                "ClickHouse query failed: {}",
-                sanitize_server_error(&error_text)
-            ));
-        }
-
-        let json_response = read_limited_response(resp).await?;
 
         if json_response.trim().is_empty() {
             return Ok(QueryResult {
@@ -455,6 +450,35 @@ impl ClickHouseEngine {
         .await??;
         result.query_time_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
         Ok(result)
+    }
+
+    async fn read_query(
+        req: reqwest::RequestBuilder,
+        request_timeout: Option<std::time::Duration>,
+        database: &str,
+    ) -> Result<String> {
+        let send = req.send();
+        let resp = if let Some(timeout) = request_timeout {
+            tokio::time::timeout(timeout, send)
+                .await
+                .map_err(|_| timeout_error(timeout))?
+                .map_err(|e| send_error(e, Some(timeout)))?
+        } else {
+            send.await.map_err(|e| send_error(e, None))?
+        };
+
+        if !resp.status().is_success() {
+            let error_text = read_limited_response(resp).await.unwrap_or_default();
+            // Debug-formatted: the body is the server's text and may hold
+            // line breaks or control characters.
+            debug!(error = ?error_text, database = %database, "ClickHouse query failed");
+            return Err(anyhow!(
+                "ClickHouse query failed: {}",
+                sanitize_server_error(&error_text)
+            ));
+        }
+
+        read_limited_response(resp).await
     }
 
     /// Return the URL of the currently active instance (for observability).
@@ -1131,6 +1155,62 @@ mod tests {
                 base.to_string(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn disconnected_clickhouse_query_keeps_its_permit() {
+        use crate::service::QUERY_PERMIT;
+        use std::time::Duration;
+
+        let Ok(url) = std::env::var("CLICKHOUSE_URL") else {
+            return;
+        };
+        let engine = ClickHouseEngine::new(
+            &ClickHouseConfig {
+                enabled: true,
+                url,
+                database: Some("default".to_string()),
+                ..Default::default()
+            },
+            1,
+        )
+        .unwrap();
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::new(permits.clone().acquire_owned().await.unwrap());
+        let mut query = Box::pin(QUERY_PERMIT.scope(
+            permit,
+            engine.execute_prepared_query_with_settings(
+                "SELECT sleep(1)",
+                Some(5000),
+                &[("query_id", "tidx_disconnect_regression")],
+            ),
+        ));
+        // Drop only after ClickHouse has actually started the statement.
+        let active = async {
+            loop {
+                let rows = engine.query(
+                    "SELECT 1 FROM system.processes WHERE query_id = 'tidx_disconnect_regression'", &[]
+                ).await.unwrap();
+                if rows.row_count == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            result = &mut query => panic!("query finished before disconnect: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(3), active) => result.unwrap(),
+        }
+        drop(query);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), permits.acquire())
+                .await
+                .is_err()
+        );
+        let _next = tokio::time::timeout(Duration::from_secs(3), permits.acquire())
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
