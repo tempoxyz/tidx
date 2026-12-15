@@ -899,7 +899,7 @@ async fn disconnected_queries_keep_the_permit_until_postgres_drains() {
             .unwrap()
             .get(0);
         let slow =
-            "CREATE OR REPLACE TEMP VIEW txs AS SELECT 1::bigint AS block_num FROM pg_sleep(20)";
+            "CREATE OR REPLACE TEMP VIEW txs AS SELECT 1::bigint AS block_num FROM pg_sleep(1)";
         client
             .batch_execute(if per_block {
                 "CREATE TEMP VIEW txs AS SELECT 1::bigint AS block_num"
@@ -957,8 +957,8 @@ async fn disconnected_queries_keep_the_permit_until_postgres_drains() {
             result = tokio::time::timeout(Duration::from_secs(5), sleeping) => result.unwrap(),
         }
         drop(read);
-        // This request needs a permit but no pool checkout. On this single-thread
-        // runtime cleanup cannot have run yet, even with very fast cancellation.
+        // This request needs a permit but no checkout. It must remain
+        // queued while the abandoned statement finishes on the server.
         let mut next = Box::pin(
             app.call(
                 Request::builder()
@@ -967,12 +967,63 @@ async fn disconnected_queries_keep_the_permit_until_postgres_drains() {
                     .unwrap(),
             ),
         );
-        assert!(futures::poll!(&mut next).is_pending());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut next)
+                .await
+                .is_err()
+        );
         let response = tokio::time::timeout(Duration::from_secs(3), next)
             .await
-            .expect("cancel and drain before statement_timeout")
+            .expect("release the permit after the query drains")
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(pool.status().size, 0, "retire the cancelled session");
+        let backend: i32 = pool
+            .get()
+            .await
+            .unwrap()
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(backend, pid, "reuse the drained session");
     }
+}
+
+#[tokio::test]
+#[serial(db)]
+async fn result_limit_reuses_the_drained_session() {
+    let _db = TestDb::empty().await;
+    let pool = tidx::db::connect_pool(&std::env::var("DATABASE_URL").unwrap(), 1)
+        .await
+        .unwrap();
+    async fn pid(pool: &tidx::db::Pool) -> i32 {
+        pool.get()
+            .await
+            .unwrap()
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0)
+    }
+    let before = pid(&pool).await;
+    let (pools, chain) = make_pools(pool.clone());
+    let mut app = make_test_service(pools, chain, Arc::new(Broadcaster::new())).await;
+    let response = app.call(Request::builder()
+        .uri("/query?chainId=1&source=postgres&limit=1&sql=SELECT%201%20UNION%20ALL%20SELECT%202%20LIMIT%202")
+        .body(Body::empty()).unwrap()).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("more than 1 rows"),
+        "{body:?}"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), pid(&pool))
+            .await
+            .unwrap(),
+        before
+    );
 }
