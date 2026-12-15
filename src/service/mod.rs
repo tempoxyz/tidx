@@ -1134,7 +1134,7 @@ impl QueryConnectionCleanup {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::debug!(%error, "could not drain PostgreSQL connection"),
             Err(_) => {
-                tracing::warn!("retiring unresponsive PostgreSQL connection after drain deadline")
+                tracing::warn!("retiring unresponsive PostgreSQL connection after drain deadline");
             }
         }
     }
