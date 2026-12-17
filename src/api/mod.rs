@@ -50,7 +50,7 @@ pub struct ChainClickHouseConfig {
 }
 
 pub type SharedClickHouseConfigs = Arc<RwLock<HashMap<u64, ChainClickHouseConfig>>>;
-pub type SharedTrustedCidrs = Arc<StdRwLock<Vec<(IpAddr, u8)>>>;
+pub type SharedTrustedNetworks = Arc<StdRwLock<TrustedNetworks>>;
 const MAX_CONCURRENT_API_QUERIES: usize = 32;
 const MAX_LIVE_CONNECTIONS: usize = 20;
 
@@ -100,8 +100,8 @@ pub struct AppState {
     pub clickhouse_configs: SharedClickHouseConfigs,
     /// ClickHouse engines for OLAP queries (per chain)
     pub clickhouse_engines: SharedClickHouseEngines,
-    /// Parsed trusted CIDRs for admin operations
-    pub trusted_cidrs: SharedTrustedCidrs,
+    /// Parsed admin and proxy CIDRs for admin operations (hot-reloadable)
+    pub trusted_networks: SharedTrustedNetworks,
     /// Permits for the API statements that may run at once. One-shot queries
     /// and every statement of a live stream draw from the same permits.
     pub query_permits: Arc<Semaphore>,
@@ -123,18 +123,43 @@ impl AppState {
         let id = chain_id.unwrap_or(self.default_chain_id);
         self.clickhouse_engines.read().await.get(&id).cloned()
     }
+}
 
-    /// Check if an IP address is in the trusted CIDRs
-    pub fn is_trusted_ip(&self, ip: &IpAddr) -> bool {
-        self.trusted_cidrs
-            .read()
-            .map(|cidrs| {
-                cidrs
-                    .iter()
-                    .any(|(network, prefix)| ip_in_cidr(ip, network, *prefix))
-            })
-            .unwrap_or(false)
+/// Networks that matter for admin operations, kept together so one read of the
+/// shared lock sees a single configuration even across a hot reload.
+#[derive(Clone, Debug, Default)]
+pub struct TrustedNetworks {
+    /// Clients allowed to run admin operations (`http.trusted_cidrs`).
+    pub admins: Vec<(IpAddr, u8)>,
+    /// Reverse proxies whose `X-Forwarded-For` is believed
+    /// (`http.trusted_proxies`). Membership here never grants admin access.
+    pub proxies: Vec<(IpAddr, u8)>,
+}
+
+impl TrustedNetworks {
+    /// Parse and validate both lists of an [`HttpConfig`].
+    pub fn from_config(config: &HttpConfig) -> AnyhowResult<Self> {
+        Ok(Self {
+            admins: parse_cidrs(&config.trusted_cidrs)?,
+            proxies: parse_cidrs(&config.trusted_proxies)?,
+        })
     }
+
+    /// Whether `ip` may run admin operations.
+    pub fn is_admin(&self, ip: &IpAddr) -> bool {
+        in_any_cidr(&self.admins, ip)
+    }
+
+    /// Whether `ip` is a trusted reverse proxy.
+    pub fn is_proxy(&self, ip: &IpAddr) -> bool {
+        in_any_cidr(&self.proxies, ip)
+    }
+}
+
+fn in_any_cidr(cidrs: &[(IpAddr, u8)], ip: &IpAddr) -> bool {
+    cidrs
+        .iter()
+        .any(|(network, prefix)| ip_in_cidr(ip, network, *prefix))
 }
 
 /// Parse CIDR strings into (network, prefix_len) tuples
@@ -216,7 +241,7 @@ pub fn router_with_options(
     clickhouse_configs: HashMap<u64, ChainClickHouseConfig>,
     http_config: &HttpConfig,
 ) -> AnyhowResult<Router<()>> {
-    let trusted_cidrs = Arc::new(StdRwLock::new(parse_cidrs(&http_config.trusted_cidrs)?));
+    let trusted_networks = Arc::new(StdRwLock::new(TrustedNetworks::from_config(http_config)?));
 
     let state = AppState {
         pools: Arc::new(RwLock::new(pools)),
@@ -224,7 +249,7 @@ pub fn router_with_options(
         broadcaster,
         clickhouse_configs: Arc::new(RwLock::new(clickhouse_configs)),
         clickhouse_engines: Arc::new(RwLock::new(HashMap::new())),
-        trusted_cidrs,
+        trusted_networks,
         query_permits: Arc::new(Semaphore::new(http_config.max_concurrent_queries.max(1))),
         max_live_connections: http_config.max_live_connections.max(1),
         live_idle_timeout: Duration::from_secs(http_config.live_idle_timeout_secs.max(1)),
@@ -254,7 +279,7 @@ pub fn router_shared(
     broadcaster: Arc<Broadcaster>,
     clickhouse_configs: SharedClickHouseConfigs,
     clickhouse_engines: SharedClickHouseEngines,
-    trusted_cidrs: SharedTrustedCidrs,
+    trusted_networks: SharedTrustedNetworks,
 ) -> Router<()> {
     router_shared_with_mode(
         pools,
@@ -262,7 +287,7 @@ pub fn router_shared(
         broadcaster,
         clickhouse_configs,
         clickhouse_engines,
-        trusted_cidrs,
+        trusted_networks,
         ApiMode::Full,
         ApiLimits::default(),
     )
@@ -275,7 +300,7 @@ pub fn router_shared_with_mode(
     broadcaster: Arc<Broadcaster>,
     clickhouse_configs: SharedClickHouseConfigs,
     clickhouse_engines: SharedClickHouseEngines,
-    trusted_cidrs: SharedTrustedCidrs,
+    trusted_networks: SharedTrustedNetworks,
     mode: ApiMode,
     limits: ApiLimits,
 ) -> Router<()> {
@@ -285,7 +310,7 @@ pub fn router_shared_with_mode(
         broadcaster,
         clickhouse_configs,
         clickhouse_engines,
-        trusted_cidrs,
+        trusted_networks,
         query_permits: Arc::new(Semaphore::new(limits.max_concurrent_queries.max(1))),
         max_live_connections: limits.max_live_connections.max(1),
         live_idle_timeout: limits.live_idle_timeout,
@@ -1133,6 +1158,24 @@ mod tests {
     }
 
     #[test]
+    fn test_router_with_options_rejects_invalid_trusted_proxy() {
+        let http_config = HttpConfig {
+            trusted_proxies: vec!["100.64.0.0/33".to_string()],
+            ..Default::default()
+        };
+
+        let result = router_with_options(
+            HashMap::new(),
+            0,
+            Arc::new(Broadcaster::new()),
+            HashMap::new(),
+            &http_config,
+        );
+
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn test_trusted_ip_fails_closed_when_empty() {
         let state = AppState {
             pools: Arc::new(RwLock::new(HashMap::new())),
@@ -1140,13 +1183,14 @@ mod tests {
             broadcaster: Arc::new(Broadcaster::new()),
             clickhouse_configs: Arc::new(RwLock::new(HashMap::new())),
             clickhouse_engines: Arc::new(RwLock::new(HashMap::new())),
-            trusted_cidrs: Arc::new(std::sync::RwLock::new(Vec::new())),
+            trusted_networks: Arc::default(),
             query_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_API_QUERIES)),
             max_live_connections: MAX_LIVE_CONNECTIONS,
             live_idle_timeout: Duration::from_secs(300),
             live_max_duration: Duration::from_secs(3600),
         };
-        assert!(!state.is_trusted_ip(&"127.0.0.1".parse().unwrap()));
+        let networks = state.trusted_networks.read().unwrap();
+        assert!(!networks.is_admin(&"127.0.0.1".parse().unwrap()));
     }
 
     #[test]
@@ -1217,7 +1261,7 @@ mod tests {
             broadcaster: Arc::new(Broadcaster::new()),
             clickhouse_configs: Arc::new(RwLock::new(HashMap::new())),
             clickhouse_engines: Arc::new(RwLock::new(HashMap::new())),
-            trusted_cidrs: Arc::new(std::sync::RwLock::new(Vec::new())),
+            trusted_networks: Arc::default(),
             query_permits: Arc::new(Semaphore::new(0)),
             max_live_connections: MAX_LIVE_CONNECTIONS,
             live_idle_timeout: Duration::from_secs(300),
@@ -1279,7 +1323,7 @@ mod tests {
             broadcaster,
             clickhouse_configs: Arc::new(RwLock::new(HashMap::new())),
             clickhouse_engines: Arc::new(RwLock::new(HashMap::new())),
-            trusted_cidrs: Arc::new(std::sync::RwLock::new(Vec::new())),
+            trusted_networks: Arc::default(),
             query_permits: Arc::new(Semaphore::new(1)),
             max_live_connections: MAX_LIVE_CONNECTIONS,
             live_idle_timeout: Duration::from_secs(u64::MAX),

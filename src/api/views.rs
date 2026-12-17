@@ -3,12 +3,12 @@
 use axum::{
     Json,
     extract::{ConnectInfo, Path, Query, State},
-    http::HeaderMap,
+    http::{HeaderMap, header::ORIGIN},
 };
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 
-use super::{ADMIN_MUTATION_HEADER, ApiError, AppState};
+use super::{ADMIN_MUTATION_HEADER, ApiError, AppState, TrustedNetworks};
 use crate::clickhouse::QueryResult;
 use crate::query::{
     EventSignature, apply_event_signature_ctes_clickhouse, convert_timestamp_literals_clickhouse,
@@ -38,8 +38,24 @@ fn require_admin_mutation(
     state: &AppState,
     addr: &SocketAddr,
 ) -> Result<(), ApiError> {
-    let client_ip = admin_client_ip(headers, state, addr);
-    if !client_ip.is_some_and(|ip| state.is_trusted_ip(&ip)) {
+    // Browsers attach `Origin` to every request that is not a plain GET or
+    // HEAD, same-origin ones included, and page scripts cannot remove it. A
+    // browser on an admin host reaching this API through DNS rebinding is
+    // same-origin and can set the admin header, so refuse any request that
+    // carries one. The CLI and curl send none.
+    if headers.contains_key(ORIGIN) {
+        return Err(ApiError::Forbidden(
+            "Mutations are not allowed from browser origins".to_string(),
+        ));
+    }
+
+    // One read of the configuration, so a hot reload cannot mix two lists
+    // within a single request.
+    let networks = state
+        .trusted_networks
+        .read()
+        .map_err(|_| ApiError::Forbidden("Mutations only allowed from trusted IPs".to_string()))?;
+    if !admin_client_ip(headers, &networks, addr).is_some_and(|ip| networks.is_admin(&ip)) {
         return Err(ApiError::Forbidden(
             "Mutations only allowed from trusted IPs".to_string(),
         ));
@@ -60,25 +76,25 @@ fn require_admin_mutation(
 
 /// Resolve the client IP for admin checks.
 ///
-/// Returns `None` when the peer is a trusted proxy but the forwarded client
-/// cannot be determined (malformed headers), so callers fail closed.
-fn admin_client_ip(headers: &HeaderMap, state: &AppState, addr: &SocketAddr) -> Option<IpAddr> {
+/// A peer that is not a trusted proxy is the client and its forwarding headers
+/// are ignored. For a trusted proxy peer only `X-Forwarded-For` is consulted;
+/// `X-Real-IP` is never read, because which of the two a given proxy writes is
+/// not something the caller may choose.
+///
+/// Returns `None` when the peer is a trusted proxy but the client cannot be
+/// determined (missing or malformed header, or a chain made only of proxies),
+/// so callers fail closed.
+fn admin_client_ip(
+    headers: &HeaderMap,
+    networks: &TrustedNetworks,
+    addr: &SocketAddr,
+) -> Option<IpAddr> {
     let peer_ip = addr.ip();
-    if !state.is_trusted_ip(&peer_ip) {
+    if !networks.is_proxy(&peer_ip) {
         return Some(peer_ip);
     }
 
-    if headers.contains_key("x-forwarded-for") {
-        return forwarded_client_ip(headers, state);
-    }
-
-    match headers.get("x-real-ip") {
-        Some(value) => value
-            .to_str()
-            .ok()
-            .and_then(|value| value.trim().parse().ok()),
-        None => Some(peer_ip),
-    }
+    forwarded_client_ip(headers, networks)
 }
 
 /// Resolve the client IP from `X-Forwarded-For`.
@@ -86,24 +102,22 @@ fn admin_client_ip(headers: &HeaderMap, state: &AppState, addr: &SocketAddr) -> 
 /// Proxies append the address they accepted the connection from, so only the
 /// rightmost entries are trustworthy: the rightmost one was written by the
 /// trusted proxy we are talking to, the one left of it by the next trusted hop,
-/// and so on. Walk the chain from the right, skip trusted hops, and treat the
-/// first untrusted hop as the client. Any malformed entry before that point
-/// makes the client unresolvable.
-fn forwarded_client_ip(headers: &HeaderMap, state: &AppState) -> Option<IpAddr> {
+/// and so on. Walk the chain from the right, skip trusted proxies, and treat the
+/// first hop that is not a trusted proxy as the client. Any malformed entry
+/// before that point, or a chain with no such hop, makes the client unresolvable.
+fn forwarded_client_ip(headers: &HeaderMap, networks: &TrustedNetworks) -> Option<IpAddr> {
     let mut hops = Vec::new();
     for value in headers.get_all("x-forwarded-for") {
         hops.extend(value.to_str().ok()?.split(',').map(str::trim));
     }
 
-    let mut client = None;
     for hop in hops.into_iter().rev() {
         let ip: IpAddr = hop.parse().ok()?;
-        client = Some(ip);
-        if !state.is_trusted_ip(&ip) {
-            break;
+        if !networks.is_proxy(&ip) {
+            return Some(ip);
         }
     }
-    client
+    None
 }
 
 /// View names start with an ASCII letter and contain up to 64 letters, digits or underscores.
@@ -567,18 +581,22 @@ mod tests {
         }
     }
 
-    fn test_state_with_trusted_localhost() -> AppState {
-        test_state_with_trusted_cidrs(vec![("127.0.0.1".parse::<IpAddr>().unwrap(), 32)])
+    fn cidrs(cidrs: &[&str]) -> Vec<(IpAddr, u8)> {
+        let cidrs: Vec<String> = cidrs.iter().map(|cidr| cidr.to_string()).collect();
+        crate::api::parse_cidrs(&cidrs).unwrap()
     }
 
-    fn test_state_with_trusted_cidrs(trusted_cidrs: Vec<(IpAddr, u8)>) -> AppState {
+    fn test_state(admins: &[&str], proxies: &[&str]) -> AppState {
         AppState {
             pools: Arc::new(RwLock::new(HashMap::new())),
             default_chain_id: 0,
             broadcaster: Arc::new(Broadcaster::new()),
             clickhouse_configs: Arc::new(RwLock::new(HashMap::new())),
             clickhouse_engines: Arc::new(RwLock::new(HashMap::new())),
-            trusted_cidrs: Arc::new(StdRwLock::new(trusted_cidrs)),
+            trusted_networks: Arc::new(StdRwLock::new(TrustedNetworks {
+                admins: cidrs(admins),
+                proxies: cidrs(proxies),
+            })),
             query_permits: Arc::new(Semaphore::new(1)),
             max_live_connections: 20,
             live_idle_timeout: std::time::Duration::from_secs(300),
@@ -586,135 +604,187 @@ mod tests {
         }
     }
 
+    /// Admin headers plus the given extra header lines; repeated names are
+    /// appended as separate lines.
+    fn admin_headers(extra: &[(&'static str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(ADMIN_MUTATION_HEADER, "1".parse().unwrap());
+        for (name, value) in extra {
+            headers.append(*name, value.parse().unwrap());
+        }
+        headers
+    }
+
+    /// Whether a mutation from `peer` with `headers` passes the admin gate.
+    fn allowed(state: &AppState, peer: &str, headers: &HeaderMap) -> bool {
+        let addr = SocketAddr::new(peer.parse().unwrap(), 8080);
+        require_admin_mutation(headers, state, &addr).is_ok()
+    }
+
     #[test]
     fn test_requires_admin_mutation_header() {
-        let state = test_state_with_trusted_localhost();
-        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        let headers = HeaderMap::new();
-        assert!(require_admin_mutation(&headers, &state, &addr).is_err());
+        let state = test_state(&["127.0.0.1/32"], &[]);
+        assert!(!allowed(&state, "127.0.0.1", &HeaderMap::new()));
     }
 
     #[test]
     fn test_accepts_admin_mutation_header_from_trusted_ip() {
-        let state = test_state_with_trusted_localhost();
-        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(ADMIN_MUTATION_HEADER, "1".parse().unwrap());
-        assert!(require_admin_mutation(&headers, &state, &addr).is_ok());
+        let state = test_state(&["127.0.0.1/32"], &[]);
+        assert!(allowed(&state, "127.0.0.1", &admin_headers(&[])));
+    }
+
+    #[test]
+    fn test_rejects_origin_header_from_trusted_ip() {
+        let state = test_state(&["127.0.0.1/32"], &[]);
+        for origin in ["http://127.0.0.1:8080", "http://rebound.example", "null"] {
+            let headers = admin_headers(&[("origin", origin)]);
+            let addr = SocketAddr::new("127.0.0.1".parse().unwrap(), 8080);
+            let err = require_admin_mutation(&headers, &state, &addr).unwrap_err();
+            assert!(
+                matches!(&err, ApiError::Forbidden(msg) if msg == "Mutations are not allowed from browser origins"),
+                "origin {origin:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ignores_forwarded_headers_without_trusted_proxies() {
+        // Loopback is an admin but not a proxy: it is the client itself.
+        let state = test_state(&["127.0.0.1/32"], &[]);
+        let headers = admin_headers(&[("x-forwarded-for", "203.0.113.10")]);
+        assert!(allowed(&state, "127.0.0.1", &headers));
+
+        let headers = admin_headers(&[("x-forwarded-for", "127.0.0.1")]);
+        assert!(!allowed(&state, "203.0.113.10", &headers));
+    }
+
+    #[test]
+    fn test_ignores_forwarded_headers_from_untrusted_peer() {
+        let state = test_state(&["127.0.0.1/32"], &["10.0.0.0/8"]);
+        let headers = admin_headers(&[("x-forwarded-for", "127.0.0.1")]);
+        assert!(!allowed(&state, "203.0.113.10", &headers));
     }
 
     #[test]
     fn test_rejects_untrusted_forwarded_client_from_trusted_proxy() {
-        let state = test_state_with_trusted_localhost();
-        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(ADMIN_MUTATION_HEADER, "1".parse().unwrap());
-        headers.insert("x-forwarded-for", "203.0.113.10".parse().unwrap());
-        assert!(require_admin_mutation(&headers, &state, &addr).is_err());
+        let state = test_state(&["100.64.0.0/10"], &["127.0.0.1/32"]);
+        let headers = admin_headers(&[("x-forwarded-for", "203.0.113.10")]);
+        assert!(!allowed(&state, "127.0.0.1", &headers));
     }
 
     #[test]
     fn test_accepts_trusted_forwarded_client_from_trusted_proxy() {
-        let state = test_state_with_trusted_cidrs(vec![
-            ("127.0.0.1".parse::<IpAddr>().unwrap(), 32),
-            ("100.64.0.0".parse::<IpAddr>().unwrap(), 10),
-        ]);
-        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(ADMIN_MUTATION_HEADER, "1".parse().unwrap());
-        headers.insert(
-            "x-forwarded-for",
-            "100.64.12.34, 127.0.0.1".parse().unwrap(),
-        );
-        assert!(require_admin_mutation(&headers, &state, &addr).is_ok());
+        let state = test_state(&["100.64.0.0/10"], &["127.0.0.1/32"]);
+        let headers = admin_headers(&[("x-forwarded-for", "100.64.12.34")]);
+        assert!(allowed(&state, "127.0.0.1", &headers));
     }
 
     #[test]
     fn test_rejects_spoofed_forwarded_chain_from_trusted_proxy() {
         // An appending proxy turns a client-supplied "127.0.0.1" into
         // "127.0.0.1, <client>"; the leftmost entry must not be trusted.
-        let state = test_state_with_trusted_localhost();
-        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(ADMIN_MUTATION_HEADER, "1".parse().unwrap());
-        headers.insert(
-            "x-forwarded-for",
-            "127.0.0.1, 203.0.113.10".parse().unwrap(),
-        );
-        assert!(require_admin_mutation(&headers, &state, &addr).is_err());
+        let state = test_state(&["127.0.0.1/32"], &["127.0.0.1/32"]);
+        let headers = admin_headers(&[("x-forwarded-for", "127.0.0.1, 203.0.113.10")]);
+        assert!(!allowed(&state, "127.0.0.1", &headers));
     }
 
     #[test]
     fn test_rejects_spoofed_forwarded_chain_across_multiple_headers() {
-        let state = test_state_with_trusted_localhost();
-        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(ADMIN_MUTATION_HEADER, "1".parse().unwrap());
-        headers.append("x-forwarded-for", "127.0.0.1".parse().unwrap());
-        headers.append("x-forwarded-for", "203.0.113.10".parse().unwrap());
-        assert!(require_admin_mutation(&headers, &state, &addr).is_err());
+        let state = test_state(&["127.0.0.1/32"], &["127.0.0.1/32"]);
+        let headers = admin_headers(&[
+            ("x-forwarded-for", "127.0.0.1"),
+            ("x-forwarded-for", "203.0.113.10"),
+        ]);
+        assert!(!allowed(&state, "127.0.0.1", &headers));
     }
 
     #[test]
-    fn test_accepts_trusted_client_behind_multiple_trusted_proxies() {
-        let state = test_state_with_trusted_cidrs(vec![
-            ("127.0.0.1".parse::<IpAddr>().unwrap(), 32),
-            ("100.64.0.0".parse::<IpAddr>().unwrap(), 10),
-        ]);
-        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(ADMIN_MUTATION_HEADER, "1".parse().unwrap());
-        headers.insert(
-            "x-forwarded-for",
-            "100.64.12.34, 100.64.0.1".parse().unwrap(),
-        );
-        assert!(require_admin_mutation(&headers, &state, &addr).is_ok());
+    fn test_multi_hop_proxies_resolve_to_first_non_proxy_hop() {
+        let state = test_state(&["100.64.0.0/10"], &["127.0.0.1/32", "10.0.0.0/8"]);
+
+        let headers = admin_headers(&[("x-forwarded-for", "100.64.12.34, 10.0.0.2")]);
+        assert!(allowed(&state, "127.0.0.1", &headers));
+
+        // Entries left of the first non-proxy hop are client-supplied.
+        let headers = admin_headers(&[("x-forwarded-for", "100.64.12.34, 203.0.113.10, 10.0.0.2")]);
+        assert!(!allowed(&state, "127.0.0.1", &headers));
+
+        let headers = admin_headers(&[("x-forwarded-for", "203.0.113.10, 100.64.12.34, 10.0.0.2")]);
+        assert!(allowed(&state, "127.0.0.1", &headers));
+    }
+
+    #[test]
+    fn test_rejects_trusted_proxy_without_forwarded_for() {
+        // Even a proxy listed as an admin is rejected without a client to
+        // resolve, so a proxy that forwards no header cannot make every caller
+        // look like the proxy.
+        let state = test_state(&["127.0.0.1/32", "100.64.0.0/10"], &["127.0.0.1/32"]);
+        assert!(!allowed(&state, "127.0.0.1", &admin_headers(&[])));
+    }
+
+    #[test]
+    fn test_rejects_forwarded_chain_of_only_proxies() {
+        let state = test_state(&["127.0.0.1/32"], &["127.0.0.1/32", "10.0.0.0/8"]);
+        let headers = admin_headers(&[("x-forwarded-for", "10.0.0.2, 127.0.0.1")]);
+        assert!(!allowed(&state, "127.0.0.1", &headers));
+    }
+
+    #[test]
+    fn test_proxy_membership_does_not_grant_admin() {
+        let state = test_state(&["100.64.0.0/10"], &["10.0.0.0/8"]);
+        // The proxy itself, without a forwarded client.
+        assert!(!allowed(&state, "10.0.0.5", &admin_headers(&[])));
+        // A proxy-only address cannot vouch for itself as the client either.
+        let headers = admin_headers(&[("x-forwarded-for", "10.0.0.9")]);
+        assert!(!allowed(&state, "10.0.0.5", &headers));
     }
 
     #[test]
     fn test_rejects_malformed_forwarded_header_from_trusted_proxy() {
-        let state = test_state_with_trusted_localhost();
-        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        for value in ["not-an-ip", "", "not-an-ip, 203.0.113.10"] {
-            let mut headers = HeaderMap::new();
-            headers.insert(ADMIN_MUTATION_HEADER, "1".parse().unwrap());
-            headers.insert("x-forwarded-for", value.parse().unwrap());
+        let state = test_state(&["127.0.0.1/32"], &["127.0.0.1/32"]);
+        for value in [
+            "not-an-ip",
+            "",
+            "not-an-ip, 203.0.113.10",
+            "127.0.0.1, not-an-ip",
+        ] {
+            let headers = admin_headers(&[("x-forwarded-for", value)]);
             assert!(
-                require_admin_mutation(&headers, &state, &addr).is_err(),
+                !allowed(&state, "127.0.0.1", &headers),
                 "x-forwarded-for {value:?} should be rejected"
             );
         }
     }
 
     #[test]
-    fn test_forwarded_for_takes_precedence_over_real_ip() {
-        let state = test_state_with_trusted_localhost();
-        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(ADMIN_MUTATION_HEADER, "1".parse().unwrap());
-        headers.insert("x-forwarded-for", "203.0.113.10".parse().unwrap());
-        headers.insert("x-real-ip", "127.0.0.1".parse().unwrap());
-        assert!(require_admin_mutation(&headers, &state, &addr).is_err());
-    }
+    fn test_real_ip_is_ignored() {
+        let state = test_state(&["100.64.0.0/10"], &["127.0.0.1/32"]);
 
-    #[test]
-    fn test_rejects_malformed_real_ip_from_trusted_proxy() {
-        let state = test_state_with_trusted_localhost();
-        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(ADMIN_MUTATION_HEADER, "1".parse().unwrap());
-        headers.insert("x-real-ip", "not-an-ip".parse().unwrap());
-        assert!(require_admin_mutation(&headers, &state, &addr).is_err());
-    }
+        // Alone, it cannot name the client.
+        let headers = admin_headers(&[("x-real-ip", "100.64.12.34")]);
+        assert!(!allowed(&state, "127.0.0.1", &headers));
 
-    #[test]
-    fn test_ignores_forwarded_headers_from_untrusted_peer() {
-        let state = test_state_with_trusted_localhost();
-        let addr: SocketAddr = "203.0.113.10:8080".parse().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(ADMIN_MUTATION_HEADER, "1".parse().unwrap());
-        headers.insert("x-forwarded-for", "127.0.0.1".parse().unwrap());
-        assert!(require_admin_mutation(&headers, &state, &addr).is_err());
+        // It cannot rescue an untrusted forwarded client.
+        let headers = admin_headers(&[
+            ("x-forwarded-for", "203.0.113.10"),
+            ("x-real-ip", "100.64.12.34"),
+        ]);
+        assert!(!allowed(&state, "127.0.0.1", &headers));
+
+        // Nor does a malformed or untrusted value veto a trusted forwarded client.
+        for value in ["203.0.113.10", "not-an-ip"] {
+            let headers =
+                admin_headers(&[("x-forwarded-for", "100.64.12.34"), ("x-real-ip", value)]);
+            assert!(
+                allowed(&state, "127.0.0.1", &headers),
+                "x-real-ip {value:?}"
+            );
+        }
+
+        // And it is not read for a peer that is not a proxy.
+        let state = test_state(&["127.0.0.1/32"], &[]);
+        let headers = admin_headers(&[("x-real-ip", "203.0.113.10")]);
+        assert!(allowed(&state, "127.0.0.1", &headers));
     }
 
     // ========================================================================

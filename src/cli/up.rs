@@ -164,7 +164,7 @@ async fn run_with_role(args: Args, role: Role) -> Result<()> {
 
     if !args.no_watch {
         let watcher = ConfigWatcher::new(args.config.clone(), &config, chain_tx)?;
-        let trusted_cidrs = watcher.trusted_cidrs();
+        let trusted_networks = watcher.trusted_networks();
         watcher.start()?;
 
         if config.http.enabled && default_chain_id != 0 {
@@ -176,7 +176,7 @@ async fn run_with_role(args: Args, role: Role) -> Result<()> {
                 broadcaster.clone(),
                 Arc::clone(&clickhouse_configs),
                 Arc::clone(&clickhouse_engines),
-                trusted_cidrs,
+                trusted_networks,
                 api_mode,
                 api::ApiLimits::from(&config.http),
             );
@@ -248,8 +248,8 @@ async fn run_with_role(args: Args, role: Role) -> Result<()> {
         // hot-reload path does: ClickHouse engines are registered by each
         // sync task after its schema setup, so a snapshot taken here would
         // leave engine=clickhouse unavailable.
-        let trusted_cidrs: api::SharedTrustedCidrs = Arc::new(std::sync::RwLock::new(
-            api::parse_cidrs(&config.http.trusted_cidrs)?,
+        let trusted_networks: api::SharedTrustedNetworks = Arc::new(std::sync::RwLock::new(
+            api::TrustedNetworks::from_config(&config.http)?,
         ));
         let router = api::router_shared_with_mode(
             Arc::clone(&pools),
@@ -257,7 +257,7 @@ async fn run_with_role(args: Args, role: Role) -> Result<()> {
             broadcaster.clone(),
             Arc::clone(&clickhouse_configs),
             Arc::clone(&clickhouse_engines),
-            trusted_cidrs,
+            trusted_networks,
             api_mode,
             api::ApiLimits::from(&config.http),
         );

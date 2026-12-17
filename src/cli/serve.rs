@@ -10,7 +10,9 @@ use std::future::IntoFuture;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
-use tidx::api::{self, ApiLimits, ApiMode, ChainClickHouseConfig, SharedTrustedCidrs, head_poller};
+use tidx::api::{
+    self, ApiLimits, ApiMode, ChainClickHouseConfig, SharedTrustedNetworks, head_poller,
+};
 use tidx::broadcast::Broadcaster;
 use tidx::clickhouse::ClickHouseEngine;
 use tidx::config::{ChainConfig, Config};
@@ -111,16 +113,16 @@ pub async fn run(args: Args) -> Result<()> {
         pools.insert(chain.chain_id, pool);
     }
 
-    let trusted_cidrs: SharedTrustedCidrs = Arc::new(std::sync::RwLock::new(api::parse_cidrs(
-        &config.http.trusted_cidrs,
-    )?));
+    let trusted_networks: SharedTrustedNetworks = Arc::new(std::sync::RwLock::new(
+        api::TrustedNetworks::from_config(&config.http)?,
+    ));
     let router = api::router_shared_with_mode(
         Arc::new(RwLock::new(pools)),
         default_chain_id,
         broadcaster,
         Arc::new(RwLock::new(clickhouse_configs)),
         Arc::new(RwLock::new(clickhouse_engines)),
-        trusted_cidrs,
+        trusted_networks,
         ApiMode::Serve,
         ApiLimits::from(&config.http),
     );

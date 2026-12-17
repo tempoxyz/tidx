@@ -38,6 +38,13 @@ pub struct HttpConfig {
     #[serde(default = "default_trusted_cidrs")]
     pub trusted_cidrs: Vec<String>,
 
+    /// Reverse proxies (CIDRs) whose `X-Forwarded-For` is believed when
+    /// resolving the client of an admin operation (default: none). A proxy
+    /// listed here is not an admin itself: the client it forwards must be in
+    /// `trusted_cidrs`.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+
     /// API statements that may run at once in this process, one-shot queries
     /// and live-stream statements together (default: 32). With several
     /// `tidx serve` copies, the database sees copies x this many.
@@ -66,6 +73,7 @@ impl Default for HttpConfig {
             port: 8080,
             bind: "0.0.0.0".to_string(),
             trusted_cidrs: default_trusted_cidrs(),
+            trusted_proxies: Vec::new(),
             max_concurrent_queries: default_max_concurrent_queries(),
             max_live_connections: default_max_live_connections(),
             live_idle_timeout_secs: default_live_idle_timeout_secs(),
