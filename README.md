@@ -720,6 +720,7 @@ For self-hosted multi-replica ClickHouse (coordinated by Keeper/ZooKeeper), set 
 | [`address_holder_deltas`](#address_holder_deltas) | Holder-first mirror of `token_holder_deltas`. |
 | [`dex_fills`](#dex_fills) | Decoded stablecoin-DEX `OrderFilled` events. |
 | [`dex_ohlc_1m`](#dex_ohlc_1m) | 1-minute OHLC candles per pair, refreshed on a schedule. |
+| [`dex_order_events`](#dex_order_events) | Decoded stablecoin-DEX `OrderPlaced` and `OrderFlipped` events, one row per order state. |
 | [`dex_orders`](#dex_orders) | Decoded stablecoin-DEX `OrderPlaced` events. |
 | [`dex_pair_liquidity`](#dex_pair_liquidity) | Pairs joined to their on-DEX base liquidity. |
 | [`dex_pairs`](#dex_pairs) | Decoded stablecoin-DEX `PairCreated` events. |
@@ -826,6 +827,8 @@ Decoded `PairCreated(bytes32 indexed key, address indexed base, address indexed 
 
 Decoded `OrderPlaced(uint128 indexed orderId, address indexed maker, address indexed token, uint128 amount, bool isBid, int16 tick, bool isFlipOrder, int16 flipTick)` events. `int16` ticks decode from their sign-extended ABI word (trailing 2 bytes, little-endian) so negatives are correct. `ReplacingMergeTree` ordered by `(token, orderId)` so pair-scoped filters (`WHERE token = base`) seek by sort key and joins by `orderId` use the bloom index.
 
+Rows hold each order's placement state. A flip order changes side and tick on every full fill without a new `OrderPlaced`, so price fills with [`dex_order_events`](#dex_order_events) instead. An order's pair never changes, so this table still resolves a pair's orders.
+
 | Column | Type | Description |
 |--------|------|-------------|
 | `block_num` | `Int64` | Block number |
@@ -843,12 +846,12 @@ Decoded `OrderPlaced(uint128 indexed orderId, address indexed maker, address ind
 | `isFlipOrder` | `UInt8` | 1 = flip order |
 | `flipTick` | `Int16` | Flip order price tick |
 
-#### dex_fills
+#### dex_order_events
 
 > [!NOTE]
 > Materialized view over `logs`, kept in sync on reorg.
 
-Decoded `OrderFilled(uint128 indexed orderId, address indexed maker, address indexed taker, uint128 amountFilled, bool partialFill)` events. The pair (`token`/`isBid`/`tick`) is not on this event. Join `orderId` to [`dex_orders`](#dex_orders). `ReplacingMergeTree` ordered by `(orderId, block_num, log_idx)` so the join probes by sort key, with bloom indexes on `maker`/`taker`/`tx_hash`.
+Every state an order takes: decoded `OrderPlaced` events plus `OrderFlipped(uint128 indexed orderId, address indexed maker, address indexed token, uint128 amount, bool isBid, int16 tick, int16 flipTick)` events. When a flip order is fully filled, the DEX flips it in place: it keeps its `orderId`, its side inverts, its tick becomes the old flip tick, and only `OrderFlipped` is emitted. This repeats on every full fill. A fill executes at the state in the latest row of its order before the fill's `(block_num, log_idx)`. The fill that triggers a flip comes before its `OrderFlipped`, so it executes at the pre-flip state. `ReplacingMergeTree` ordered by `(orderId, block_num, log_idx)`, so an order's history is one sort-key range.
 
 | Column | Type | Description |
 |--------|------|-------------|
@@ -858,7 +861,30 @@ Decoded `OrderFilled(uint128 indexed orderId, address indexed maker, address ind
 | `log_idx` | `Int32` | Log index |
 | `tx_hash` | `String` | Transaction hash |
 | `address` | `String` | Emitting contract (the DEX precompile) |
-| `orderId` | `UInt256` | Order id (join key to `dex_orders`) |
+| `orderId` | `UInt256` | Order id |
+| `maker` | `String` | Order maker |
+| `token` | `String` | Pair base token |
+| `amount` | `UInt256` | Order amount |
+| `isBid` | `UInt8` | 1 = bid, 0 = ask, from this event on |
+| `tick` | `Int16` | Order price tick, from this event on |
+| `eventType` | `String` | `placed` or `flipped` |
+
+#### dex_fills
+
+> [!NOTE]
+> Materialized view over `logs`, kept in sync on reorg.
+
+Decoded `OrderFilled(uint128 indexed orderId, address indexed maker, address indexed taker, uint128 amountFilled, bool partialFill)` events. The pair, side, and tick (`token`/`isBid`/`tick`) are not on this event. Take them from the latest [`dex_order_events`](#dex_order_events) row of the order before the fill's `(block_num, log_idx)`: a join on `orderId` alone against `dex_orders` prices every fill after a flip with the order's placement. `ReplacingMergeTree` ordered by `(orderId, block_num, log_idx)` so the join probes by sort key, with bloom indexes on `maker`/`taker`/`tx_hash`.
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `block_num` | `Int64` | Block number |
+| `block_timestamp` | `DateTime64(3, 'UTC')` | Block timestamp |
+| `tx_idx` | `Int32` | Transaction index |
+| `log_idx` | `Int32` | Log index |
+| `tx_hash` | `String` | Transaction hash |
+| `address` | `String` | Emitting contract (the DEX precompile) |
+| `orderId` | `UInt256` | Order id (join key to `dex_order_events`) |
 | `maker` | `String` | Fill maker |
 | `taker` | `String` | Fill taker |
 | `amountFilled` | `UInt256` | Amount filled |
@@ -868,22 +894,34 @@ Decoded `OrderFilled(uint128 indexed orderId, address indexed maker, address ind
 curl -G "https://indexer.testnet.tempo.xyz/query" \
   --data-urlencode "chainId=42431" \
   --data-urlencode "engine=clickhouse" \
-  --data-urlencode "sql=SELECT f.block_num, f.amountFilled, o.token, o.isBid, o.tick
-    FROM dex_fills f
-    JOIN dex_orders o ON o.orderId = f.orderId
-    WHERE o.token = '0x20c000000000000000000000b9537d11c60e8b50'
-    ORDER BY f.block_num DESC, f.log_idx DESC
-    LIMIT 10"
+  --data-urlencode "sql=WITH f AS (
+      SELECT block_num, log_idx, orderId, amountFilled
+      FROM dex_fills
+      WHERE orderId IN (
+        SELECT orderId FROM dex_orders
+        WHERE token = '0x20c000000000000000000000b9537d11c60e8b50'
+      )
+      ORDER BY block_num DESC, log_idx DESC
+      LIMIT 10
+    )
+    SELECT f.block_num AS block_num, f.amountFilled AS amountFilled,
+      argMax(e.isBid, (e.block_num, e.log_idx)) AS isBid,
+      argMax(e.tick, (e.block_num, e.log_idx)) AS tick
+    FROM dex_order_events e
+    JOIN f ON f.orderId = e.orderId
+    WHERE (e.block_num, e.log_idx) < (f.block_num, f.log_idx)
+    GROUP BY f.block_num, f.log_idx, f.amountFilled
+    ORDER BY f.block_num DESC, f.log_idx DESC"
 ```
 
 #### dex_ohlc_1m
 
 > [!NOTE]
-> Refreshable materialized view over `dex_fills ⋈ dex_orders`, recomputed on a schedule (every minute) over a rolling 30-day retention window.
+> Refreshable materialized view over `dex_fills FINAL ⋈ dex_order_events FINAL`, recomputed on a schedule (every minute) over a rolling 30-day retention window.
 
 1-minute OHLC (candlestick) buckets per trading pair, stored in a `MergeTree` ordered by `(token, bucket)`. Replaces scanning up to ~1000 raw fills and bucketing in memory on every chart request: a read becomes a primary-key range scan over candles, and long windows are no longer truncated. Coarser intervals (5m, 1h, …) re-bucket these 1m candles client-side (`high = max(high)`, `low = min(low)`, `open` = first bucket's open, `close` = last bucket's close, volumes summed); historical ranges beyond the retention window fall back to scanning `dex_fills`.
 
-Refreshable (full recompute + atomic swap) because candles are keyed by `(token, bucket)` with no `block_num`, so an incremental aggregate couldn't be reorg-pruned. This uses the same reasoning as `token_balances_snapshot`. Price math mirrors the API: `priceScale = 100000`, rate = `(priceScale + tick) / priceScale` for bids and its inverse for asks. Tune `REFRESH EVERY` and the retention window to fill volume.
+Refreshable (full recompute + atomic swap) because candles are keyed by `(token, bucket)` with no `block_num`, so an incremental aggregate couldn't be reorg-pruned. This uses the same reasoning as `token_balances_snapshot`. Each fill is priced at its order's state when it executed: the latest [`dex_order_events`](#dex_order_events) row of the order before the fill, so fills after a flip use the flipped side and tick. Both sources are read with `FINAL`, so rows duplicated by a replayed block range don't inflate volumes or counts before their parts merge. Price math mirrors the API: `priceScale = 100000`, rate = `(priceScale + tick) / priceScale` for bids and its inverse for asks. Tune `REFRESH EVERY` and the retention window to fill volume.
 
 | Column | Type | Description |
 |--------|------|-------------|
