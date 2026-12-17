@@ -718,6 +718,51 @@ fn top_level_with_end(sql: &str, dialect: &dyn Dialect) -> Result<usize> {
     Err(anyhow!("Failed to locate WITH clause"))
 }
 
+/// Cuts the statement delimiters (`;`) around a statement, keeping its text as
+/// written: the result runs from the first token that is not a `;` to the end
+/// of the last one.
+///
+/// The validators accept `;` around a statement, but text appended after it
+/// (a `LIMIT`) or a wrapper around it (a subquery) would end up behind the
+/// delimiter and be a syntax error. Whitespace and comments around the
+/// statement stay when no delimiter is on that side. The dialect must be the
+/// one the statement runs under, as it decides how string literals escape.
+pub(crate) fn trim_statement_delimiters<'a>(
+    sql: &'a str,
+    dialect: &dyn Dialect,
+) -> Result<&'a str> {
+    let tokens = Tokenizer::new(dialect, sql)
+        .tokenize_with_location()
+        .map_err(|e| anyhow!("SQL parse error: {e}"))?;
+    let code: Vec<_> = tokens
+        .iter()
+        .filter(|token| !matches!(token.token, Token::Whitespace(_)))
+        .collect();
+    let (Some(first), Some(last)) = (
+        code.iter()
+            .position(|token| token.token != Token::SemiColon),
+        code.iter()
+            .rposition(|token| token.token != Token::SemiColon),
+    ) else {
+        return Err(anyhow!("Empty query"));
+    };
+    let locate = |location| {
+        byte_index_for_location(sql, location)
+            .ok_or_else(|| anyhow!("Failed to locate the statement"))
+    };
+    let start = if first == 0 {
+        0
+    } else {
+        locate(code[first].span.start)?
+    };
+    let end = if last + 1 == code.len() {
+        sql.len()
+    } else {
+        locate(code[last].span.end)?
+    };
+    Ok(&sql[start..end])
+}
+
 pub(crate) fn byte_index_for_location(sql: &str, location: Location) -> Option<usize> {
     if location.line == 0 || location.column == 0 {
         return None;
