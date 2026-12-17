@@ -2747,6 +2747,59 @@ async fn test_dex_ohlc_ignores_unmerged_duplicate_rows() {
     }
 }
 
+/// Upgrading a deployment that already indexed DEX logs fills the new
+/// `dex_order_events` during schema setup, before the derived repair runs, and
+/// the repair restores it from `logs` as well.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_sink_schema_upgrade_seeds_and_repairs_dex_order_events() {
+    let Some((sink, ch)) = setup_sink().await else {
+        return;
+    };
+
+    let base = minute_start(10);
+    sink.write_logs(&flip_order_logs(base))
+        .await
+        .expect("write_logs failed");
+
+    // Roll the order-state objects back to a release that predates them, with
+    // `dex_ohlc_1m` still recorded under its earlier definition.
+    for ddl in [
+        "DROP VIEW dex_ohlc_1m SYNC",
+        "DROP VIEW dex_order_events_mv SYNC",
+        "DROP TABLE dex_order_events SYNC",
+        "ALTER TABLE tidx_schema_objects DELETE WHERE name IN (\
+            'dex_order_events', 'dex_order_events_mv', 'dex_order_events_20261217_seed'\
+         ) SETTINGS mutations_sync = 1",
+        "INSERT INTO tidx_schema_objects (name, checksum, kind) \
+         VALUES ('dex_ohlc_1m', 'pre-order-events-definition', 'refreshable_materialized_view')",
+    ] {
+        ch.query(ddl)
+            .await
+            .unwrap_or_else(|e| panic!("failed to run `{ddl}`: {e}"));
+    }
+
+    sink.ensure_schema_only()
+        .await
+        .expect("schema upgrade failed");
+    assert_eq!(dex_order_events(&ch).await, expected_flip_order_events());
+
+    refresh_dex_ohlc(&ch).await;
+    let ask = 100_000.0 / 100_100.0;
+    assert_eq!(
+        dex_candles(&ch, DEX_TOKEN_A).await[1],
+        candle(base, 2, [ask, ask, ask, ask], 100_000_000, 100_100_000, 1)
+    );
+
+    ch.query("TRUNCATE TABLE dex_order_events SYNC")
+        .await
+        .expect("failed to truncate dex_order_events");
+    sink.repair_derived_backfill_gaps()
+        .await
+        .expect("derived repair failed");
+    assert_eq!(dex_order_events(&ch).await, expected_flip_order_events());
+}
+
 const DEX_TOKEN_A: Address = address!("0x20c0000000000000000000000000000000000a0a");
 const DEX_TOKEN_B: Address = address!("0x20c0000000000000000000000000000000000b0b");
 const DEX_MAKER: Address = address!("0x1111111111111111111111111111111111111111");

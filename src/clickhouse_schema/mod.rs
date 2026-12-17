@@ -520,6 +520,7 @@ mod tests {
                 "token_holder_counts_20260618_wait_after_guard_delete",
                 "token_holder_counts",
             ),
+            ("dex_order_events_20261217_seed", "dex_order_events"),
         ] {
             assert!(
                 position(migration_name) > position(target),
