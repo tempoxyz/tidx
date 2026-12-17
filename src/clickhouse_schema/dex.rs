@@ -6,6 +6,9 @@ const DEX_ORDERS_SCHEMA: &str = include_str!("../../db/clickhouse/dex_orders.sql
 const DEX_ORDERS_SELECT: &str = include_str!("../../db/clickhouse/dex_orders_select.sql");
 const DEX_FILLS_SCHEMA: &str = include_str!("../../db/clickhouse/dex_fills.sql");
 const DEX_FILLS_SELECT: &str = include_str!("../../db/clickhouse/dex_fills_select.sql");
+const DEX_ORDER_EVENTS_SCHEMA: &str = include_str!("../../db/clickhouse/dex_order_events.sql");
+const DEX_ORDER_EVENTS_SELECT: &str =
+    include_str!("../../db/clickhouse/dex_order_events_select.sql");
 const DEX_OHLC_1M: &str = include_str!("../../db/clickhouse/dex_ohlc_1m.sql");
 const DEX_PAIR_LIQUIDITY: &str = include_str!("../../db/clickhouse/dex_pair_liquidity.sql");
 
@@ -16,8 +19,12 @@ const DEX_PAIR_LIQUIDITY: &str = include_str!("../../db/clickhouse/dex_pair_liqu
 /// of `logs` rows on every request and forces the exchange endpoints into a
 /// correlated `OrderFilled … IN (SELECT … FROM OrderPlaced …)` subquery. These
 /// pre-decoded `ReplacingMergeTree` tables make those reads a sort-key seek plus
-/// a plain `dex_fills ⋈ dex_orders` join, mirroring how `token_transfers`
-/// pre-decodes `Transfer`.
+/// a plain join, mirroring how `token_transfers` pre-decodes `Transfer`.
+///
+/// A flip order changes side and tick in place on every full fill
+/// (`OrderFlipped`), so `dex_orders` only holds an order's placement state.
+/// `dex_order_events` adds the flips to the placements: a fill executes at the
+/// state in its order's latest event before the fill.
 pub const OBJECTS: &[ClickHouseObject] = &[
     ClickHouseObject {
         name: "dex_pairs",
@@ -83,6 +90,27 @@ pub const OBJECTS: &[ClickHouseObject] = &[
         backfill: None,
     },
     ClickHouseObject {
+        name: "dex_order_events",
+        kind: ClickHouseObjectKind::Table(DEX_ORDER_EVENTS_SCHEMA),
+        depends_on: &["logs"],
+        public_query: true,
+        block_column: Some("block_num"),
+        backfill: Some(BackfillPolicy::Ranged {
+            select_sql: DEX_ORDER_EVENTS_SELECT,
+        }),
+    },
+    ClickHouseObject {
+        name: "dex_order_events_mv",
+        kind: ClickHouseObjectKind::MaterializedView {
+            target_table: "dex_order_events",
+            select_sql: DEX_ORDER_EVENTS_SELECT,
+        },
+        depends_on: &["logs", "dex_order_events"],
+        public_query: false,
+        block_column: None,
+        backfill: None,
+    },
+    ClickHouseObject {
         name: "dex_pair_liquidity",
         kind: ClickHouseObjectKind::View(DEX_PAIR_LIQUIDITY),
         depends_on: &["dex_pairs", "token_balances_snapshot"],
@@ -113,7 +141,7 @@ mod tests {
 
     #[test]
     fn decoded_tables_are_block_scoped_and_public() {
-        for name in ["dex_pairs", "dex_orders", "dex_fills"] {
+        for name in ["dex_pairs", "dex_orders", "dex_fills", "dex_order_events"] {
             let table = object(name);
             assert!(table.is_table(), "{name} should be a table");
             assert!(table.public_query, "{name} should be public");
@@ -158,6 +186,29 @@ mod tests {
                 "{mv_name} should only decode DEX precompile logs"
             );
         }
+    }
+
+    #[test]
+    fn order_events_decode_placed_and_flipped_from_logs() {
+        let ddl = object("dex_order_events_mv").ddl();
+        assert!(ddl.starts_with("CREATE MATERIALIZED VIEW IF NOT EXISTS dex_order_events_mv"));
+        assert!(ddl.contains("TO dex_order_events AS\n"));
+        assert!(ddl.contains("FROM logs"));
+        assert!(ddl.contains("address = '0xdec0000000000000000000000000000000000000'"));
+        // OrderPlaced and OrderFlipped selectors (keccak256 of each canonical
+        // signature). Dropping the flip selector would silently price fills
+        // after a flip with the order's placement state again.
+        for selector in [
+            "0xc200d837816d02c5ee9bf081cba1a32ab1482de7a738b41c0b357186b0b998cd",
+            "0x37a42d10bbce3e94e109a6a44e4479f0ee45dd6ecc6ca902168ea58e01ba32fe",
+        ] {
+            assert!(ddl.contains(selector), "should decode {selector}");
+        }
+        // Both events carry amount, isBid, and tick in data words 0-2.
+        assert!(ddl.contains("reinterpretAsUInt8(unhex(substring(data, 129, 2))) AS isBid"));
+        assert!(
+            ddl.contains("reinterpretAsInt16(reverse(unhex(substring(data, 191, 4)))) AS tick")
+        );
     }
 
     #[test]
