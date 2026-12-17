@@ -272,6 +272,13 @@ pub fn validate_receipts(blocks: &[Block], receipts: &[Vec<Receipt>]) -> anyhow:
                 let Some(log_index) = log.log_index else {
                     anyhow::bail!("Log of receipt {i} of block {block_num} has no log index");
                 };
+                // Stored as an `i32` `log_idx`, so a larger index would wrap onto another log's key.
+                if i32::try_from(log_index).is_err() {
+                    anyhow::bail!(
+                        "Log of receipt {i} of block {block_num} has log index {log_index}, expected at most {}",
+                        i32::MAX
+                    );
+                }
                 if let Some(prev) = prev_log_index
                     && log_index <= prev
                 {
@@ -719,6 +726,26 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Log of receipt 0 of block 1 has log index 1, expected more than 2"
+        );
+    }
+
+    #[test]
+    fn validate_receipts_rejects_log_index_beyond_i32() {
+        // 2^31 still increases, but would be stored as a negative `log_idx`, and 2^32 would
+        // wrap onto log 0.
+        let block = rpc_block(1, BLOCK_A, &[TX_1]);
+        let receipts = vec![rpc_receipt_with_logs(
+            BLOCK_A,
+            1,
+            0,
+            TX_1,
+            &[0, i32::MAX as u64, i32::MAX as u64 + 1],
+        )];
+
+        let err = validate_receipts(&[block], &[receipts]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Log of receipt 0 of block 1 has log index 2147483648, expected at most 2147483647"
         );
     }
 
