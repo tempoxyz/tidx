@@ -132,6 +132,10 @@ impl ClickHouseEngine {
             // A host that drops packets fails over in seconds, not after the
             // kernel's connect timeout.
             .connect_timeout(CONNECT_TIMEOUT)
+            // Credentials travel in custom headers that reqwest keeps across
+            // hosts, so a redirect would hand them (and, for 307/308, the
+            // SQL) to the Location host. A 3xx fails the query instead.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| anyhow!("Failed to create HTTP client: {e}"))?;
         Ok(Instance {
@@ -948,6 +952,44 @@ mod tests {
             "failover instance must not receive the query"
         );
         secondary_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_redirect_is_not_followed() {
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_url = format!("http://{}/", target.local_addr().unwrap());
+        // Would answer if the redirect were followed.
+        let target_task = tokio::spawn(serve_once(target, ok_response()));
+
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_url = format!("http://{}", origin.local_addr().unwrap());
+        let redirect = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let origin_task = tokio::spawn(serve_once(origin, redirect.into_bytes()));
+
+        let config = ClickHouseConfig {
+            enabled: true,
+            url: origin_url,
+            database: Some("default".to_string()),
+            user: Some("default".to_string()),
+            ..Default::default()
+        };
+        let engine = ClickHouseEngine::new(&config, 4217).unwrap();
+        let err = engine.query("SELECT 1 AS n", &[]).await.unwrap_err();
+
+        assert!(
+            err.to_string().starts_with("ClickHouse query failed"),
+            "{err:#}"
+        );
+        origin_task.await.unwrap();
+        // The stub finishes only once it has accepted a connection.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !target_task.is_finished(),
+            "redirect target must not receive a connection"
+        );
+        target_task.abort();
     }
 
     #[tokio::test]
