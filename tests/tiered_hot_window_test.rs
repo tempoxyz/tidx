@@ -424,3 +424,58 @@ async fn test_hot_window_ignores_rpc_head_behind_realtime_tip() {
         "a stale RPC head must not move the hot boundary"
     );
 }
+
+#[tokio::test]
+#[serial(db)]
+async fn test_hot_window_reconciles_with_rpc_head_slightly_behind_realtime_tip() {
+    let db = TestDb::empty().await;
+    db.truncate_all().await;
+
+    let now = Utc::now();
+    let chain = Chain::new(now);
+    let boundary_ts = week_start(week_index(now - chrono::Duration::days(3)));
+    let floor = (1..=HEAD)
+        .find(|&num| chain.timestamp(num) >= boundary_ts.timestamp())
+        .unwrap();
+    // A load-balanced backend one block behind what realtime already stored.
+    let rpc_head = HEAD - 1;
+    chain.head.store(rpc_head, Ordering::SeqCst);
+    let rpc_url = chain.serve().await;
+    update_tip_num(&db.pool, CHAIN_ID, HEAD, HEAD)
+        .await
+        .unwrap();
+
+    let retention = RetentionConfig {
+        pg_keep: "3d".to_string(),
+        prune_interval: "1h".to_string(),
+        require_clickhouse: false,
+    };
+    let tiered = TieredSync::new(
+        SinkSet::new(db.pool.clone()),
+        &rpc_url,
+        CHAIN_ID,
+        &retention,
+        20,
+        2,
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+    let handle = tokio::spawn(tiered.run(shutdown_rx));
+
+    // The hot window is still filled and the boundary set from the true floor.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let state = load_sync_state(&db.pool, CHAIN_ID).await.unwrap();
+            if state.is_some_and(|s| s.pruned_below == floor - 1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("hot window was not reconciled while the RPC head lags by one block");
+    let _ = shutdown_tx.send(());
+    let _ = handle.await;
+
+    assert!(!has_gaps(&db.pool, floor, rpc_head).await.unwrap());
+}

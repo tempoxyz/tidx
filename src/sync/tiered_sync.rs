@@ -271,19 +271,6 @@ impl TieredSync {
             .await?
             .map(|s| s.tip_num)
             .unwrap_or(0);
-        // A stale backend (for example behind a load balancer) can answer with a head below
-        // what realtime sync already stored. A floor derived from it can fall below blocks
-        // that were already pruned, and moving the boundary there routes tiered queries for
-        // that range to PostgreSQL, which no longer has the rows. Retry shortly instead.
-        if head < realtime_tip {
-            debug!(
-                chain_id = self.chain_id,
-                realtime_tip,
-                head,
-                "RPC head is behind the realtime tip, skipping the PostgreSQL hot window reconcile"
-            );
-            return Ok(Duration::from_secs(2));
-        }
         if !self.sinks.has_clickhouse() {
             // Without the archive, PostgreSQL heights above realtime's tip are realtime's
             // to write: it checks parent hashes, a gap fill does not. Realtime also jumps
@@ -310,6 +297,20 @@ impl TieredSync {
 
         let boundary_ts = hot_window_start(Utc::now(), self.keep);
         let floor = self.hot_window_floor(head, boundary_ts).await?;
+        // A stale backend (for example behind a load balancer) can answer with a head older
+        // than the hot window although realtime sync already stored newer blocks. The search
+        // then finds no hot block and returns `head + 1`, which would move the boundary below
+        // rows already pruned and route tiered queries for them to PostgreSQL. Retry shortly
+        // instead. A head only a few blocks behind still finds the true floor and reconciles.
+        if floor > head && head < realtime_tip {
+            debug!(
+                chain_id = self.chain_id,
+                realtime_tip,
+                head,
+                "RPC head predates the hot window, skipping the PostgreSQL hot window reconcile"
+            );
+            return Ok(Duration::from_secs(2));
+        }
         let boundary = floor.saturating_sub(1);
 
         if has_gaps(self.sinks.pool(), floor, head).await? {
