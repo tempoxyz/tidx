@@ -1,7 +1,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::{Json, Router, routing::post};
@@ -29,6 +29,8 @@ struct Chain {
     single_block_calls: Arc<AtomicUsize>,
     /// `eth_blockNumber` calls, one per reconciler tick.
     head_calls: Arc<AtomicUsize>,
+    /// The head `eth_blockNumber` answers with.
+    head: Arc<AtomicU64>,
 }
 
 impl Chain {
@@ -44,6 +46,7 @@ impl Chain {
             spacing_secs: span / HEAD as i64,
             single_block_calls: Arc::default(),
             head_calls: Arc::default(),
+            head: Arc::new(AtomicU64::new(HEAD)),
         }
     }
 
@@ -65,7 +68,7 @@ impl Chain {
             "eth_chainId" => json!(format!("0x{CHAIN_ID:x}")),
             "eth_blockNumber" => {
                 self.head_calls.fetch_add(1, Ordering::SeqCst);
-                json!(format!("0x{HEAD:x}"))
+                json!(format!("0x{:x}", self.head.load(Ordering::SeqCst)))
             }
             "eth_getBlockByNumber" => {
                 let num = request["params"][0].as_str().unwrap();
@@ -332,4 +335,92 @@ async fn test_hot_window_without_clickhouse_waits_for_stale_realtime_tip() {
     let _ = handle.await;
 
     assert!(!has_gaps(&db.pool, floor, tip).await.unwrap());
+}
+
+#[tokio::test]
+#[serial(db)]
+async fn test_hot_window_ignores_rpc_head_behind_realtime_tip() {
+    let db = TestDb::empty().await;
+    db.truncate_all().await;
+
+    let now = Utc::now();
+    let chain = Chain::new(now);
+    let head_calls = chain.head_calls.clone();
+    let head = chain.head.clone();
+    let boundary_ts = week_start(week_index(now - chrono::Duration::days(3)));
+    let floor = (1..=HEAD)
+        .find(|&num| chain.timestamp(num) >= boundary_ts.timestamp())
+        .unwrap();
+    // A block older than the hot window, so a floor derived from it lands below the one
+    // already reconciled.
+    let stale_head = 300;
+    assert!(chain.timestamp(stale_head) < boundary_ts.timestamp());
+    let rpc_url = chain.serve().await;
+    update_tip_num(&db.pool, CHAIN_ID, HEAD, HEAD)
+        .await
+        .unwrap();
+
+    let retention = RetentionConfig {
+        pg_keep: "3d".to_string(),
+        prune_interval: "1h".to_string(),
+        require_clickhouse: false,
+    };
+    let new_tiered = || {
+        TieredSync::new(
+            SinkSet::new(db.pool.clone()),
+            &rpc_url,
+            CHAIN_ID,
+            &retention,
+            20,
+            2,
+        )
+        .unwrap()
+    };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+    let handle = tokio::spawn(new_tiered().run(shutdown_rx));
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let state = load_sync_state(&db.pool, CHAIN_ID).await.unwrap();
+            if state.is_some_and(|s| s.pruned_below == floor - 1 && s.synced_num == HEAD) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("hot window was not hydrated");
+    let _ = shutdown_tx.send(());
+    let _ = handle.await;
+
+    // A fresh reconciler whose RPC backend is stuck on an old block.
+    head.store(stale_head, Ordering::SeqCst);
+    let calls_before = head_calls.load(Ordering::SeqCst);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+    let handle = tokio::spawn(new_tiered().run(shutdown_rx));
+
+    // A second tick means the first one returned a short wait instead of the one hour
+    // reconcile interval. The boundary moves on the first tick without the guard.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let state = load_sync_state(&db.pool, CHAIN_ID).await.unwrap().unwrap();
+            if state.pruned_below != floor - 1
+                || head_calls.load(Ordering::SeqCst) >= calls_before + 2
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("reconciler did not tick again while the RPC head is stale");
+    let _ = shutdown_tx.send(());
+    let _ = handle.await;
+
+    let state = load_sync_state(&db.pool, CHAIN_ID).await.unwrap().unwrap();
+    assert_eq!(
+        state.pruned_below,
+        floor - 1,
+        "a stale RPC head must not move the hot boundary"
+    );
 }
