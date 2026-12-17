@@ -176,6 +176,10 @@ mod tests {
 
         // token_transfers prunes before its source `logs`.
         assert!(token_transfers < logs);
+
+        // `dex_ohlc_1m` prices each fill at its order's latest earlier event, so
+        // fills prune before the order state they are priced against.
+        assert!(position("dex_fills") < position("dex_order_events"));
     }
 
     #[test]

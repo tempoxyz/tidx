@@ -68,27 +68,9 @@ pub const OBJECTS: &[ClickHouseObject] = &[
         block_column: None,
         backfill: None,
     },
-    ClickHouseObject {
-        name: "dex_fills",
-        kind: ClickHouseObjectKind::Table(DEX_FILLS_SCHEMA),
-        depends_on: &["logs"],
-        public_query: true,
-        block_column: Some("block_num"),
-        backfill: Some(BackfillPolicy::Ranged {
-            select_sql: DEX_FILLS_SELECT,
-        }),
-    },
-    ClickHouseObject {
-        name: "dex_fills_mv",
-        kind: ClickHouseObjectKind::MaterializedView {
-            target_table: "dex_fills",
-            select_sql: DEX_FILLS_SELECT,
-        },
-        depends_on: &["logs", "dex_fills"],
-        public_query: false,
-        block_column: None,
-        backfill: None,
-    },
+    // Before `dex_fills`, so reorg cleanup (derived tables in reverse) deletes fills
+    // first: a `dex_ohlc_1m` refresh between the two deletes then never prices a
+    // surviving fill against an order state older than its deleted flip.
     ClickHouseObject {
         name: "dex_order_events",
         kind: ClickHouseObjectKind::Table(DEX_ORDER_EVENTS_SCHEMA),
@@ -106,6 +88,27 @@ pub const OBJECTS: &[ClickHouseObject] = &[
             select_sql: DEX_ORDER_EVENTS_SELECT,
         },
         depends_on: &["logs", "dex_order_events"],
+        public_query: false,
+        block_column: None,
+        backfill: None,
+    },
+    ClickHouseObject {
+        name: "dex_fills",
+        kind: ClickHouseObjectKind::Table(DEX_FILLS_SCHEMA),
+        depends_on: &["logs"],
+        public_query: true,
+        block_column: Some("block_num"),
+        backfill: Some(BackfillPolicy::Ranged {
+            select_sql: DEX_FILLS_SELECT,
+        }),
+    },
+    ClickHouseObject {
+        name: "dex_fills_mv",
+        kind: ClickHouseObjectKind::MaterializedView {
+            target_table: "dex_fills",
+            select_sql: DEX_FILLS_SELECT,
+        },
+        depends_on: &["logs", "dex_fills"],
         public_query: false,
         block_column: None,
         backfill: None,
