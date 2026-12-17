@@ -580,6 +580,11 @@ struct CompactResponse {
     meta: Vec<ColumnMeta>,
     #[serde(default)]
     data: Vec<Vec<serde_json::Value>>,
+    /// Set when the query failed after the server had sent the headers and,
+    /// with `http_write_exception_in_output_format`, wrote the error into the
+    /// 200 response next to the rows streamed so far.
+    #[serde(default)]
+    exception: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -595,6 +600,13 @@ struct ColumnMeta {
 pub fn parse_query_response(body: &str) -> Result<QueryResult> {
     let mut response: CompactResponse = serde_json::from_str(body)
         .map_err(|e| anyhow!("Failed to parse ClickHouse JSON response: {e}"))?;
+    // The rows are partial, so a mid-stream failure must not read as success.
+    if let Some(exception) = &response.exception {
+        return Err(anyhow!(
+            "ClickHouse query failed: {}",
+            sanitize_server_error(exception)
+        ));
+    }
     wide_integers::restore(body, &mut response)?;
     let (columns, column_types) = response
         .meta
@@ -761,6 +773,23 @@ mod tests {
 
         let timeout_err = timeout_error(std::time::Duration::from_secs(2));
         assert!(!is_connection_error(&timeout_err));
+    }
+
+    #[test]
+    fn test_exception_in_ok_response_is_an_error() {
+        let exception = "Code: 159. DB::Exception: Timeout exceeded: elapsed 1.2 seconds, maximum: 1. \
+                         (TIMEOUT_EXCEEDED) (version 25.8.1.1 (official build))";
+        for data in ["[[1],[2]]", "[]"] {
+            let body = format!(
+                r#"{{"meta":[{{"name":"n","type":"UInt8"}}],"data":{data},"rows":0,"exception":"{exception}"}}"#
+            );
+            let err = parse_query_response(&body).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "ClickHouse query failed: Code: 159. DB::Exception: Timeout exceeded: elapsed 1.2 seconds, maximum: 1. (TIMEOUT_EXCEEDED)"
+            );
+            assert!(!is_connection_error(&err), "got: {err:#}");
+        }
     }
 
     #[tokio::test]
