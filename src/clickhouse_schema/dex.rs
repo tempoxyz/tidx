@@ -121,7 +121,7 @@ pub const OBJECTS: &[ClickHouseObject] = &[
     ClickHouseObject {
         name: "dex_ohlc_1m",
         kind: ClickHouseObjectKind::RefreshableMaterializedView(DEX_OHLC_1M),
-        depends_on: &["dex_fills", "dex_orders"],
+        depends_on: &["dex_fills", "dex_order_events"],
         public_query: true,
         // Self-storing refreshable MV keyed by (token, bucket): fully replaced
         // each refresh, so it's reorg-correct by construction and reorg cleanup
@@ -224,10 +224,15 @@ mod tests {
         assert!(ddl.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS dex_ohlc_1m"));
         assert!(ddl.contains("REFRESH EVERY"));
         assert!(ddl.contains("toStartOfInterval(block_timestamp, INTERVAL 1 MINUTE)"));
-        // OHLC built from the decoded join, with open/close anchored on the
-        // first/last fill in the bucket by (block_num, log_idx).
-        assert!(ddl.contains("FROM dex_fills"));
-        assert!(ddl.contains("dex_orders"));
+        // OHLC built from each fill and its order's state at the fill, with
+        // open/close anchored on the first/last fill in the bucket by
+        // (block_num, log_idx).
+        assert!(ddl.contains("FROM dex_fills FINAL"));
+        assert!(ddl.contains("FROM dex_order_events FINAL"));
+        assert!(!ddl.contains("FINAL AS"));
+        assert!(ddl.contains("ASOF INNER JOIN"));
+        assert!(ddl.contains("e ON f.orderId = e.orderId AND f.pos > e.pos"));
+        assert!(ddl.contains("toUInt128(block_num) * 4294967296 + toUInt128(log_idx) AS pos"));
         assert!(ddl.contains("argMin(rate, (block_num, log_idx)) AS open"));
         assert!(ddl.contains("argMax(rate, (block_num, log_idx)) AS close"));
         // Price math mirrors the API's priceScale = 100000 rate/quote formulas.
@@ -241,10 +246,19 @@ mod tests {
     #[test]
     fn ohlc_join_builds_only_on_orders_filled_in_the_window() {
         let ddl = object("dex_ohlc_1m").ddl();
-        // Joining the whole `dex_orders` table would load every order ever
-        // placed into memory on each refresh.
-        assert!(!ddl.contains("INNER JOIN dex_orders"));
-        assert!(ddl.contains("FROM dex_orders\n        WHERE orderId IN"));
+        // Joining the whole `dex_order_events` table would load every order
+        // ever placed or flipped into memory on each refresh.
+        assert!(!ddl.contains("JOIN dex_order_events"));
+        assert_eq!(
+            ddl.matches("FROM dex_order_events FINAL\n        WHERE orderId IN")
+                .count(),
+            2
+        );
+        // Events before the window collapse to each order's latest state.
+        assert!(ddl.contains("AND block_timestamp >= now() - INTERVAL 31 DAY\n        UNION ALL"));
+        assert!(
+            ddl.contains("AND block_timestamp < now() - INTERVAL 31 DAY\n        GROUP BY orderId")
+        );
         assert!(ddl.contains("max_memory_usage = 8589934592"));
     }
 

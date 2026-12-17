@@ -8,8 +8,13 @@
 
 mod common;
 
+use alloy::{
+    primitives::{Address, LogData, address},
+    sol_types::SolEvent,
+};
 use common::clickhouse::TestClickHouse;
 use serial_test::serial;
+use tempo_alloy::contracts::precompiles::{IStablecoinDEX, STABLECOIN_DEX_ADDRESS};
 use tidx::clickhouse::ClickHouseEngine;
 use tidx::clickhouse_schema::{base_objects, migrations, post_derived_migrations};
 use tidx::config::ClickHouseConfig;
@@ -2635,6 +2640,340 @@ async fn balance_rows(ch: &TestClickHouse, table: &str) -> Vec<(String, String, 
                 row["holder"].as_str().unwrap().to_string(),
                 row["balance"].as_str().unwrap().to_string(),
             )
+        })
+        .collect()
+}
+
+/// Fills after a flip are priced with the flipped side and tick, the fill that
+/// triggers a flip keeps the pre-flip price, and a flip back toggles again.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_dex_ohlc_prices_fills_with_order_state_at_fill() {
+    let Some((sink, ch)) = setup_sink().await else {
+        return;
+    };
+
+    let base = minute_start(10);
+    sink.write_logs(&flip_order_logs(base))
+        .await
+        .expect("write_logs failed");
+
+    assert_eq!(dex_order_events(&ch).await, expected_flip_order_events());
+
+    refresh_dex_ohlc(&ch).await;
+    let ask = 100_000.0 / 100_100.0;
+    assert_eq!(
+        dex_candles(&ch, DEX_TOKEN_A).await,
+        [
+            // The full fill that flips the bid is priced as the bid.
+            candle(base, 1, [1.0, 1.0, 1.0, 1.0], 100_000_000, 100_000_000, 1),
+            // The next full fill hits the flipped ask at tick 100 and flips it
+            // back to a bid at tick 0.
+            candle(base, 2, [ask, ask, ask, ask], 100_000_000, 100_100_000, 1),
+            // The bid flips to the ask again, and a fill later in the same
+            // block takes the ask.
+            candle(base, 3, [1.0, 1.0, ask, ask], 150_000_000, 150_050_000, 2),
+        ]
+    );
+    // A negative flip tick decodes from `OrderFlipped` like any other tick.
+    let pre_flip_ask = 100_000.0 / 100_020.0;
+    let flipped_bid = 99_970.0 / 100_000.0;
+    assert_eq!(
+        dex_candles(&ch, DEX_TOKEN_B).await,
+        [
+            candle(
+                base,
+                1,
+                [pre_flip_ask, pre_flip_ask, pre_flip_ask, pre_flip_ask],
+                10_000_000,
+                10_002_000,
+                1
+            ),
+            candle(
+                base,
+                2,
+                [flipped_bid, flipped_bid, flipped_bid, flipped_bid],
+                4_000_000,
+                3_998_800,
+                1
+            ),
+        ]
+    );
+}
+
+/// Unmerged duplicate source rows, such as a replayed block range leaves,
+/// don't inflate candle volumes or fill counts.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_dex_ohlc_ignores_unmerged_duplicate_rows() {
+    let Some((sink, ch)) = setup_sink().await else {
+        return;
+    };
+
+    let base = minute_start(10);
+    sink.write_logs(&flip_order_logs(base))
+        .await
+        .expect("write_logs failed");
+    for table in ["dex_fills", "dex_order_events"] {
+        ch.query(&format!("SYSTEM STOP MERGES {table}"))
+            .await
+            .unwrap_or_else(|e| panic!("failed to stop merges on {table}: {e}"));
+        let rows = ch.table_count(table).await.expect("count failed");
+        ch.query(&format!("INSERT INTO {table} SELECT * FROM {table}"))
+            .await
+            .unwrap_or_else(|e| panic!("failed to duplicate {table}: {e}"));
+        assert_eq!(ch.table_count(table).await.expect("count failed"), 2 * rows);
+        assert_eq!(
+            ch.table_count_final(table).await.expect("count failed"),
+            rows
+        );
+    }
+
+    refresh_dex_ohlc(&ch).await;
+    let ask = 100_000.0 / 100_100.0;
+    assert_eq!(
+        dex_candles(&ch, DEX_TOKEN_A).await,
+        [
+            candle(base, 1, [1.0, 1.0, 1.0, 1.0], 100_000_000, 100_000_000, 1),
+            candle(base, 2, [ask, ask, ask, ask], 100_000_000, 100_100_000, 1),
+            candle(base, 3, [1.0, 1.0, ask, ask], 150_000_000, 150_050_000, 2),
+        ]
+    );
+
+    for table in ["dex_fills", "dex_order_events"] {
+        ch.query(&format!("SYSTEM START MERGES {table}"))
+            .await
+            .unwrap_or_else(|e| panic!("failed to start merges on {table}: {e}"));
+    }
+}
+
+const DEX_TOKEN_A: Address = address!("0x20c0000000000000000000000000000000000a0a");
+const DEX_TOKEN_B: Address = address!("0x20c0000000000000000000000000000000000b0b");
+const DEX_MAKER: Address = address!("0x1111111111111111111111111111111111111111");
+const DEX_TAKER: Address = address!("0x2222222222222222222222222222222222222222");
+
+/// Start of the minute `minutes_ago` minutes back, inside `dex_ohlc_1m`'s
+/// rolling window.
+fn minute_start(minutes_ago: i64) -> chrono::DateTime<chrono::Utc> {
+    let now = chrono::Utc::now().timestamp();
+    chrono::DateTime::from_timestamp(now - now.rem_euclid(60) - minutes_ago * 60, 0).unwrap()
+}
+
+/// Two flip orders filled across four blocks, one minute apart from `base`:
+///
+/// - Order 1 (token A) is placed as a bid at tick 0 with flip tick 100. Each
+///   of its full fills flips it in place: to an ask at tick 100 (block 2),
+///   back to a bid at tick 0 (block 3), and to the ask again (block 4), where
+///   a partial fill later in the same block takes the ask.
+/// - Order 2 (token B) is placed as an ask at tick 20 with flip tick -30,
+///   flips to a bid at tick -30 (block 2), and is partially filled (block 3).
+fn flip_order_logs(base: chrono::DateTime<chrono::Utc>) -> Vec<LogRow> {
+    let blocks = [
+        vec![
+            order_placed(1, DEX_TOKEN_A, 100_000_000, true, 0, 100),
+            order_placed(2, DEX_TOKEN_B, 10_000_000, false, 20, -30),
+        ],
+        vec![
+            order_filled(1, 100_000_000, false),
+            order_flipped(1, DEX_TOKEN_A, 100_000_000, false, 100, 0),
+            order_filled(2, 10_000_000, false),
+            order_flipped(2, DEX_TOKEN_B, 10_000_000, true, -30, 20),
+        ],
+        vec![
+            order_filled(1, 100_000_000, false),
+            order_flipped(1, DEX_TOKEN_A, 100_000_000, true, 0, 100),
+            order_filled(2, 4_000_000, true),
+        ],
+        vec![
+            order_filled(1, 100_000_000, false),
+            order_flipped(1, DEX_TOKEN_A, 100_000_000, false, 100, 0),
+            order_filled(1, 50_000_000, true),
+        ],
+    ];
+    blocks
+        .into_iter()
+        .zip(1..)
+        .flat_map(|(events, block_num)| {
+            let block_timestamp = base + chrono::Duration::minutes(block_num - 1);
+            events.into_iter().zip(0..).map(move |(event, log_idx)| {
+                let topics = event.topics();
+                LogRow {
+                    block_num,
+                    block_timestamp,
+                    log_idx,
+                    tx_idx: 0,
+                    tx_hash: vec![block_num as u8; 32],
+                    address: STABLECOIN_DEX_ADDRESS.to_vec(),
+                    selector: Some(topics[0].to_vec()),
+                    topic0: Some(topics[0].to_vec()),
+                    topic1: topics.get(1).map(|topic| topic.to_vec()),
+                    topic2: topics.get(2).map(|topic| topic.to_vec()),
+                    topic3: topics.get(3).map(|topic| topic.to_vec()),
+                    data: event.data.to_vec(),
+                    is_virtual_forward: false,
+                }
+            })
+        })
+        .collect()
+}
+
+fn order_placed(
+    order_id: u128,
+    token: Address,
+    amount: u128,
+    is_bid: bool,
+    tick: i16,
+    flip_tick: i16,
+) -> LogData {
+    IStablecoinDEX::OrderPlaced {
+        orderId: order_id,
+        maker: DEX_MAKER,
+        token,
+        amount,
+        isBid: is_bid,
+        tick,
+        isFlipOrder: true,
+        flipTick: flip_tick,
+    }
+    .encode_log_data()
+}
+
+fn order_flipped(
+    order_id: u128,
+    token: Address,
+    amount: u128,
+    is_bid: bool,
+    tick: i16,
+    flip_tick: i16,
+) -> LogData {
+    IStablecoinDEX::OrderFlipped {
+        orderId: order_id,
+        maker: DEX_MAKER,
+        token,
+        amount,
+        isBid: is_bid,
+        tick,
+        flipTick: flip_tick,
+    }
+    .encode_log_data()
+}
+
+fn order_filled(order_id: u128, amount: u128, partial: bool) -> LogData {
+    IStablecoinDEX::OrderFilled {
+        orderId: order_id,
+        maker: DEX_MAKER,
+        taker: DEX_TAKER,
+        amountFilled: amount,
+        partialFill: partial,
+    }
+    .encode_log_data()
+}
+
+/// `(orderId, eventType, isBid, tick)` per row, in position order.
+fn expected_flip_order_events() -> Vec<(String, String, u64, i64)> {
+    [
+        ("1", "placed", 1, 0),
+        ("1", "flipped", 0, 100),
+        ("1", "flipped", 1, 0),
+        ("1", "flipped", 0, 100),
+        ("2", "placed", 0, 20),
+        ("2", "flipped", 1, -30),
+    ]
+    .map(|(order_id, event_type, is_bid, tick)| {
+        (order_id.to_string(), event_type.to_string(), is_bid, tick)
+    })
+    .to_vec()
+}
+
+async fn dex_order_events(ch: &TestClickHouse) -> Vec<(String, String, u64, i64)> {
+    let result = ch
+        .query_json(
+            "SELECT toString(orderId) AS orderId, eventType, isBid, tick \
+             FROM dex_order_events FINAL ORDER BY orderId, block_num, log_idx",
+        )
+        .await
+        .expect("dex_order_events query failed");
+    result["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["orderId"].as_str().unwrap().to_string(),
+                row["eventType"].as_str().unwrap().to_string(),
+                row["isBid"].as_u64().unwrap(),
+                row["tick"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+async fn refresh_dex_ohlc(ch: &TestClickHouse) {
+    ch.query("SYSTEM REFRESH VIEW dex_ohlc_1m")
+        .await
+        .expect("failed to refresh dex_ohlc_1m");
+    ch.query("SYSTEM WAIT VIEW dex_ohlc_1m")
+        .await
+        .expect("failed to wait for dex_ohlc_1m");
+}
+
+#[derive(Debug, PartialEq)]
+struct Candle {
+    bucket: i64,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    base_volume: String,
+    quote_volume: String,
+    fill_count: String,
+}
+
+/// The candle `minute` minutes after `base`, with `[open, high, low, close]`.
+fn candle(
+    base: chrono::DateTime<chrono::Utc>,
+    minute: i64,
+    [open, high, low, close]: [f64; 4],
+    base_volume: u128,
+    quote_volume: u128,
+    fill_count: u64,
+) -> Candle {
+    Candle {
+        bucket: (base + chrono::Duration::minutes(minute)).timestamp(),
+        open,
+        high,
+        low,
+        close,
+        base_volume: base_volume.to_string(),
+        quote_volume: quote_volume.to_string(),
+        fill_count: fill_count.to_string(),
+    }
+}
+
+async fn dex_candles(ch: &TestClickHouse, token: Address) -> Vec<Candle> {
+    let result = ch
+        .query_json(&format!(
+            "SELECT toUnixTimestamp(bucket) AS bucket, open, high, low, close, \
+             toString(base_volume) AS base_volume, toString(quote_volume) AS quote_volume, \
+             toString(fill_count) AS fill_count \
+             FROM dex_ohlc_1m WHERE token = '{}' ORDER BY bucket",
+            token.to_string().to_lowercase()
+        ))
+        .await
+        .expect("dex_ohlc_1m query failed");
+    result["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| Candle {
+            bucket: row["bucket"].as_i64().unwrap(),
+            open: row["open"].as_f64().unwrap(),
+            high: row["high"].as_f64().unwrap(),
+            low: row["low"].as_f64().unwrap(),
+            close: row["close"].as_f64().unwrap(),
+            base_volume: row["base_volume"].as_str().unwrap().to_string(),
+            quote_volume: row["quote_volume"].as_str().unwrap().to_string(),
+            fill_count: row["fill_count"].as_str().unwrap().to_string(),
         })
         .collect()
 }
