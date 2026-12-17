@@ -629,15 +629,13 @@ async fn read_limited_response(mut resp: reqwest::Response) -> Result<String> {
 
 /// Returns true for instance-specific transport failures, but not client
 /// timeouts or query-level errors that would recur on another instance.
+///
+/// Only the typed [`reqwest::Error`] counts: every transport error keeps it
+/// (see [`send_error`]), while the text of a server error echoes caller
+/// literals, so matching on it would let a query force a failover.
 pub(crate) fn is_connection_error(err: &anyhow::Error) -> bool {
-    if let Some(e) = err.downcast_ref::<reqwest::Error>() {
-        return e.is_connect() || !e.is_timeout();
-    }
-    let msg = err.to_string();
-    msg.contains("connection refused")
-        || msg.contains("Connection refused")
-        || msg.contains("connect error")
-        || msg.contains("dns error")
+    err.downcast_ref::<reqwest::Error>()
+        .is_some_and(|e| e.is_connect() || !e.is_timeout())
 }
 
 /// Query result from ClickHouse.
@@ -737,8 +735,21 @@ mod tests {
 
     #[test]
     fn test_is_connection_error() {
-        let conn_err = anyhow!("ClickHouse HTTP request failed: connection refused");
-        assert!(is_connection_error(&conn_err));
+        // Server error text echoes caller literals, so it must never classify
+        // as a transport failure.
+        for marker in [
+            "connection refused",
+            "Connection refused",
+            "connect error",
+            "dns error",
+        ] {
+            let err = anyhow!(
+                "ClickHouse query failed: Code: 395. DB::Exception: {marker}: while executing \
+                 'FUNCTION throwIf(1 :: 0, '{marker}' :: 1) -> throwIf(1, '{marker}')'. \
+                 (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)"
+            );
+            assert!(!is_connection_error(&err), "{marker}");
+        }
 
         let query_err =
             anyhow!("ClickHouse query failed: Code: 60. DB::Exception: Table logs doesn't exist");
@@ -891,6 +902,52 @@ mod tests {
         let primary_requests = primary_task.await.unwrap();
         assert!(primary_requests[1].starts_with("GET /replicas_status"));
         assert_eq!(secondary_task.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_query_error_text_does_not_fail_over() {
+        // ClickHouse echoes caller literals in its error text, so a failing
+        // statement must not replay on the failover instance.
+        let body = "Code: 395. DB::Exception: connection refused: while executing 'FUNCTION \
+                    throwIf(1 :: 0, 'connection refused' :: 1)'. \
+                    (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO) (version 24.8.1.1)";
+        let primary_response = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_url = format!("http://{}", primary.local_addr().unwrap());
+        let primary_task = tokio::spawn(serve_once(primary, primary_response.into_bytes()));
+
+        let secondary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secondary_url = format!("http://{}", secondary.local_addr().unwrap());
+        // Would answer if the query were replayed.
+        let secondary_task = tokio::spawn(serve_once(secondary, ok_response()));
+
+        let config = ClickHouseConfig {
+            enabled: true,
+            url: primary_url.clone(),
+            failover_urls: vec![secondary_url],
+            database: Some("default".to_string()),
+            ..Default::default()
+        };
+        let engine = ClickHouseEngine::new(&config, 4217).unwrap();
+        let err = engine.query("SELECT 1 AS n", &[]).await.unwrap_err();
+
+        assert!(!is_connection_error(&err), "got: {err:#}");
+        assert!(
+            err.to_string()
+                .ends_with("(FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)")
+        );
+        assert_eq!(engine.active_url(), primary_url);
+        primary_task.await.unwrap();
+        // The stub finishes only once it has accepted a connection.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !secondary_task.is_finished(),
+            "failover instance must not receive the query"
+        );
+        secondary_task.abort();
     }
 
     #[tokio::test]
