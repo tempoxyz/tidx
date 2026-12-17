@@ -157,9 +157,13 @@ impl TrustedNetworks {
 }
 
 fn in_any_cidr(cidrs: &[(IpAddr, u8)], ip: &IpAddr) -> bool {
+    // A dual-stack listener reports IPv4 peers as `::ffff:a.b.c.d`, and proxies
+    // may write either form, so match IPv4-mapped addresses as IPv4. Mapped
+    // networks are stored as IPv4 by `parse_cidrs`.
+    let ip = ip.to_canonical();
     cidrs
         .iter()
-        .any(|(network, prefix)| ip_in_cidr(ip, network, *prefix))
+        .any(|(network, prefix)| ip_in_cidr(&ip, network, *prefix))
 }
 
 /// Parse CIDR strings into (network, prefix_len) tuples
@@ -183,7 +187,13 @@ pub fn parse_cidrs(cidrs: &[String]) -> AnyhowResult<Vec<(IpAddr, u8)>> {
                 IpAddr::V6(_) if prefix > 128 => {
                     Err(anyhow!("Invalid CIDR '{cidr}': IPv6 prefix exceeds 128"))
                 }
-                _ => Ok((ip, prefix)),
+                // `::ffff:a.b.c.d/96+` covers only IPv4-mapped addresses, which
+                // `in_any_cidr` matches in their IPv4 form.
+                IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                    Some(v4) if prefix >= 96 => Ok((IpAddr::V4(v4), prefix - 96)),
+                    _ => Ok((ip, prefix)),
+                },
+                IpAddr::V4(_) => Ok((ip, prefix)),
             }
         })
         .collect()
@@ -1125,6 +1135,17 @@ mod tests {
         assert_eq!(parsed[0], ("100.64.0.0".parse().unwrap(), 10));
         assert_eq!(parsed[1], ("10.0.0.0".parse().unwrap(), 8));
         assert_eq!(parsed[2], ("192.168.1.0".parse().unwrap(), 24));
+
+        // IPv4-mapped networks are stored as IPv4; other IPv6 networks are kept.
+        let cidrs = vec![
+            "::ffff:10.0.0.0/104".to_string(),
+            "::ffff:0.0.0.0/80".to_string(),
+            "::1/128".to_string(),
+        ];
+        let parsed = parse_cidrs(&cidrs).unwrap();
+        assert_eq!(parsed[0], ("10.0.0.0".parse().unwrap(), 8));
+        assert_eq!(parsed[1], ("::ffff:0.0.0.0".parse().unwrap(), 80));
+        assert_eq!(parsed[2], ("::1".parse().unwrap(), 128));
     }
 
     #[test]

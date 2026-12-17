@@ -74,27 +74,39 @@ fn require_admin_mutation(
     Ok(())
 }
 
+/// Headers through which a proxy names the client it relays for.
+const FORWARDING_HEADERS: [&str; 3] = ["x-forwarded-for", "x-real-ip", "forwarded"];
+
 /// Resolve the client IP for admin checks.
 ///
-/// A peer that is not a trusted proxy is the client and its forwarding headers
-/// are ignored. For a trusted proxy peer only `X-Forwarded-For` is consulted;
-/// `X-Real-IP` is never read, because which of the two a given proxy writes is
-/// not something the caller may choose.
+/// A peer that is not a trusted proxy is the client, unless it sends any
+/// forwarding header. For a trusted proxy peer only `X-Forwarded-For` is
+/// consulted; `X-Real-IP` is never read, because which of the two a given proxy
+/// writes is not something the caller may choose.
 ///
-/// Returns `None` when the peer is a trusted proxy but the client cannot be
-/// determined (missing or malformed header, or a chain made only of proxies),
-/// so callers fail closed.
+/// Returns `None` when the client cannot be determined, so callers fail closed:
+/// a peer outside `trusted_proxies` that forwards a client, or a trusted proxy
+/// with a missing or malformed header or a chain made only of proxies.
 fn admin_client_ip(
     headers: &HeaderMap,
     networks: &TrustedNetworks,
     addr: &SocketAddr,
 ) -> Option<IpAddr> {
     let peer_ip = addr.ip();
-    if !networks.is_proxy(&peer_ip) {
-        return Some(peer_ip);
+    if networks.is_proxy(&peer_ip) {
+        return forwarded_client_ip(headers, networks);
     }
 
-    forwarded_client_ip(headers, networks)
+    // A peer that forwards a client is a proxy missing from `trusted_proxies`.
+    // Taking it as the client would let every caller it relays pass as the
+    // proxy, often loopback and so an admin. The CLI and curl send none.
+    if FORWARDING_HEADERS
+        .iter()
+        .any(|name| headers.contains_key(*name))
+    {
+        return None;
+    }
+    Some(peer_ip)
 }
 
 /// Resolve the client IP from `X-Forwarded-For`.
@@ -648,11 +660,19 @@ mod tests {
     }
 
     #[test]
-    fn test_ignores_forwarded_headers_without_trusted_proxies() {
-        // Loopback is an admin but not a proxy: it is the client itself.
+    fn test_rejects_forwarding_headers_from_unlisted_proxy() {
+        // A same-host proxy that is not in `trusted_proxies` connects from
+        // loopback, an admin; the callers it relays must not pass as it.
         let state = test_state(&["127.0.0.1/32"], &[]);
-        let headers = admin_headers(&[("x-forwarded-for", "203.0.113.10")]);
-        assert!(allowed(&state, "127.0.0.1", &headers));
+        for (name, value) in [
+            ("x-forwarded-for", "203.0.113.10"),
+            ("x-forwarded-for", "127.0.0.1"),
+            ("x-real-ip", "203.0.113.10"),
+            ("forwarded", "for=203.0.113.10"),
+        ] {
+            let headers = admin_headers(&[(name, value)]);
+            assert!(!allowed(&state, "127.0.0.1", &headers), "{name}: {value}");
+        }
 
         let headers = admin_headers(&[("x-forwarded-for", "127.0.0.1")]);
         assert!(!allowed(&state, "203.0.113.10", &headers));
@@ -781,10 +801,39 @@ mod tests {
             );
         }
 
-        // And it is not read for a peer that is not a proxy.
+        // And it cannot name the client of a peer that is not a proxy.
         let state = test_state(&["127.0.0.1/32"], &[]);
-        let headers = admin_headers(&[("x-real-ip", "203.0.113.10")]);
-        assert!(allowed(&state, "127.0.0.1", &headers));
+        let headers = admin_headers(&[("x-real-ip", "127.0.0.1")]);
+        assert!(!allowed(&state, "203.0.113.10", &headers));
+    }
+
+    #[test]
+    fn test_ipv4_mapped_addresses_match_ipv4_entries() {
+        // A dual-stack listener reports IPv4 peers in mapped form.
+        let state = test_state(&["127.0.0.1/32", "100.64.0.0/10"], &["10.0.0.0/8"]);
+        assert!(allowed(&state, "::ffff:127.0.0.1", &admin_headers(&[])));
+        let headers = admin_headers(&[("x-forwarded-for", "::ffff:100.64.12.34")]);
+        assert!(allowed(&state, "::ffff:10.0.0.2", &headers));
+        let headers = admin_headers(&[("x-forwarded-for", "203.0.113.10")]);
+        assert!(!allowed(&state, "::ffff:10.0.0.2", &headers));
+    }
+
+    #[test]
+    fn test_mapped_trusted_proxy_is_skipped_in_ipv4_form() {
+        // A proxy listed in mapped form must still be skipped when the chain
+        // names it in IPv4 form, or the walk stops at it and its loopback
+        // address passes as the admin client.
+        let state = test_state(
+            &["127.0.0.1/32", "::1/128"],
+            &["::ffff:127.0.0.1/128", "10.0.0.0/8"],
+        );
+        let headers = admin_headers(&[("x-forwarded-for", "203.0.113.10, 127.0.0.1")]);
+        assert!(!allowed(&state, "10.0.0.2", &headers));
+
+        // And a mapped admin entry admits the IPv4 form.
+        let state = test_state(&["::ffff:100.64.0.0/106"], &["10.0.0.0/8"]);
+        let headers = admin_headers(&[("x-forwarded-for", "100.64.12.34")]);
+        assert!(allowed(&state, "10.0.0.2", &headers));
     }
 
     // ========================================================================
