@@ -487,13 +487,19 @@ impl ClickHouseEngine {
             } else {
                 None
             };
-            let body = read_limited_response(resp).await;
-            // A proxy body that hits the client deadline is a timeout, which
-            // must not fail over, so keep that error over the proxy's status.
-            let error_text = if proxy_error.is_some() {
-                body?
-            } else {
-                body.unwrap_or_default()
+            let error_text = match read_limited_response(resp).await {
+                Ok(text) => text,
+                // A proxy body that hits the client deadline is a timeout,
+                // which must not fail over, so keep it over the proxy's
+                // status. Other body errors keep the status.
+                Err(e)
+                    if proxy_error.is_some()
+                        && e.downcast_ref::<reqwest::Error>()
+                            .is_some_and(reqwest::Error::is_timeout) =>
+                {
+                    return Err(e);
+                }
+                Err(_) => String::new(),
             };
             // Debug-formatted: the body is the server's text and may hold
             // line breaks or control characters.
@@ -1015,10 +1021,10 @@ mod tests {
 
     /// Sends one query to a primary that answers `primary_response` and
     /// returns whether it was replayed on the failover instance.
-    async fn fails_over_on(primary_response: String) -> bool {
+    async fn fails_over_on(primary_response: Vec<u8>) -> bool {
         let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let primary_url = format!("http://{}", primary.local_addr().unwrap());
-        let primary_task = tokio::spawn(serve_once(primary, primary_response.into_bytes()));
+        let primary_task = tokio::spawn(serve_once(primary, primary_response));
         let secondary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let secondary_url = format!("http://{}", secondary.local_addr().unwrap());
         let secondary_task = tokio::spawn(serve_once(secondary, ok_response()));
@@ -1053,8 +1059,14 @@ mod tests {
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            assert!(fails_over_on(response).await, "{status}");
+            assert!(fails_over_on(response.into_bytes()).await, "{status}");
         }
+        // A body the client cannot read as text still leaves the status.
+        let mut response =
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        response.extend_from_slice(&[0xff, 0xfe]);
+        assert!(fails_over_on(response).await, "503 with a non-UTF-8 body");
     }
 
     #[tokio::test]
@@ -1122,7 +1134,7 @@ mod tests {
         );
         for response in [clickhouse_unavailable, gateway_timeout] {
             let status = response.lines().next().unwrap_or_default().to_string();
-            assert!(!fails_over_on(response).await, "{status}");
+            assert!(!fails_over_on(response.into_bytes()).await, "{status}");
         }
     }
 
