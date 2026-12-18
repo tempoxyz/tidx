@@ -11,7 +11,7 @@ use std::net::{IpAddr, SocketAddr};
 use super::{ADMIN_MUTATION_HEADER, ApiError, AppState};
 use crate::clickhouse::QueryResult;
 use crate::query::{
-    EventSignature, apply_event_signature_ctes_clickhouse, convert_timestamp_literals_clickhouse,
+    EventSignature, apply_event_signature_ctes_clickhouse, checked_timestamp_literals,
     validate_clickhouse_query,
 };
 
@@ -21,7 +21,8 @@ use crate::query::{
 /// converted on its own.
 fn prepare_view_sql(sql: &str, signature: Option<&str>) -> Result<String, ApiError> {
     let signatures: Vec<&str> = signature.into_iter().collect();
-    let sql = convert_timestamp_literals_clickhouse(sql, &signatures);
+    let sql = checked_timestamp_literals(sql, &signatures)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     let sql = if signatures.is_empty() {
         sql
     } else {
@@ -173,65 +174,59 @@ pub async fn list_views(
 
     let database = format!("analytics_{}", params.chain_id);
 
-    // Query system.tables for views in analytics database
-    let sql = format!(
-        "SELECT name, engine FROM system.tables WHERE database = '{}' AND engine IN ('View', 'MaterializedView') ORDER BY name",
-        database
-    );
-
-    let result = clickhouse
-        .query(&sql, &[])
-        .await
-        .map_err(|e| ApiError::QueryError(e.to_string()))?;
-
-    let mut views = Vec::new();
-    for row in &result.rows {
-        let name = row
-            .first()
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let engine = row
-            .get(1)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        // Get columns for this view
-        let columns_sql = format!(
-            "SELECT name, type FROM system.columns WHERE database = '{}' AND table = '{}' ORDER BY position",
-            database, name
+    // Seek past the last column instead of counting rows: DDL on earlier
+    // views must not shift the page boundary. Encode names as data, not SQL.
+    const PAGE: usize = 2048;
+    let mut views: Vec<ViewInfo> = Vec::new();
+    let mut after = String::new();
+    loop {
+        let sql = format!(
+            "SELECT t.name, t.engine, c.name, c.type, toUInt32(c.position) FROM system.tables AS t
+         LEFT JOIN system.columns AS c ON c.database=t.database AND c.table=t.name
+         WHERE t.database='{database}' AND t.engine IN ('View','MaterializedView')
+         {after} ORDER BY t.name, c.position LIMIT {PAGE}"
         );
-        let columns_result = clickhouse
-            .query(&columns_sql, &[])
+        let result = clickhouse
+            .query_with_timeout(&sql, &[], 10_000)
             .await
             .map_err(|e| ApiError::QueryError(e.to_string()))?;
+        for row in &result.rows {
+            let [name, engine, column, ty, _] = row.as_slice() else {
+                return Err(ApiError::QueryError("Unexpected catalog row".into()));
+            };
+            let name = name.as_str().unwrap_or_default();
+            if views.last().is_none_or(|view| view.name != name) {
+                views.push(ViewInfo {
+                    name: name.to_owned(),
+                    engine: engine.as_str().unwrap_or_default().to_owned(),
+                    database: database.clone(),
+                    columns: vec![],
+                });
+            }
+            if let Some(column) = column.as_str().filter(|c| !c.is_empty()) {
+                views
+                    .last_mut()
+                    .expect("view just inserted")
+                    .columns
+                    .push(ColumnInfo {
+                        name: column.to_owned(),
+                        col_type: ty.as_str().unwrap_or_default().to_owned(),
+                    });
+            }
+        }
 
-        let columns: Vec<ColumnInfo> = columns_result
-            .rows
-            .iter()
-            .map(|col_row| ColumnInfo {
-                name: col_row
-                    .first()
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                col_type: col_row
-                    .get(1)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-            })
-            .collect();
-
-        views.push(ViewInfo {
-            name,
-            engine,
-            database: database.clone(),
-            columns,
-        });
+        if result.rows.len() < PAGE {
+            break;
+        }
+        let row = &result.rows[PAGE - 1];
+        let (Some(name), Some(position)) = (row[0].as_str(), row[4].as_u64()) else {
+            return Err(ApiError::QueryError("Invalid catalog cursor".into()));
+        };
+        after = format!(
+            "AND (t.name, c.position) > (unhex('{}'), {position})",
+            hex::encode(name)
+        );
     }
-
     Ok(Json(ListViewsResponse { ok: true, views }))
 }
 
@@ -340,7 +335,7 @@ pub async fn create_view(
 
     // 2. Create target table (infer schema from SELECT ... LIMIT 0)
     let create_table = format!(
-        "CREATE TABLE IF NOT EXISTS {}.{} ENGINE = {} ORDER BY ({}) AS {} LIMIT 0",
+        "CREATE TABLE {}.{} ENGINE = {} ORDER BY ({}) AS {} LIMIT 0",
         database, table_name, req.engine, order_by, sql
     );
     clickhouse
@@ -350,7 +345,7 @@ pub async fn create_view(
 
     // 3. Create materialized view
     let create_mv = format!(
-        "CREATE MATERIALIZED VIEW IF NOT EXISTS {}.{} TO {}.{} AS {}",
+        "CREATE MATERIALIZED VIEW {}.{} TO {}.{} AS {}",
         database, mv_name, database, table_name, sql
     );
     clickhouse
@@ -423,15 +418,19 @@ pub async fn delete_view(
 
     // Drop MV first
     let drop_mv = format!("DROP VIEW IF EXISTS {}.{}", database, mv_name);
-    if clickhouse.query(&drop_mv, &[]).await.is_ok() {
-        deleted.push(mv_name);
-    }
+    clickhouse
+        .query(&drop_mv, &[])
+        .await
+        .map_err(|e| ApiError::QueryError(format!("Failed to drop view: {e}")))?;
+    deleted.push(mv_name);
 
     // Drop target table
     let drop_table = format!("DROP TABLE IF EXISTS {}.{}", database, name);
-    if clickhouse.query(&drop_table, &[]).await.is_ok() {
-        deleted.push(name);
-    }
+    clickhouse
+        .query(&drop_table, &[])
+        .await
+        .map_err(|e| ApiError::QueryError(format!("Failed to drop target table: {e}")))?;
+    deleted.push(name);
 
     Ok(Json(DeleteViewResponse { ok: true, deleted }))
 }
@@ -472,7 +471,7 @@ pub async fn get_view(
         database, name
     );
     let result = clickhouse
-        .query(&sql, &[])
+        .query_with_timeout(&sql, &[], 10000)
         .await
         .map_err(|e| ApiError::QueryError(e.to_string()))?;
 
@@ -495,9 +494,10 @@ pub async fn get_view(
     // Get row count
     let count_sql = format!("SELECT count() FROM {}.{}", database, name);
     let row_count = clickhouse
-        .query(&count_sql, &[])
+        .query_with_timeout(&count_sql, &[], 10000)
         .await
-        .map_or(0, |result| count_value(&result));
+        .map(|result| count_value(&result))
+        .map_err(|e| ApiError::QueryError(e.to_string()))?;
 
     Ok(Json(GetViewResponse {
         ok: true,

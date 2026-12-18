@@ -151,22 +151,40 @@ pub fn parse_cidrs(cidrs: &[String]) -> AnyhowResult<Vec<(IpAddr, u8)>> {
             let prefix: u8 = prefix
                 .parse()
                 .map_err(|e| anyhow!("Invalid CIDR '{cidr}': invalid prefix: {e}"))?;
-            match ip {
+            let (network, bits) = match ip {
                 IpAddr::V4(_) if prefix > 32 => {
                     Err(anyhow!("Invalid CIDR '{cidr}': IPv4 prefix exceeds 32"))
                 }
                 IpAddr::V6(_) if prefix > 128 => {
                     Err(anyhow!("Invalid CIDR '{cidr}': IPv6 prefix exceeds 128"))
                 }
+                IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => {
+                    let bits = prefix.checked_sub(96).ok_or_else(|| {
+                        anyhow!("Invalid mapped IPv4 CIDR '{cidr}': prefix must be at least 96")
+                    })?;
+                    Ok((ip.to_canonical(), bits))
+                }
                 _ => Ok((ip, prefix)),
-            }
+            }?;
+            // Legacy configs may specify a host address inside the range.
+            // Clear host bits exactly as the old membership test did.
+            let network = match network {
+                IpAddr::V4(v) => IpAddr::V4(
+                    (u32::from(v) & u32::MAX.checked_shl(32 - u32::from(bits)).unwrap_or(0)).into(),
+                ),
+                IpAddr::V6(v) => IpAddr::V6(
+                    (u128::from(v) & u128::MAX.checked_shl(128 - u32::from(bits)).unwrap_or(0))
+                        .into(),
+                ),
+            };
+            Ok((network, bits))
         })
         .collect()
 }
 
 /// Check if an IP is within a CIDR range
 fn ip_in_cidr(ip: &IpAddr, network: &IpAddr, prefix_len: u8) -> bool {
-    match (ip, network) {
+    match (&ip.to_canonical(), network) {
         (IpAddr::V4(ip), IpAddr::V4(net)) => {
             if prefix_len > 32 {
                 return false;
@@ -323,22 +341,35 @@ fn build_router(state: AppState, mode: ApiMode) -> Router<()> {
         );
     }
 
+    // Share admission with /query and bound the entire catalog walk, not
+    // just each individual ClickHouse statement.
+    let budget = axum::middleware::from_fn_with_state(state.query_permits.clone(), view_budget);
+    let list = get(views::list_views).layer::<_, Infallible>(budget.clone());
+    let detail = get(views::get_view).layer::<_, Infallible>(budget);
     router = match mode {
-        ApiMode::Serve => router
-            .route("/views", get(views::list_views))
-            .route("/views/{name}", get(views::get_view)),
+        ApiMode::Serve => router.route("/views", list).route("/views/{name}", detail),
         ApiMode::Full | ApiMode::Sync => router
-            .route("/views", get(views::list_views).post(views::create_view))
-            .route(
-                "/views/{name}",
-                get(views::get_view).delete(views::delete_view),
-            ),
+            .route("/views", list.post(views::create_view))
+            .route("/views/{name}", detail.delete(views::delete_view)),
     };
 
     router
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+async fn view_budget(
+    State(permits): State<Arc<Semaphore>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Ok(_permit) = permits.try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    tokio::time::timeout(Duration::from_secs(10), next.run(req))
+        .await
+        .unwrap_or_else(|_| StatusCode::GATEWAY_TIMEOUT.into_response())
 }
 
 /// Fails while a realtime sync tick in this process has been stuck for
@@ -1150,10 +1181,28 @@ mod tests {
     }
 
     #[test]
-    fn test_http_config_default_trusts_only_loopback() {
+    fn test_default_trust_and_mapped_peers() {
         let parsed = parse_cidrs(&HttpConfig::default().trusted_cidrs).unwrap();
-        assert!(parsed.contains(&("127.0.0.1".parse().unwrap(), 32)));
-        assert!(parsed.contains(&("::1".parse().unwrap(), 128)));
+        assert_eq!(parsed, [] as [(IpAddr, u8); 0]);
+        assert!(parse_cidrs(&["::ffff:127.0.0.1/32".into()]).is_err());
+        for (cidr, network) in [
+            ("::ffff:192.0.2.1/120", "192.0.2.0"),
+            ("10.1.2.3/8", "10.0.0.0"),
+            ("::1/64", "::"),
+        ] {
+            assert_eq!(
+                parse_cidrs(&[cidr.into()]).unwrap()[0].0,
+                network.parse::<IpAddr>().unwrap()
+            );
+        }
+        let (net, bits) = parse_cidrs(&["::ffff:192.0.2.0/120".into()]).unwrap()[0];
+        assert!(ip_in_cidr(&"::ffff:192.0.2.1".parse().unwrap(), &net, bits));
+        assert!(!ip_in_cidr(&"192.0.3.1".parse().unwrap(), &net, bits));
+        assert!(!ip_in_cidr(
+            &"::ffff:192.0.2.1".parse().unwrap(),
+            &"::".parse().unwrap(),
+            0
+        ));
     }
 
     #[test]

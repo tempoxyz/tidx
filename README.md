@@ -436,6 +436,14 @@ part. Otherwise the formatter uses 3, 6 or 9 digits, whichever shortest group
 preserves the stored precision. For example, 123 milliseconds is formatted as
 `2026-09-11T22:38:08.123+00:00`.
 
+Run the API with a separate PostgreSQL `api_url` login granted only SELECT
+on the required relations and USAGE on their schemas. Do not grant CREATE
+on those schemas. Public PostgreSQL queries use read-only transactions;
+explicit core table references may use the `public` schema only.
+
+PostgreSQL JSON cells preserve wide or non-round-tripping numbers as strings.
+Nested JSON is limited to 48 levels and 100,000 structural entries per response.
+
 Finite PostgreSQL `NUMERIC` values and ClickHouse 128-bit and 256-bit integer
 columns are returned as exact decimal strings. This also applies to the hot and
 cold halves of a tiered query. SQL NULL is returned as JSON `null`.
@@ -492,7 +500,12 @@ GET  /metrics                                            Prometheus metrics
 
 Manage ClickHouse materialized views for pre-computed analytics. Views are stored in `analytics_{chainId}` database and auto-update on new data.
 
-**Note:** POST and DELETE require connection from a trusted IP (configured via `trusted_cidrs`). When the connection comes from a trusted proxy, the client is resolved from `X-Forwarded-For` by skipping trusted hops from the right; add every proxy hop to `trusted_cidrs`.
+**Note:** No networks are trusted by default, including loopback. To allow local
+administration, explicitly configure `trusted_cidrs = ["127.0.0.1/32", "::1/128"]`.
+Host bits are normalized to the network address. IPv4-mapped addresses match IPv4
+networks. Repeating a create for an existing table fails without backfilling it.
+
+POST and DELETE require connection from a trusted IP (configured via `trusted_cidrs`). When the connection comes from a trusted proxy, the client is resolved from `X-Forwarded-For` by skipping trusted hops from the right; add every proxy hop to `trusted_cidrs`.
 
 #### List Views
 

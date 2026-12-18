@@ -144,6 +144,10 @@ fn convert_every_timestamp_literal(sql: &str) -> String {
 }
 
 pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> String {
+    checked_timestamp_literals(sql, signatures).unwrap_or_else(|_| sql.to_owned())
+}
+
+pub(crate) fn checked_timestamp_literals(sql: &str, signatures: &[&str]) -> anyhow::Result<String> {
     use sqlparser::ast::{
         BinaryOperator, FunctionArg, FunctionArgExpr, FunctionArguments, JoinOperator, Query,
         SelectItemQualifiedWildcardKind, Value, Visit, Visitor,
@@ -151,15 +155,15 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
     use sqlparser::tokenizer::Span;
 
     if !TS_LITERAL_RE.is_match(sql) {
-        return sql.to_string();
+        return Ok(sql.to_string());
     }
     // Too long to be accepted: skip the parse and leave it unchanged, so the
     // length check that follows still rejects it.
     if sql.len() > validator::MAX_QUERY_LENGTH {
-        return sql.to_string();
+        return Ok(sql.to_string());
     }
     let Ok(statements) = Parser::parse_sql(&ClickHouseDialect {}, sql) else {
-        return convert_every_timestamp_literal(sql);
+        return Ok(convert_every_timestamp_literal(sql));
     };
 
     let text_columns: HashSet<String> = signatures
@@ -190,7 +194,8 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         query_depth: usize,
         aliased: Vec<(Span, String)>,
         identifiers: HashSet<String>,
-        converted: Vec<Span>,
+        converted: HashSet<Span>,
+        remaining: usize,
         converted_names: HashSet<String>,
         alias_literals: Vec<(String, Span)>,
         alias_refs: Vec<(String, String)>,
@@ -434,8 +439,12 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         /// reaches it through a string function or an alias.
         fn convert_to_timestamp(&mut self, expr: &Expr) {
             let _ = sqlparser::ast::visit_expressions(expr, |inner| {
+                if self.remaining == 0 {
+                    return ControlFlow::Break(());
+                }
+                self.remaining -= 1;
                 if let Some(span) = literal_span(inner) {
-                    self.converted.push(span);
+                    self.converted.insert(span);
                 }
                 match inner {
                     // A scalar subquery's result is its SELECT list.
@@ -465,6 +474,10 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
                         if let SelectItem::ExprWithAlias { expr, alias } = item {
                             let alias = alias.value.to_ascii_lowercase();
                             let _ = sqlparser::ast::visit_expressions(expr, |inner| {
+                                if self.remaining == 0 {
+                                    return ControlFlow::Break(());
+                                }
+                                self.remaining -= 1;
                                 if let Some(span) = literal_span(inner) {
                                     self.alias_literals.push((alias.clone(), span));
                                 }
@@ -542,6 +555,9 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         }
 
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if self.remaining == 0 {
+                return ControlFlow::Break(());
+            }
             match expr {
                 Expr::Identifier(ident) => {
                     self.identifiers.insert(ident.value.to_ascii_lowercase());
@@ -692,7 +708,8 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         query_depth: 0,
         aliased: Vec::new(),
         identifiers: HashSet::new(),
-        converted: Vec::new(),
+        converted: HashSet::new(),
+        remaining: validator::MAX_QUERY_LENGTH,
         converted_names: HashSet::new(),
         alias_literals: Vec::new(),
         alias_refs: Vec::new(),
@@ -703,10 +720,14 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         too_deep: false,
     };
     let _ = statements.visit(&mut collector);
+    anyhow::ensure!(
+        collector.remaining > 0,
+        "Timestamp expression work limit exceeded"
+    );
     // Too many nested subqueries and CTEs to follow: rewrite every literal,
     // as for SQL that does not parse.
     if collector.too_deep {
-        return convert_every_timestamp_literal(sql);
+        return Ok(convert_every_timestamp_literal(sql));
     }
     let mut text: HashSet<Span> = collector.text.into_iter().collect();
     text.extend(
@@ -773,7 +794,7 @@ pub fn convert_timestamp_literals_clickhouse(sql: &str, signatures: &[&str]) -> 
         last = end;
     }
     out.push_str(&sql[last..]);
-    out
+    Ok(out)
 }
 
 /// Byte offsets of parser locations (1-based line and character column), in
@@ -1185,6 +1206,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn timestamp_operand_work_is_bounded() {
+        let items = vec!["1"; 3000].join(",");
+        let mut expr = format!("'2026-07-09T05:30:42+02:00' IN ({items})");
+        for _ in 0..26 {
+            expr = format!("({expr}) = 1");
+        }
+        let result = checked_timestamp_literals(&format!("SELECT {expr}"), &[]);
+        assert!(result.is_err());
+    }
 
     #[test]
     fn timestamp_rewrite_walks_nested_wildcards_once() {

@@ -237,6 +237,7 @@ async fn run_with_role(args: Args, role: Role) -> Result<()> {
                         );
                     }
                     Err(e) => {
+                        event.initialization_failed().await;
                         error!(error = %e, chain = %event.chain.name, "Failed to initialize new chain");
                     }
                 }

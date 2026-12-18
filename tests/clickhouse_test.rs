@@ -242,6 +242,34 @@ async fn exercise_view_cli(ch: &TestClickHouse, chain_id: u64) -> anyhow::Result
         if args[0] == "create" {
             let stdout = String::from_utf8_lossy(&output.stdout);
             anyhow::ensure!(stdout.contains("Backfilled 2 rows"), "{stdout}");
+            let repeat = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
+                .args(["views", "--url", &url])
+                .args(&args)
+                .output()
+                .await?;
+            anyhow::ensure!(
+                !repeat.status.success(),
+                "duplicate create should fail before backfill"
+            );
+            // Cross a page boundary inside a single view.
+            let fields = (0..2050)
+                .map(|i| format!("{i} AS field{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            ch.query(&format!("CREATE VIEW wide_catalog AS SELECT {fields}"))
+                .await?;
+            let listing = reqwest::get(format!("{url}/views?chainId={chain}"))
+                .await?
+                .error_for_status()?
+                .json::<serde_json::Value>()
+                .await?;
+            anyhow::ensure!(listing["views"][0]["name"] == "cli_blocks_mv", "{listing}");
+            let columns = listing["views"][1]["columns"].as_array().unwrap();
+            assert_eq!(columns.len(), 2050);
+            for (index, column) in columns.iter().enumerate() {
+                assert_eq!(column["name"], format!("field{index}"));
+            }
+            ch.query("DROP VIEW wide_catalog").await?;
             let view = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
                 .args(["views", "--url", &url, "get"])
                 .args(["--chain-id", &chain, "cli_blocks"])
@@ -262,6 +290,18 @@ async fn exercise_view_cli(ch: &TestClickHouse, chain_id: u64) -> anyhow::Result
             args[0]
         );
     }
+    // A name collision must fail the first DROP and leave the target intact.
+    ch.query("CREATE TABLE occupied_mv (n UInt8) ENGINE=Memory")
+        .await?;
+    ch.query("CREATE TABLE occupied (n UInt8) ENGINE=Memory")
+        .await?;
+    let response = reqwest::Client::new()
+        .delete(format!("{url}/views/occupied?chainId={chain}"))
+        .header("x-tidx-admin", "1")
+        .send()
+        .await?;
+    anyhow::ensure!(response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    anyhow::ensure!(ch.query("EXISTS TABLE occupied").await?.trim() == "1");
     Ok(())
 }
 

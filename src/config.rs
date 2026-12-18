@@ -123,7 +123,7 @@ fn default_live_max_duration_secs() -> u64 {
 }
 
 fn default_trusted_cidrs() -> Vec<String> {
-    vec!["127.0.0.1/32".to_string(), "::1/128".to_string()]
+    Vec::new()
 }
 
 fn default_metrics_port() -> u16 {

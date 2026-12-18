@@ -202,7 +202,9 @@ async fn run_via_http(base_url: &str, args: &Args) -> Result<()> {
         .chain_id
         .ok_or_else(|| anyhow::anyhow!("--chain-id required when using --url"))?;
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
     let mut url = reqwest::Url::parse(&format!("{}/query", base_url.trim_end_matches('/')))?;
 
     // Extract basic auth credentials from URL before building the request
@@ -236,15 +238,26 @@ async fn run_via_http(base_url: &str, args: &Args) -> Result<()> {
         req = req.basic_auth(user, password.as_deref());
     }
 
-    let resp = req.send().await?;
+    let mut resp = req.send().await?;
     let status = resp.status();
-    let body = resp.text().await?;
+    // Bound decoded bytes (including compressed, chunked and error responses).
+    // Tiered responses can contain two 10 MiB arms plus metadata.
+    const MAX_RESPONSE: usize = 32 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        anyhow::ensure!(
+            chunk.len() <= MAX_RESPONSE - bytes.len(),
+            "Remote response exceeds 32 MiB"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    let body = std::str::from_utf8(&bytes)?;
 
     if !status.is_success() {
         anyhow::bail!("HTTP {}: {}", status, body);
     }
 
-    let parsed: serde_json::Value = serde_json::from_str(&body)?;
+    let parsed: serde_json::Value = serde_json::from_str(body)?;
 
     if !parsed["ok"].as_bool().unwrap_or(false) {
         let err = parsed["error"].as_str().unwrap_or("Unknown error");
