@@ -45,7 +45,568 @@ static HEX_LITERAL_RE: LazyLock<Regex> =
 /// Convert '0x...' hex literals to '\x...' for PostgreSQL bytea comparison.
 /// Only replaces hex values of 40+ chars (addresses, topics, hashes), not short '0x' prefixes.
 pub fn convert_hex_literals_postgres(sql: &str) -> String {
-    HEX_LITERAL_RE.replace_all(sql, r"'\x$1'").into_owned()
+    convert_hex_for_events(sql, &[])
+}
+
+pub(crate) fn convert_hex_for_events(sql: &str, signatures: &[&str]) -> String {
+    use sqlparser::ast::{BinaryOperator, Value};
+    if !HEX_LITERAL_RE.is_match(sql) {
+        return sql.into();
+    }
+    let Ok(mut statements) = Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, sql) else {
+        return sql.into();
+    };
+    use sqlparser::ast::{Query, Visit, Visitor};
+    // sqlparser has query hooks but no SELECT hooks. Give each set arm
+    // its own query scope in the analysis tree only; SQL is never rendered.
+    struct SetScopes;
+    impl sqlparser::ast::VisitorMut for SetScopes {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+            fn split(body: &mut SetExpr) {
+                if let SetExpr::SetOperation { left, right, .. } = body {
+                    for arm in [left, right] {
+                        if matches!(arm.as_ref(), SetExpr::Select(_)) {
+                            let mut scoped = Query {
+                                with: None,
+                                body: Box::new(SetExpr::Values(sqlparser::ast::Values {
+                                    explicit_row: false,
+                                    value_keyword: false,
+                                    rows: vec![],
+                                })),
+                                order_by: None,
+                                limit_clause: None,
+                                fetch: None,
+                                locks: vec![],
+                                for_clause: None,
+                                settings: None,
+                                format_clause: None,
+                                pipe_operators: vec![],
+                            };
+                            std::mem::swap(arm, &mut scoped.body);
+                            **arm = SetExpr::Query(Box::new(scoped));
+                        } else {
+                            split(arm);
+                        }
+                    }
+                }
+            }
+            split(&mut query.body);
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = sqlparser::ast::VisitMut::visit(&mut statements, &mut SetScopes);
+    // Resolve references against each SELECT's inputs, not a global set of
+    // column names. A CTE/derived table exposes its projected names only.
+    type Columns = HashMap<String, bool>;
+    type Relations = HashMap<String, Arc<Columns>>;
+    fn bytea(ty: &sqlparser::ast::DataType) -> bool {
+        use sqlparser::ast::DataType;
+        match ty {
+            DataType::Bytea => true,
+            DataType::Custom(name, _) => {
+                let names: Vec<_> = name
+                    .0
+                    .iter()
+                    .filter_map(|p| p.as_ident())
+                    .map(validator::postgres_relation_key)
+                    .collect();
+                names == ["bytea"] || names == ["pg_catalog", "bytea"]
+            }
+            _ => false,
+        }
+    }
+    fn inner(mut e: &Expr) -> &Expr {
+        while let Expr::Nested(n) = e {
+            e = n;
+        }
+        e
+    }
+    #[derive(Default)]
+    struct Inputs {
+        tables: Vec<(String, Arc<Columns>)>,
+        // ON sees only its own join group up to the current right input.
+        predicates: HashMap<*const Expr, std::ops::Range<usize>>,
+        active: Option<std::ops::Range<usize>>,
+    }
+    impl Inputs {
+        fn visible(&self) -> &[(String, Arc<Columns>)] {
+            self.active
+                .as_ref()
+                .map_or(&self.tables, |range| &self.tables[range.clone()])
+        }
+        fn get(&self, name: &str) -> Option<&Columns> {
+            self.visible()
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, cols)| cols.as_ref())
+        }
+    }
+    type Scope = (Relations, Inputs);
+    fn binary(e: &Expr, sources: &[Scope]) -> bool {
+        match inner(e) {
+            Expr::Identifier(id) => {
+                let key = id.value.to_ascii_lowercase();
+                // An inner binding shadows an outer one, including text columns.
+                for (_, from) in sources.iter().rev() {
+                    let mut matches = from.visible().iter().filter_map(|(_, cols)| cols.get(&key));
+                    if let Some(is_binary) = matches.next() {
+                        // USING and NATURAL can expose a single merged column.
+                        return *is_binary && matches.all(|other| *other);
+                    }
+                }
+                false
+            }
+            Expr::CompoundIdentifier(ids) if ids.len() == 2 => {
+                let alias = ids[0].value.to_ascii_lowercase();
+                sources
+                    .iter()
+                    .rev()
+                    .find_map(|(_, from)| from.get(&alias))
+                    .and_then(|c| c.get(&ids[1].value.to_ascii_lowercase()))
+                    == Some(&true)
+            }
+            Expr::Cast { data_type, .. } => bytea(data_type),
+            Expr::TypedString(typed) => bytea(&typed.data_type),
+            Expr::Substring { expr, .. } => binary(expr, sources),
+            Expr::Case {
+                conditions,
+                else_result,
+                ..
+            } => {
+                conditions.iter().any(|arm| binary(&arm.result, sources))
+                    || else_result.as_deref().is_some_and(|e| binary(e, sources))
+            }
+            Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("coalesce") => {
+                use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+                matches!(&f.args,FunctionArguments::List(list) if list.args.iter().any(|arg| matches!(arg,FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) if binary(e,sources))))
+            }
+            Expr::Function(f) => matches!(
+                f.name.to_string().to_ascii_lowercase().as_str(),
+                "decode" | "abi_bytes" | "abi_address"
+            ),
+            _ => false,
+        }
+    }
+    fn project(
+        q: &Query,
+        inherited: &Relations,
+        lateral: Option<&Inputs>,
+        alias: Option<&sqlparser::ast::TableAlias>,
+    ) -> Columns {
+        let scope = resolve(q, inherited);
+        let mut sources = Vec::new();
+        if let Some(outer) = lateral {
+            sources.push((
+                Relations::new(),
+                Inputs {
+                    tables: outer.visible().to_vec(),
+                    ..Default::default()
+                },
+            ));
+        }
+        sources.push(scope);
+        let current = sources.last().unwrap();
+        let mut cols = Columns::new();
+        let mut body = q.body.as_ref();
+        while let SetExpr::SetOperation { left, .. } = body {
+            body = left;
+        }
+        if let SetExpr::Query(first) = body {
+            return project(first, &current.0, lateral, alias);
+        }
+        if let SetExpr::Select(select) = body {
+            let mut position = 0;
+            let mut push = |cols: &mut Columns, name: Option<String>, ty| {
+                let renamed = alias
+                    .and_then(|a| a.columns.get(position))
+                    .map(|c| c.name.value.to_ascii_lowercase());
+                position += 1;
+                if let Some(key) = renamed.or(name) {
+                    cols.insert(key, ty);
+                }
+            };
+            for item in &select.projection {
+                match item {
+                    SelectItem::ExprWithAlias { expr, alias } => push(
+                        &mut cols,
+                        Some(alias.value.to_ascii_lowercase()),
+                        binary(expr, &sources),
+                    ),
+                    SelectItem::UnnamedExpr(e) => {
+                        let id = match inner(e) {
+                            Expr::Identifier(i) => Some(i),
+                            Expr::CompoundIdentifier(ids) => ids.last(),
+                            _ => None,
+                        };
+                        push(
+                            &mut cols,
+                            id.map(|i| i.value.to_ascii_lowercase()),
+                            binary(e, &sources),
+                        );
+                    }
+                    SelectItem::Wildcard(_) => {
+                        for (_, columns) in current.1.visible() {
+                            cols.extend(columns.as_ref().clone());
+                        }
+                    }
+                    SelectItem::QualifiedWildcard(
+                        sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name),
+                        _,
+                    ) => {
+                        if let Some(id) = name.0.last().and_then(|part| part.as_ident())
+                            && let Some(columns) = current.1.get(&id.value.to_ascii_lowercase())
+                        {
+                            cols.extend(columns.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        cols
+    }
+    fn resolve(q: &Query, inherited: &Relations) -> Scope {
+        let mut names = inherited.clone();
+        if let Some(with) = &q.with {
+            for cte in &with.cte_tables {
+                let key = cte.alias.name.value.to_ascii_lowercase();
+                let cols = project(&cte.query, &names, None, Some(&cte.alias));
+                names.insert(key, Arc::new(cols));
+            }
+        }
+        let from = q
+            .body
+            .as_select()
+            .map(|s| inputs(s, &names))
+            .unwrap_or_default();
+        (names, from)
+    }
+    fn inputs(select: &Select, names: &Relations) -> Inputs {
+        fn bind(group: &sqlparser::ast::TableWithJoins, names: &Relations, from: &mut Inputs) {
+            use sqlparser::ast::{JoinConstraint, JoinOperator::*};
+            let start = from.tables.len();
+            for (table, join) in std::iter::once((&group.relation, None)).chain(
+                group
+                    .joins
+                    .iter()
+                    .map(|j| (&j.relation, Some(&j.join_operator))),
+            ) {
+                match table {
+                    TableFactor::Table { name, alias, .. } => {
+                        let Some(id) = name.0.last().and_then(|v| v.as_ident()) else {
+                            continue;
+                        };
+                        let key = id.value.to_ascii_lowercase();
+                        let cols = names
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_else(|| Arc::new(tiered_split::binary_columns(&key)));
+                        from.tables.push((
+                            alias
+                                .as_ref()
+                                .map_or(key, |a| a.name.value.to_ascii_lowercase()),
+                            cols,
+                        ));
+                    }
+                    TableFactor::Derived {
+                        subquery,
+                        alias,
+                        lateral,
+                        ..
+                    } => {
+                        let cols =
+                            project(subquery, names, lateral.then_some(&*from), alias.as_ref());
+                        from.tables.push((
+                            alias
+                                .as_ref()
+                                .map_or_else(String::new, |a| a.name.value.to_ascii_lowercase()),
+                            Arc::new(cols),
+                        ));
+                    }
+                    TableFactor::NestedJoin {
+                        table_with_joins,
+                        alias,
+                    } => {
+                        if let Some(alias) = alias {
+                            let mut nested = Inputs::default();
+                            bind(table_with_joins, names, &mut nested);
+                            let mut cols = Columns::new();
+                            for (_, input) in nested.visible() {
+                                for (key, value) in input.iter() {
+                                    cols.entry(key.clone())
+                                        .and_modify(|v| *v &= *value)
+                                        .or_insert(*value);
+                                }
+                            }
+                            from.tables
+                                .push((alias.name.value.to_ascii_lowercase(), Arc::new(cols)));
+                        } else {
+                            bind(table_with_joins, names, from);
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(
+                    Join(c) | Inner(c) | Left(c) | LeftOuter(c) | Right(c) | RightOuter(c)
+                    | FullOuter(c) | CrossJoin(c) | Semi(c) | LeftSemi(c) | RightSemi(c) | Anti(c)
+                    | LeftAnti(c) | RightAnti(c),
+                ) = join
+                    && let JoinConstraint::On(expr) = c
+                {
+                    from.predicates
+                        .insert(std::ptr::from_ref(expr), start..from.tables.len());
+                }
+            }
+        }
+        let mut from = Inputs::default();
+        for group in &select.from {
+            bind(group, names, &mut from);
+        }
+        from
+    }
+    fn mark_hex(e: &Expr, starts: &mut Vec<sqlparser::tokenizer::Location>) {
+        if let Expr::Value(value) = inner(e)
+            && let Value::SingleQuotedString(s) = &value.value
+            && let Some(hex) = s.strip_prefix("0x")
+            && hex.len() >= 40
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            starts.push(value.span.start);
+        }
+    }
+    // PostgreSQL resolves set-operation types by output position. Do not
+    // guess positions after a wildcard, or change text in adjacent columns.
+    fn set_literals(
+        q: &Query,
+        names: &Relations,
+        starts: &mut Vec<sqlparser::tokenizer::Location>,
+    ) {
+        if !matches!(&*q.body, SetExpr::SetOperation { .. }) {
+            return;
+        }
+        let mut arms = Vec::new();
+        collect_set_selects(&q.body, &mut arms);
+        let mut outputs: Vec<(bool, Vec<&Expr>)> = Vec::new();
+        for arm in arms {
+            let scope = [(Relations::new(), inputs(arm, names))];
+            for (index, item) in arm.projection.iter().enumerate() {
+                let expr = match item {
+                    SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+                    _ => return,
+                };
+                if index == outputs.len() {
+                    outputs.push((false, vec![]));
+                }
+                let (is_binary, values) = &mut outputs[index];
+                *is_binary |= binary(expr, &scope);
+                if matches!(inner(expr), Expr::Value(_)) {
+                    values.push(expr);
+                }
+            }
+        }
+        for (is_binary, values) in outputs {
+            if is_binary {
+                for value in values {
+                    mark_hex(value, starts);
+                }
+            }
+        }
+    }
+    struct Compare {
+        scopes: Vec<Scope>,
+        starts: Vec<sqlparser::tokenizer::Location>,
+    }
+    impl Visitor for Compare {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            let scope = resolve(q, &self.scopes.last().unwrap().0);
+            set_literals(q, &scope.0, &mut self.starts);
+            self.scopes.push(scope);
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.scopes.pop();
+            ControlFlow::Continue(())
+        }
+        fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            let scope = &mut self.scopes.last_mut().unwrap().1;
+            if scope.active.is_some() && scope.predicates.contains_key(&std::ptr::from_ref(expr)) {
+                scope.active = None;
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            let scope = &mut self.scopes.last_mut().unwrap().1;
+            if let Some(range) = scope.predicates.get(&std::ptr::from_ref(expr)) {
+                scope.active = Some(range.clone());
+            }
+            let from = &self.scopes;
+            let mut mark = |e: &Expr| mark_hex(e, &mut self.starts);
+            match expr {
+                Expr::BinaryOp {
+                    left,
+                    op:
+                        BinaryOperator::Eq
+                        | BinaryOperator::NotEq
+                        | BinaryOperator::Gt
+                        | BinaryOperator::GtEq
+                        | BinaryOperator::Lt
+                        | BinaryOperator::LtEq,
+                    right,
+                }
+                | Expr::IsDistinctFrom(left, right)
+                | Expr::IsNotDistinctFrom(left, right) => {
+                    if let (Expr::Tuple(a), Expr::Tuple(b)) = (inner(left), inner(right)) {
+                        for (l, r) in a.iter().zip(b) {
+                            if binary(l, from) {
+                                mark(r);
+                            }
+                            if binary(r, from) {
+                                mark(l);
+                            }
+                        }
+                    }
+                    if binary(left, from) {
+                        mark(right);
+                    }
+                    if binary(right, from) {
+                        mark(left);
+                    }
+                }
+                Expr::Position { expr, r#in, .. } => {
+                    if binary(r#in, from) {
+                        mark(expr);
+                    }
+                    if binary(expr, from) {
+                        mark(r#in);
+                    }
+                }
+                Expr::Function(f)
+                    if f.name.to_string().eq_ignore_ascii_case("coalesce")
+                        && binary(expr, from) =>
+                {
+                    use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+                    if let FunctionArguments::List(list) = &f.args {
+                        for arg in &list.args {
+                            if let FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) = arg {
+                                mark(value);
+                            }
+                        }
+                    }
+                }
+                Expr::Case {
+                    operand,
+                    conditions,
+                    else_result,
+                    ..
+                } => {
+                    if let Some(operand) = operand {
+                        if binary(operand, from) {
+                            for arm in conditions {
+                                mark(&arm.condition);
+                            }
+                        } else if conditions.iter().any(|arm| binary(&arm.condition, from)) {
+                            mark(operand);
+                        }
+                    }
+                    if binary(expr, from) {
+                        for arm in conditions {
+                            mark(&arm.result);
+                        }
+                        if let Some(otherwise) = else_result {
+                            mark(otherwise);
+                        }
+                    }
+                }
+                Expr::InList { expr, list, .. }
+                    if binary(expr, from) || list.iter().any(|e| binary(e, from)) =>
+                {
+                    mark(expr);
+                    list.iter().for_each(&mut mark);
+                }
+                Expr::Between {
+                    expr, low, high, ..
+                } if binary(expr, from) => {
+                    mark(low);
+                    mark(high);
+                }
+                Expr::Cast {
+                    expr, data_type, ..
+                } if bytea(data_type) => mark(expr),
+                Expr::TypedString(typed) if bytea(&typed.data_type) => {
+                    mark(&Expr::Value(typed.value.clone()));
+                }
+                Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
+                    use sqlparser::ast::{ArrayElemTypeDef, DataType};
+                    let mut array = inner(right);
+                    let mut is_binary = binary(left, from);
+                    if let Expr::Cast {
+                        expr, data_type, ..
+                    } = array
+                    {
+                        if let DataType::Array(ArrayElemTypeDef::SquareBracket(ty, _)) = data_type {
+                            is_binary = bytea(ty);
+                        }
+                        array = inner(expr);
+                    }
+                    if let Expr::Array(items) = array {
+                        is_binary |= items.elem.iter().any(|e| binary(e, from));
+                        if is_binary {
+                            items.elem.iter().for_each(&mut mark);
+                        }
+                    }
+                    if is_binary {
+                        mark(left);
+                    }
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut events = Relations::new();
+    for sig in signatures
+        .iter()
+        .filter_map(|s| EventSignature::parse(s).ok())
+    {
+        let mut cols = tiered_split::binary_columns("logs");
+        for (i, param) in sig.params.into_iter().enumerate() {
+            let binary = match param.ty {
+                AbiType::Uint(_) | AbiType::Int(_) | AbiType::Bool => false,
+                AbiType::String => param.indexed,
+                AbiType::Address
+                | AbiType::Bytes(_)
+                | AbiType::Tuple(_)
+                | AbiType::FixedArray(..)
+                | AbiType::DynamicArray(_) => true,
+            };
+            cols.insert(
+                param
+                    .name
+                    .unwrap_or_else(|| format!("arg{i}"))
+                    .to_ascii_lowercase(),
+                binary,
+            );
+        }
+        events.insert(sig.name.to_ascii_lowercase(), Arc::new(cols));
+    }
+    let mut visitor = Compare {
+        scopes: vec![(events, Inputs::default())],
+        starts: Vec::new(),
+    };
+    let _ = statements.visit(&mut visitor);
+    let starts = visitor.starts;
+    let mut bytes = sql.as_bytes().to_vec();
+    for start in byte_indices_for_locations(sql, &starts)
+        .into_iter()
+        .flatten()
+    {
+        if bytes.get(start..start + 3) == Some(b"'0x") {
+            bytes[start + 1] = b'\\';
+        }
+    }
+    String::from_utf8(bytes).expect("only ASCII bytes changed")
 }
 
 /// Whether `sql` contains a 40+ digit '0x…' literal with uppercase hex.

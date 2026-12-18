@@ -2561,3 +2561,107 @@ async fn test_query_indexed_signed_int_decodes_as_signed() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn regression_hex_and_bytes() {
+    let db = TestDb::empty().await;
+    let address = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let sql = format!(
+        "SELECT '{address}' AS literal, '{address}'::bytea AS binary_value, '{address}'::text = '{address}' AS identical"
+    );
+    let result = execute_query_postgres(&db.pool, &sql, &[], &default_options())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::json!(result.rows),
+        serde_json::json!([[address, address, true]])
+    );
+}
+
+#[tokio::test]
+async fn regression_binary_aliases() {
+    let db = TestDb::empty().await;
+    let h = "11".repeat(32);
+    let address = "11".repeat(20);
+    for sql in [
+        format!("SELECT 1 WHERE octet_length(COALESCE(NULL::bytea,'0x{h}'))=32"),
+        format!("SELECT 1 WHERE octet_length(CASE WHEN true THEN '0x{h}' ELSE NULL::bytea END)=32"),
+        format!(
+            "SELECT 1 WHERE octet_length(CASE WHEN false THEN NULL::bytea ELSE '0x{h}' END)=32"
+        ),
+        format!(
+            "SELECT 1 FROM (SELECT NULL::bytea AS v, '0x{h}'::text AS t UNION ALL SELECT '0x{h}', '0x{h}') u WHERE octet_length(v)=32 AND octet_length(t)=66"
+        ),
+        format!("SELECT 1 WHERE octet_length(COALESCE(NULL::text,'0x{h}'))=66"),
+        format!("SELECT 1 WHERE '0x{h}' IN (decode('{h}','hex'), NULL)"),
+        format!("SELECT 1 WHERE (decode('{h}','hex'),1)=('0x{h}',1)"),
+        format!(
+            "SELECT 1 FROM (SELECT decode('{h}','hex') AS hash) a JOIN (SELECT 1 AS n) b ON hash='0x{h}' CROSS JOIN (SELECT 'text' AS hash) c"
+        ),
+        format!(
+            "SELECT 1 FROM (SELECT decode('{h}','hex') AS hash) a CROSS JOIN LATERAL (SELECT a.hash AS value) t WHERE t.value='0x{h}'"
+        ),
+        format!(
+            "SELECT 1 FROM (SELECT decode('{h}','hex') AS hash), (SELECT 1 AS n) WHERE hash='0x{h}'"
+        ),
+        format!(
+            "WITH q(owner) AS (SELECT decode('{h}','hex')) SELECT 1 FROM q WHERE owner='0x{h}'"
+        ),
+        format!("SELECT 1 FROM (SELECT decode('{h}','hex')) t(owner) WHERE owner='0x{h}'"),
+        format!(
+            "WITH q AS (SELECT decode('{h}','hex') AS hash) SELECT 1 FROM (WITH q AS (SELECT '0x{h}'::text AS hash) SELECT 1 FROM q WHERE hash='0x{h}') s"
+        ),
+        format!(
+            "SELECT 1 FROM (SELECT decode('{h}','hex') AS hash) a JOIN (SELECT decode('{h}','hex') AS hash) b USING(hash) WHERE hash='0x{h}'"
+        ),
+        format!(
+            "WITH q AS (SELECT a.* FROM (SELECT '0x{h}' AS hash) a CROSS JOIN (SELECT decode('{h}','hex') AS hash) b) SELECT 1 FROM q WHERE hash='0x{h}'"
+        ),
+        format!(
+            "SELECT 1 FROM (SELECT decode('{h}','hex') AS hash) a WHERE hash='0x{h}' INTERSECT SELECT 1 FROM (SELECT decode('{h}','hex') AS hash) b WHERE hash='0x{h}'"
+        ),
+        format!(
+            "SELECT 1 FROM (SELECT decode('{h}','hex') AS hash) a WHERE hash='0x{h}' INTERSECT SELECT 1 FROM (SELECT '0x{h}'::text AS hash) a WHERE hash='0x{h}'"
+        ),
+        format!(
+            "SELECT 1 FROM (SELECT decode('{h}','hex') AS hash) t WHERE EXISTS (SELECT 1 WHERE t.hash='0x{h}')"
+        ),
+        format!(
+            "SELECT 1 FROM (SELECT decode('{h}','hex') AS hash) t WHERE EXISTS (SELECT 1 WHERE hash='0x{h}')"
+        ),
+        format!(
+            "SELECT 1 FROM (SELECT decode('{h}','hex') AS hash) t WHERE EXISTS (SELECT 1 FROM (SELECT '0x{h}'::text AS hash) t WHERE t.hash='0x{h}' AND hash='0x{h}')"
+        ),
+        format!(
+            "SELECT 1 FROM ((SELECT decode('{h}','hex') AS hash) t CROSS JOIN (SELECT 1 AS n) b) WHERE t.hash='0x{h}'"
+        ),
+        format!(
+            "SELECT 1 FROM ((SELECT decode('{h}','hex') AS hash) t CROSS JOIN (SELECT 1 AS n) b) j WHERE j.hash='0x{h}'"
+        ),
+        format!("SELECT 1 WHERE abi_address(decode('{h}','hex'))='0x{address}'"),
+        format!("SELECT 1 WHERE substring(decode('{h}','hex') FROM 1 FOR 20)='0x{address}'"),
+        format!("SELECT 1 WHERE CASE decode('{h}','hex') WHEN '0x{h}' THEN true ELSE false END"),
+        format!("SELECT 1 WHERE position('0x{address}' IN decode('{h}','hex'))=1"),
+        format!("SELECT 1 WHERE '0x{h}' = ANY(ARRAY[decode('{h}','hex')]::bytea[])"),
+        format!("SELECT 1 WHERE decode('{h}','hex') = ANY(ARRAY['0x{h}']::bytea[])"),
+        format!(
+            "SELECT 1 WHERE position('0x{h}' IN '0x{h}'::text)=1 AND substring('0x{h}'::text FROM 1)='0x{h}'"
+        ),
+        format!("SELECT 1 WHERE CASE '0x{h}'::text WHEN '0x{h}' THEN true ELSE false END"),
+        format!(
+            "WITH q AS (SELECT decode('{h}','hex') AS owner) SELECT * FROM q WHERE (owner)=('0x{h}')"
+        ),
+        format!(
+            "SELECT * FROM (SELECT decode('{h}','hex') AS h) t WHERE t.h IS NOT DISTINCT FROM '0x{h}'"
+        ),
+        format!("SELECT * FROM (SELECT '0x{h}' AS hash) t WHERE hash='0x{h}'"),
+        format!("SELECT 1 WHERE COALESCE(decode('{h}','hex'),NULL)='0x{h}'"),
+        format!("SELECT 1 WHERE BYTEA '0x{h}'=decode('{h}','hex')"),
+        format!("SELECT 1 WHERE '0x{h}'::pg_catalog.bytea=decode('{h}','hex')"),
+    ] {
+        let result = execute_query_postgres(&db.pool, &sql, &[], &default_options())
+            .await
+            .unwrap();
+        assert_eq!(result.rows.len(), 1, "{sql}");
+    }
+}
