@@ -158,12 +158,13 @@ impl TrustedNetworks {
 
 fn in_any_cidr(cidrs: &[(IpAddr, u8)], ip: &IpAddr) -> bool {
     // A dual-stack listener reports IPv4 peers as `::ffff:a.b.c.d`, and proxies
-    // may write either form, so match IPv4-mapped addresses as IPv4. Mapped
-    // networks are stored as IPv4 by `parse_cidrs`.
-    let ip = ip.to_canonical();
-    cidrs
-        .iter()
-        .any(|(network, prefix)| ip_in_cidr(&ip, network, *prefix))
+    // may write either form, so an IPv4-mapped address also matches as IPv4.
+    // Mapped networks are stored as IPv4 by `parse_cidrs`, while wider IPv6
+    // networks such as `::/0` still cover the mapped form.
+    let canonical = ip.to_canonical();
+    cidrs.iter().any(|(network, prefix)| {
+        ip_in_cidr(ip, network, *prefix) || ip_in_cidr(&canonical, network, *prefix)
+    })
 }
 
 /// Parse CIDR strings into (network, prefix_len) tuples

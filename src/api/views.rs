@@ -836,6 +836,18 @@ mod tests {
         assert!(allowed(&state, "10.0.0.2", &headers));
     }
 
+    #[test]
+    fn test_ipv6_entries_still_cover_mapped_addresses() {
+        // An IPv6 network wider than /96 holds the mapped form, not the IPv4
+        // one, so matching only as IPv4 would drop these clients and proxies.
+        let state = test_state(&["::/80"], &[]);
+        assert!(allowed(&state, "::ffff:127.0.0.1", &admin_headers(&[])));
+
+        let state = test_state(&["100.64.0.0/10"], &["::ffff:0.0.0.0/80"]);
+        let headers = admin_headers(&[("x-forwarded-for", "100.64.12.34")]);
+        assert!(allowed(&state, "::ffff:10.0.0.2", &headers));
+    }
+
     // ========================================================================
     // Helper to generate full SQL from signature + user query
     // ========================================================================
