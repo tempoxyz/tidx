@@ -134,6 +134,10 @@ impl ClickHouseEngine {
             // A host that drops packets fails over in seconds, not after the
             // kernel's connect timeout.
             .connect_timeout(CONNECT_TIMEOUT)
+            // Credentials travel in custom headers that reqwest keeps across
+            // hosts, so a redirect would hand them (and, for 307/308, the
+            // SQL) to the Location host. A 3xx fails the query instead.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| anyhow!("Failed to create HTTP client: {e}"))?;
         Ok(Instance {
@@ -469,11 +473,46 @@ impl ClickHouseEngine {
             send.await.map_err(|e| send_error(e, None))?
         };
 
-        if !resp.status().is_success() {
-            let error_text = read_limited_response(resp).await.unwrap_or_default();
+        let status = resp.status();
+        if !status.is_success() {
+            // ClickHouse sets this header on its own errors, so a 502 or 503
+            // without it came from a proxy in front of the instance (Envoy,
+            // chproxy) that could not reach it. It keeps the typed status
+            // error for failover. A 504 stays a query error, like a client
+            // timeout: the query may just be slow on every instance.
+            let proxy_error = if matches!(
+                status,
+                reqwest::StatusCode::BAD_GATEWAY | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            ) && !resp.headers().contains_key("X-ClickHouse-Exception-Code")
+            {
+                resp.error_for_status_ref().err()
+            } else {
+                None
+            };
+            let error_text = match read_limited_response(resp).await {
+                Ok(text) => text,
+                // A proxy body that hits the client deadline is a timeout,
+                // which must not fail over, so keep it over the proxy's
+                // status. Other body errors keep the status.
+                Err(e)
+                    if proxy_error.is_some()
+                        && e.downcast_ref::<reqwest::Error>()
+                            .is_some_and(reqwest::Error::is_timeout) =>
+                {
+                    return Err(e);
+                }
+                Err(_) => String::new(),
+            };
             // Debug-formatted: the body is the server's text and may hold
             // line breaks or control characters.
             debug!(error = ?error_text, database = %database, "ClickHouse query failed");
+            if let Some(e) = proxy_error {
+                let msg = format!(
+                    "ClickHouse proxy returned {status}: {}",
+                    sanitize_server_error(&error_text)
+                );
+                return Err(anyhow::Error::new(e.without_url()).context(msg));
+            }
             return Err(anyhow!(
                 "ClickHouse query failed: {}",
                 sanitize_server_error(&error_text)
@@ -578,6 +617,11 @@ struct CompactResponse {
     meta: Vec<ColumnMeta>,
     #[serde(default)]
     data: Vec<Vec<serde_json::Value>>,
+    /// Set when the query failed after the server had sent the headers and,
+    /// with `http_write_exception_in_output_format`, wrote the error into the
+    /// 200 response next to the rows streamed so far.
+    #[serde(default)]
+    exception: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -593,6 +637,13 @@ struct ColumnMeta {
 pub fn parse_query_response(body: &str) -> Result<QueryResult> {
     let mut response: CompactResponse = serde_json::from_str(body)
         .map_err(|e| anyhow!("Failed to parse ClickHouse JSON response: {e}"))?;
+    // The rows are partial, so a mid-stream failure must not read as success.
+    if let Some(exception) = &response.exception {
+        return Err(anyhow!(
+            "ClickHouse query failed: {}",
+            sanitize_server_error(exception)
+        ));
+    }
     wide_integers::restore(body, &mut response)?;
     let (columns, column_types) = response
         .meta
@@ -631,15 +682,14 @@ async fn read_limited_response(mut resp: reqwest::Response) -> Result<String> {
 
 /// Returns true for instance-specific transport failures, but not client
 /// timeouts or query-level errors that would recur on another instance.
+///
+/// Only the typed [`reqwest::Error`] counts: every transport error keeps it
+/// (see [`send_error`]), and so does a proxy's 502 or 503 (see
+/// `read_query`), while the text of a server error echoes caller literals,
+/// so matching on it would let a query force a failover.
 pub(crate) fn is_connection_error(err: &anyhow::Error) -> bool {
-    if let Some(e) = err.downcast_ref::<reqwest::Error>() {
-        return e.is_connect() || !e.is_timeout();
-    }
-    let msg = err.to_string();
-    msg.contains("connection refused")
-        || msg.contains("Connection refused")
-        || msg.contains("connect error")
-        || msg.contains("dns error")
+    err.downcast_ref::<reqwest::Error>()
+        .is_some_and(|e| e.is_connect() || !e.is_timeout())
 }
 
 /// Query result from ClickHouse.
@@ -739,8 +789,21 @@ mod tests {
 
     #[test]
     fn test_is_connection_error() {
-        let conn_err = anyhow!("ClickHouse HTTP request failed: connection refused");
-        assert!(is_connection_error(&conn_err));
+        // Server error text echoes caller literals, so it must never classify
+        // as a transport failure.
+        for marker in [
+            "connection refused",
+            "Connection refused",
+            "connect error",
+            "dns error",
+        ] {
+            let err = anyhow!(
+                "ClickHouse query failed: Code: 395. DB::Exception: {marker}: while executing \
+                 'FUNCTION throwIf(1 :: 0, '{marker}' :: 1) -> throwIf(1, '{marker}')'. \
+                 (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)"
+            );
+            assert!(!is_connection_error(&err), "{marker}");
+        }
 
         let query_err =
             anyhow!("ClickHouse query failed: Code: 60. DB::Exception: Table logs doesn't exist");
@@ -748,6 +811,23 @@ mod tests {
 
         let timeout_err = timeout_error(std::time::Duration::from_secs(2));
         assert!(!is_connection_error(&timeout_err));
+    }
+
+    #[test]
+    fn test_exception_in_ok_response_is_an_error() {
+        let exception = "Code: 159. DB::Exception: Timeout exceeded: elapsed 1.2 seconds, maximum: 1. \
+                         (TIMEOUT_EXCEEDED) (version 25.8.1.1 (official build))";
+        for data in ["[[1],[2]]", "[]"] {
+            let body = format!(
+                r#"{{"meta":[{{"name":"n","type":"UInt8"}}],"data":{data},"rows":0,"exception":"{exception}"}}"#
+            );
+            let err = parse_query_response(&body).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "ClickHouse query failed: Code: 159. DB::Exception: Timeout exceeded: elapsed 1.2 seconds, maximum: 1. (TIMEOUT_EXCEEDED)"
+            );
+            assert!(!is_connection_error(&err), "got: {err:#}");
+        }
     }
 
     #[tokio::test]
@@ -893,6 +973,209 @@ mod tests {
         let primary_requests = primary_task.await.unwrap();
         assert!(primary_requests[1].starts_with("GET /replicas_status"));
         assert_eq!(secondary_task.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_query_error_text_does_not_fail_over() {
+        // ClickHouse echoes caller literals in its error text, so a failing
+        // statement must not replay on the failover instance.
+        let body = "Code: 395. DB::Exception: connection refused: while executing 'FUNCTION \
+                    throwIf(1 :: 0, 'connection refused' :: 1)'. \
+                    (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO) (version 24.8.1.1)";
+        let primary_response = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_url = format!("http://{}", primary.local_addr().unwrap());
+        let primary_task = tokio::spawn(serve_once(primary, primary_response.into_bytes()));
+
+        let secondary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secondary_url = format!("http://{}", secondary.local_addr().unwrap());
+        // Would answer if the query were replayed.
+        let secondary_task = tokio::spawn(serve_once(secondary, ok_response()));
+
+        let config = ClickHouseConfig {
+            enabled: true,
+            url: primary_url.clone(),
+            failover_urls: vec![secondary_url],
+            database: Some("default".to_string()),
+            ..Default::default()
+        };
+        let engine = ClickHouseEngine::new(&config, 4217).unwrap();
+        let err = engine.query("SELECT 1 AS n", &[]).await.unwrap_err();
+
+        assert!(!is_connection_error(&err), "got: {err:#}");
+        assert!(
+            err.to_string()
+                .ends_with("(FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)")
+        );
+        assert_eq!(engine.active_url(), primary_url);
+        primary_task.await.unwrap();
+        // The stub finishes only once it has accepted a connection.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !secondary_task.is_finished(),
+            "failover instance must not receive the query"
+        );
+        secondary_task.abort();
+    }
+
+    /// Sends one query to a primary that answers `primary_response` and
+    /// returns whether it was replayed on the failover instance.
+    async fn fails_over_on(primary_response: Vec<u8>) -> bool {
+        let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_url = format!("http://{}", primary.local_addr().unwrap());
+        let primary_task = tokio::spawn(serve_once(primary, primary_response));
+        let secondary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secondary_url = format!("http://{}", secondary.local_addr().unwrap());
+        let secondary_task = tokio::spawn(serve_once(secondary, ok_response()));
+
+        let config = ClickHouseConfig {
+            enabled: true,
+            url: primary_url,
+            failover_urls: vec![secondary_url.clone()],
+            database: Some("default".to_string()),
+            ..Default::default()
+        };
+        let engine = ClickHouseEngine::new(&config, 4217).unwrap();
+        let result = engine.query("SELECT 1 AS n", &[]).await;
+        primary_task.await.unwrap();
+        // The stub finishes only once it has accepted a connection.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let failed_over = secondary_task.is_finished();
+        secondary_task.abort();
+
+        assert_eq!(result.is_ok(), failed_over, "{result:?}");
+        assert_eq!(engine.active_url() == secondary_url, failed_over);
+        failed_over
+    }
+
+    #[tokio::test]
+    async fn test_proxy_errors_fail_over() {
+        // Envoy's answer when the instance behind it refuses connections.
+        let body = "upstream connect error or disconnect/reset before headers. \
+                    reset reason: connection failure";
+        for status in ["502 Bad Gateway", "503 Service Unavailable"] {
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            assert!(fails_over_on(response.into_bytes()).await, "{status}");
+        }
+        // A body the client cannot read as text still leaves the status.
+        let mut response =
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        response.extend_from_slice(&[0xff, 0xfe]);
+        assert!(fails_over_on(response).await, "503 with a non-UTF-8 body");
+    }
+
+    #[tokio::test]
+    async fn test_proxy_error_with_stalled_body_does_not_fail_over() {
+        // The proxy sends its 503 headers, then stalls the body past the
+        // client deadline: that is a timeout, not an unreachable instance.
+        let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_url = format!("http://{}", primary.local_addr().unwrap());
+        let primary_task = tokio::spawn(async move {
+            let (mut stream, _) = primary.accept().await.unwrap();
+            read_request(&mut stream).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 64\r\n\r\nupstream",
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        });
+        let secondary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secondary_url = format!("http://{}", secondary.local_addr().unwrap());
+        // Would answer if the query were replayed.
+        let secondary_task = tokio::spawn(serve_once(secondary, ok_response()));
+
+        let config = ClickHouseConfig {
+            enabled: true,
+            url: primary_url.clone(),
+            failover_urls: vec![secondary_url],
+            database: Some("default".to_string()),
+            ..Default::default()
+        };
+        let engine = ClickHouseEngine::new(&config, 4217).unwrap();
+        let err = engine
+            .execute_prepared_query_with_settings("SELECT 1 AS n", Some(1), &[])
+            .await
+            .unwrap_err();
+
+        assert!(!is_connection_error(&err), "{err:#}");
+        assert_eq!(engine.active_url(), primary_url);
+        // The stub finishes only once it has accepted a connection.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !secondary_task.is_finished(),
+            "failover instance must not receive the query"
+        );
+        secondary_task.abort();
+        primary_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_clickhouse_errors_and_gateway_timeouts_do_not_fail_over() {
+        // ClickHouse's own 503 carries its exception header, and a proxy's
+        // 504 may come from a query that is slow on every instance.
+        let body = "Code: 439. DB::Exception: Cannot schedule a task: cannot allocate thread. \
+                    (CANNOT_SCHEDULE_TASK) (version 24.8.1.1)";
+        let clickhouse_unavailable = format!(
+            "HTTP/1.1 503 Service Unavailable\r\nX-ClickHouse-Exception-Code: 439\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let body = "upstream request timeout";
+        let gateway_timeout = format!(
+            "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        for response in [clickhouse_unavailable, gateway_timeout] {
+            let status = response.lines().next().unwrap_or_default().to_string();
+            assert!(!fails_over_on(response.into_bytes()).await, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_redirect_is_not_followed() {
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_url = format!("http://{}/", target.local_addr().unwrap());
+        // Would answer if the redirect were followed.
+        let target_task = tokio::spawn(serve_once(target, ok_response()));
+
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_url = format!("http://{}", origin.local_addr().unwrap());
+        let redirect = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let origin_task = tokio::spawn(serve_once(origin, redirect.into_bytes()));
+
+        let config = ClickHouseConfig {
+            enabled: true,
+            url: origin_url,
+            database: Some("default".to_string()),
+            user: Some("default".to_string()),
+            ..Default::default()
+        };
+        let engine = ClickHouseEngine::new(&config, 4217).unwrap();
+        let err = engine.query("SELECT 1 AS n", &[]).await.unwrap_err();
+
+        assert!(
+            err.to_string().starts_with("ClickHouse query failed"),
+            "{err:#}"
+        );
+        origin_task.await.unwrap();
+        // The stub finishes only once it has accepted a connection.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !target_task.is_finished(),
+            "redirect target must not receive a connection"
+        );
+        target_task.abort();
     }
 
     #[tokio::test]
