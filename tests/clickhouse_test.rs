@@ -168,9 +168,10 @@ async fn exercise_view_cli(ch: &TestClickHouse, chain_id: u64) -> anyhow::Result
             chain_id,
             Arc::new(engine),
         )]))),
-        Arc::new(std::sync::RwLock::new(api::parse_cidrs(&[
-            "127.0.0.1/32".to_string()
-        ])?)),
+        Arc::new(std::sync::RwLock::new(api::TrustedNetworks {
+            admins: api::parse_cidrs(&["127.0.0.1/32".to_string()])?,
+            proxies: Vec::new(),
+        })),
     );
     // A retired API URL points to a read-only endpoint.
     let retired =

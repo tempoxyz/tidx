@@ -159,7 +159,8 @@ tidx uses a `config.toml` file to configure the indexer.
 enabled = true
 port = 8080
 bind = "0.0.0.0"
-trusted_cidrs = ["100.64.0.0/10"]   # Optional: trusted IPs for admin operations (e.g., Tailscale)
+trusted_cidrs = ["100.64.0.0/10"]   # Optional: clients allowed to run admin operations (default: loopback)
+# trusted_proxies = ["10.0.0.0/8"]  # Optional: reverse proxies whose X-Forwarded-For is believed (default: none)
 
 [prometheus]
 enabled = true
@@ -204,7 +205,8 @@ password_env = "TIDX_PG_PASSWORD"
 ├── enabled                 bool      = true         Enable HTTP API server
 ├── port                    u16       = 8080         HTTP server port
 ├── bind                    string    = "0.0.0.0"    Bind address
-└── trusted_cidrs           string[]  = []           Trusted CIDRs for admin ops (e.g., Tailscale)
+├── trusted_cidrs           string[]  = ["127.0.0.1/32", "::1/128"]  Clients allowed to run admin ops (e.g., Tailscale)
+└── trusted_proxies         string[]  = []           Reverse proxies whose X-Forwarded-For is believed
 
 [prometheus]                                       Prometheus metrics server
 ├── enabled                 bool      = true         Enable metrics endpoint
@@ -492,7 +494,9 @@ GET  /metrics                                            Prometheus metrics
 
 Manage ClickHouse materialized views for pre-computed analytics. Views are stored in `analytics_{chainId}` database and auto-update on new data.
 
-**Note:** POST and DELETE require connection from a trusted IP (configured via `trusted_cidrs`). When the connection comes from a trusted proxy, the client is resolved from `X-Forwarded-For` by skipping trusted hops from the right; add every proxy hop to `trusted_cidrs`.
+**Note:** POST and DELETE require the client to be in `trusted_cidrs` (default: loopback) and the `x-tidx-admin: 1` header. A request that carries an `Origin` header is rejected, so browsers cannot reach them; `tidx views` and curl send none.
+
+Behind a reverse proxy, list every proxy hop in `trusted_proxies`. When the connection comes from a trusted proxy, only `X-Forwarded-For` is read (`X-Real-IP` is ignored): the chain is walked from the right, skipping trusted proxies, and the first other hop is the client, which must be in `trusted_cidrs`. A proxy that does not write `X-Forwarded-For`, or a missing, malformed or proxy-only chain, rejects the request. A connection from an address outside `trusted_proxies` is the client itself, and is rejected if it sends `X-Forwarded-For`, `X-Real-IP` or `Forwarded`: it is then a proxy missing from `trusted_proxies`. Being in `trusted_proxies` never grants admin access, and an address listed there is never a direct client, so run `tidx views` from another address (for example `::1` when the proxy connects from `127.0.0.1`). In both lists an IPv4 address matches entries written in IPv4 or IPv4-mapped IPv6 form (`::ffff:a.b.c.d`), however the peer or the chain spells it. If you previously listed a proxy in `trusted_cidrs` so its forwarded clients would be believed, move it to `trusted_proxies`.
 
 #### List Views
 
