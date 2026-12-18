@@ -2479,6 +2479,26 @@ async fn test_sink_token_balances_handles_amount_above_int256_max() {
         Some("57896044618658097711785492504343953926634992332820282019728792003956564820008")
     );
     assert!(!balances.contains_key(zero));
+    sink.write_logs(&[make_transfer_log_u256(3, 0, bob, alice, c_hex)])
+        .await
+        .unwrap();
+    let returned = token_holder_balances(&ch).await;
+    assert_eq!(
+        returned.get(alice).map(String::as_str),
+        Some("57896044618658097711785492504343953926634992332820282019728792003956564820068")
+    );
+    assert!(!returned.contains_key(bob));
+    refresh_balance_snapshots(&ch).await;
+    let before = balance_rows(&ch, "token_balances_snapshot").await;
+    assert_eq!(before.len(), 1);
+    let uuid = "SELECT uuid FROM system.tables WHERE database=currentDatabase() AND name='token_balances_snapshot'";
+    let original = ch.query(uuid).await.unwrap();
+    ch.query("ALTER TABLE tidx_schema_objects DELETE WHERE name LIKE '%20261214_limb_sums' SETTINGS mutations_sync = 1").await.unwrap();
+    sink.ensure_schema_only().await.unwrap();
+    assert_eq!(ch.query(uuid).await.unwrap(), original);
+    assert_eq!(balance_rows(&ch, "token_balances_snapshot").await, before);
+    sink.ensure_schema_only().await.unwrap();
+    assert_eq!(ch.query(uuid).await.unwrap(), original);
 }
 
 #[tokio::test]
