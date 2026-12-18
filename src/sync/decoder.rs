@@ -181,12 +181,15 @@ pub fn decode_receipt(receipt: &Receipt, block_timestamp: DateTime<Utc>) -> Rece
 }
 
 /// Check that `receipts[i]` holds the receipts of `blocks[i]`: one receipt per
-/// transaction, in transaction order, each carrying the block's hash.
+/// transaction, in transaction order, each carrying the block's hash and number and its
+/// transaction's position, with logs that agree and have strictly increasing indices.
 ///
 /// Blocks and receipts are fetched by block number in separate requests, so they can
 /// disagree: the node may switch forks between the two requests, answer them from
 /// backends with different views, or not have the receipts. Rows are joined by
 /// `(block_num, tx_idx)` only, which would pair a block with another block's receipts.
+/// Rows are also keyed by the numeric fields the receipts and logs carry, so those must
+/// match the block rather than merely be present.
 /// The fetcher restores batch request order using response IDs before this check.
 pub fn validate_receipts(blocks: &[Block], receipts: &[Vec<Receipt>]) -> anyhow::Result<()> {
     if blocks.len() != receipts.len() {
@@ -200,6 +203,7 @@ pub fn validate_receipts(blocks: &[Block], receipts: &[Vec<Receipt>]) -> anyhow:
     for (block, block_receipts) in blocks.iter().zip(receipts) {
         let block_num = block.header.number();
         let block_hash = block.header.hash;
+        let mut prev_log_index: Option<u64> = None;
 
         if block_receipts.len() != block.transactions.len() {
             anyhow::bail!(
@@ -221,6 +225,68 @@ pub fn validate_receipts(blocks: &[Block], receipts: &[Vec<Receipt>]) -> anyhow:
                     "Receipt {i} of block {block_num} has transaction hash {}, expected {tx_hash}",
                     receipt.transaction_hash()
                 );
+            }
+            if receipt.block_number() != Some(block_num) {
+                anyhow::bail!(
+                    "Receipt {i} of block {block_num} has block number {:?}, expected {block_num}",
+                    receipt.block_number()
+                );
+            }
+            if receipt.transaction_index() != Some(i as u64) {
+                anyhow::bail!(
+                    "Receipt {i} of block {block_num} has transaction index {:?}, expected {i}",
+                    receipt.transaction_index()
+                );
+            }
+
+            for log in receipt.logs() {
+                if log.block_hash != Some(block_hash) {
+                    anyhow::bail!(
+                        "Log of receipt {i} of block {block_num} has block hash {:?}, expected {block_hash}",
+                        log.block_hash
+                    );
+                }
+                if log.block_number != Some(block_num) {
+                    anyhow::bail!(
+                        "Log of receipt {i} of block {block_num} has block number {:?}, expected {block_num}",
+                        log.block_number
+                    );
+                }
+                if log.transaction_hash != Some(tx_hash) {
+                    anyhow::bail!(
+                        "Log of receipt {i} of block {block_num} has transaction hash {:?}, expected {tx_hash}",
+                        log.transaction_hash
+                    );
+                }
+                if log.transaction_index != Some(i as u64) {
+                    anyhow::bail!(
+                        "Log of receipt {i} of block {block_num} has transaction index {:?}, expected {i}",
+                        log.transaction_index
+                    );
+                }
+
+                // Log indices are block-wide. Require them to strictly increase rather than to be
+                // consecutive from zero: an RPC that skips indices must not stall sync, while a
+                // duplicate or reordered index is what makes the `ON CONFLICT DO NOTHING` log
+                // insert drop a log.
+                let Some(log_index) = log.log_index else {
+                    anyhow::bail!("Log of receipt {i} of block {block_num} has no log index");
+                };
+                // Stored as an `i32` `log_idx`, so a larger index would wrap onto another log's key.
+                if i32::try_from(log_index).is_err() {
+                    anyhow::bail!(
+                        "Log of receipt {i} of block {block_num} has log index {log_index}, expected at most {}",
+                        i32::MAX
+                    );
+                }
+                if let Some(prev) = prev_log_index
+                    && log_index <= prev
+                {
+                    anyhow::bail!(
+                        "Log of receipt {i} of block {block_num} has log index {log_index}, expected more than {prev}"
+                    );
+                }
+                prev_log_index = Some(log_index);
             }
         }
     }
@@ -407,31 +473,97 @@ mod tests {
     }
 
     /// Receipt as returned by `eth_getBlockReceipts`.
-    fn rpc_receipt(block_hash: B256, tx_hash: B256) -> Receipt {
-        serde_json::from_value(json!({
+    fn rpc_receipt(block_hash: B256, block_num: u64, tx_idx: u64, tx_hash: B256) -> Receipt {
+        rpc_receipt_with_logs(block_hash, block_num, tx_idx, tx_hash, &[])
+    }
+
+    fn rpc_receipt_with_logs(
+        block_hash: B256,
+        block_num: u64,
+        tx_idx: u64,
+        tx_hash: B256,
+        log_indices: &[u64],
+    ) -> Receipt {
+        serde_json::from_value(rpc_receipt_json(
+            block_hash,
+            block_num,
+            tx_idx,
+            tx_hash,
+            log_indices,
+        ))
+        .unwrap()
+    }
+
+    fn rpc_receipt_json(
+        block_hash: B256,
+        block_num: u64,
+        tx_idx: u64,
+        tx_hash: B256,
+        log_indices: &[u64],
+    ) -> serde_json::Value {
+        let logs: Vec<_> = log_indices
+            .iter()
+            .map(|log_idx| rpc_log(block_hash, block_num, tx_idx, tx_hash, *log_idx))
+            .collect();
+        json!({
             "type": "0x0",
             "status": "0x1",
             "cumulativeGasUsed": "0x0",
-            "logs": [],
+            "logs": logs,
             "logsBloom": Bloom::ZERO,
             "transactionHash": tx_hash,
+            "transactionIndex": format!("0x{tx_idx:x}"),
             "blockHash": block_hash,
+            "blockNumber": format!("0x{block_num:x}"),
             "gasUsed": "0x0",
             "from": Address::ZERO,
             "to": null,
             "contractAddress": null,
             "feePayer": Address::ZERO,
-        }))
-        .unwrap()
+        })
+    }
+
+    fn rpc_log(
+        block_hash: B256,
+        block_num: u64,
+        tx_idx: u64,
+        tx_hash: B256,
+        log_idx: u64,
+    ) -> serde_json::Value {
+        json!({
+            "address": Address::ZERO,
+            "topics": [],
+            "data": "0x",
+            "blockHash": block_hash,
+            "blockNumber": format!("0x{block_num:x}"),
+            "transactionHash": tx_hash,
+            "transactionIndex": format!("0x{tx_idx:x}"),
+            "logIndex": format!("0x{log_idx:x}"),
+            "removed": false,
+        })
     }
 
     #[test]
     fn validate_receipts_accepts_matching_receipts() {
         let block = rpc_block(1, BLOCK_A, &[TX_1, TX_2]);
-        let receipts = vec![rpc_receipt(BLOCK_A, TX_1), rpc_receipt(BLOCK_A, TX_2)];
+        let receipts = vec![
+            rpc_receipt(BLOCK_A, 1, 0, TX_1),
+            rpc_receipt(BLOCK_A, 1, 1, TX_2),
+        ];
         let empty_block = rpc_block(2, BLOCK_B, &[]);
 
         validate_receipts(&[block, empty_block], &[receipts, vec![]]).unwrap();
+    }
+
+    #[test]
+    fn validate_receipts_accepts_gaps_in_log_indices() {
+        let block = rpc_block(1, BLOCK_A, &[TX_1, TX_2]);
+        let receipts = vec![
+            rpc_receipt_with_logs(BLOCK_A, 1, 0, TX_1, &[3, 5]),
+            rpc_receipt_with_logs(BLOCK_A, 1, 1, TX_2, &[9]),
+        ];
+
+        validate_receipts(&[block], &[receipts]).unwrap();
     }
 
     #[test]
@@ -445,7 +577,7 @@ mod tests {
     #[test]
     fn validate_receipts_rejects_receipts_of_another_block() {
         let block = rpc_block(1, BLOCK_A, &[TX_1]);
-        let receipts = vec![rpc_receipt(BLOCK_B, TX_1)];
+        let receipts = vec![rpc_receipt(BLOCK_B, 1, 0, TX_1)];
 
         let err = validate_receipts(&[block], &[receipts]).unwrap_err();
         assert_eq!(
@@ -457,12 +589,163 @@ mod tests {
     #[test]
     fn validate_receipts_rejects_reordered_receipts() {
         let block = rpc_block(1, BLOCK_A, &[TX_1, TX_2]);
-        let receipts = vec![rpc_receipt(BLOCK_A, TX_2), rpc_receipt(BLOCK_A, TX_1)];
+        let receipts = vec![
+            rpc_receipt(BLOCK_A, 1, 0, TX_2),
+            rpc_receipt(BLOCK_A, 1, 1, TX_1),
+        ];
 
         let err = validate_receipts(&[block], &[receipts]).unwrap_err();
         assert_eq!(
             err.to_string(),
             format!("Receipt 0 of block 1 has transaction hash {TX_2}, expected {TX_1}")
+        );
+    }
+
+    #[test]
+    fn validate_receipts_rejects_swapped_transaction_index() {
+        let block = rpc_block(1, BLOCK_A, &[TX_1, TX_2]);
+        let receipts = vec![
+            rpc_receipt(BLOCK_A, 1, 1, TX_1),
+            rpc_receipt(BLOCK_A, 1, 0, TX_2),
+        ];
+
+        let err = validate_receipts(&[block], &[receipts]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Receipt 0 of block 1 has transaction index Some(1), expected 0"
+        );
+    }
+
+    #[test]
+    fn validate_receipts_rejects_missing_block_number() {
+        let block = rpc_block(1, BLOCK_A, &[TX_1]);
+        let mut receipt = rpc_receipt_json(BLOCK_A, 1, 0, TX_1, &[]);
+        receipt.as_object_mut().unwrap().remove("blockNumber");
+        let receipts = vec![serde_json::from_value(receipt).unwrap()];
+
+        let err = validate_receipts(&[block], &[receipts]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Receipt 0 of block 1 has block number None, expected 1"
+        );
+    }
+
+    #[test]
+    fn validate_receipts_rejects_foreign_block_number() {
+        let block = rpc_block(1, BLOCK_A, &[TX_1]);
+        let receipts = vec![rpc_receipt(BLOCK_A, 2, 0, TX_1)];
+
+        let err = validate_receipts(&[block], &[receipts]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Receipt 0 of block 1 has block number Some(2), expected 1"
+        );
+    }
+
+    #[test]
+    fn validate_receipts_rejects_log_with_wrong_block_number() {
+        let block = rpc_block(1, BLOCK_A, &[TX_1]);
+        let mut receipt = rpc_receipt_json(BLOCK_A, 1, 0, TX_1, &[]);
+        receipt["logs"] = json!([rpc_log(BLOCK_A, 2, 0, TX_1, 0)]);
+        let receipts = vec![serde_json::from_value(receipt).unwrap()];
+
+        let err = validate_receipts(&[block], &[receipts]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Log of receipt 0 of block 1 has block number Some(2), expected 1"
+        );
+    }
+
+    #[test]
+    fn validate_receipts_rejects_log_with_wrong_block_hash() {
+        let block = rpc_block(1, BLOCK_A, &[TX_1]);
+        let mut receipt = rpc_receipt_json(BLOCK_A, 1, 0, TX_1, &[]);
+        receipt["logs"] = json!([rpc_log(BLOCK_B, 1, 0, TX_1, 0)]);
+        let receipts = vec![serde_json::from_value(receipt).unwrap()];
+
+        let err = validate_receipts(&[block], &[receipts]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Log of receipt 0 of block 1 has block hash Some({BLOCK_B}), expected {BLOCK_A}"
+            )
+        );
+    }
+
+    #[test]
+    fn validate_receipts_rejects_log_with_wrong_transaction_hash() {
+        let block = rpc_block(1, BLOCK_A, &[TX_1]);
+        let mut receipt = rpc_receipt_json(BLOCK_A, 1, 0, TX_1, &[]);
+        receipt["logs"] = json!([rpc_log(BLOCK_A, 1, 0, TX_2, 0)]);
+        let receipts = vec![serde_json::from_value(receipt).unwrap()];
+
+        let err = validate_receipts(&[block], &[receipts]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Log of receipt 0 of block 1 has transaction hash Some({TX_2}), expected {TX_1}"
+            )
+        );
+    }
+
+    #[test]
+    fn validate_receipts_rejects_log_with_wrong_transaction_index() {
+        let block = rpc_block(1, BLOCK_A, &[TX_1]);
+        let mut receipt = rpc_receipt_json(BLOCK_A, 1, 0, TX_1, &[]);
+        receipt["logs"] = json!([rpc_log(BLOCK_A, 1, 1, TX_1, 0)]);
+        let receipts = vec![serde_json::from_value(receipt).unwrap()];
+
+        let err = validate_receipts(&[block], &[receipts]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Log of receipt 0 of block 1 has transaction index Some(1), expected 0"
+        );
+    }
+
+    #[test]
+    fn validate_receipts_rejects_duplicate_log_index() {
+        let block = rpc_block(1, BLOCK_A, &[TX_1, TX_2]);
+        let receipts = vec![
+            rpc_receipt_with_logs(BLOCK_A, 1, 0, TX_1, &[0, 1]),
+            rpc_receipt_with_logs(BLOCK_A, 1, 1, TX_2, &[1]),
+        ];
+
+        let err = validate_receipts(&[block], &[receipts]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Log of receipt 1 of block 1 has log index 1, expected more than 1"
+        );
+    }
+
+    #[test]
+    fn validate_receipts_rejects_decreasing_log_index() {
+        let block = rpc_block(1, BLOCK_A, &[TX_1]);
+        let receipts = vec![rpc_receipt_with_logs(BLOCK_A, 1, 0, TX_1, &[2, 1])];
+
+        let err = validate_receipts(&[block], &[receipts]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Log of receipt 0 of block 1 has log index 1, expected more than 2"
+        );
+    }
+
+    #[test]
+    fn validate_receipts_rejects_log_index_beyond_i32() {
+        // 2^31 still increases, but would be stored as a negative `log_idx`, and 2^32 would
+        // wrap onto log 0.
+        let block = rpc_block(1, BLOCK_A, &[TX_1]);
+        let receipts = vec![rpc_receipt_with_logs(
+            BLOCK_A,
+            1,
+            0,
+            TX_1,
+            &[0, i32::MAX as u64, i32::MAX as u64 + 1],
+        )];
+
+        let err = validate_receipts(&[block], &[receipts]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Log of receipt 0 of block 1 has log index 2147483648, expected at most 2147483647"
         );
     }
 
