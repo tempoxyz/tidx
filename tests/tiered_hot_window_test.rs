@@ -479,3 +479,101 @@ async fn test_hot_window_reconciles_with_rpc_head_slightly_behind_realtime_tip()
 
     assert!(!has_gaps(&db.pool, floor, rpc_head).await.unwrap());
 }
+
+#[tokio::test]
+#[serial(db)]
+async fn test_grown_hot_window_waits_for_rpc_head_past_boundary() {
+    let db = TestDb::empty().await;
+    db.truncate_all().await;
+
+    let now = Utc::now();
+    let chain = Chain::new(now);
+    let head_calls = chain.head_calls.clone();
+    let head = chain.head.clone();
+    let floor_for = |keep_days| {
+        let boundary_ts = week_start(week_index(now - chrono::Duration::days(keep_days)));
+        (1..=HEAD)
+            .find(|&num| chain.timestamp(num) >= boundary_ts.timestamp())
+            .unwrap()
+    };
+    let floor = floor_for(3);
+    let grown_floor = floor_for(10);
+    // Inside the grown window but below the current boundary: the blocks between it and
+    // the boundary were never fetched, and a gap scan up to this head does not see them.
+    let stale_head = grown_floor.midpoint(floor);
+    assert!(grown_floor <= stale_head && stale_head < floor - 1);
+    let rpc_url = chain.serve().await;
+    update_tip_num(&db.pool, CHAIN_ID, HEAD, HEAD)
+        .await
+        .unwrap();
+
+    let new_tiered = |pg_keep: &str| {
+        let retention = RetentionConfig {
+            pg_keep: pg_keep.to_string(),
+            prune_interval: "1h".to_string(),
+            require_clickhouse: false,
+        };
+        TieredSync::new(
+            SinkSet::new(db.pool.clone()),
+            &rpc_url,
+            CHAIN_ID,
+            &retention,
+            20,
+            2,
+        )
+        .unwrap()
+    };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+    let handle = tokio::spawn(new_tiered("3d").run(shutdown_rx));
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let state = load_sync_state(&db.pool, CHAIN_ID).await.unwrap();
+            if state.is_some_and(|s| s.pruned_below == floor - 1 && s.synced_num == HEAD) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("hot window was not hydrated");
+    let _ = shutdown_tx.send(());
+    let _ = handle.await;
+
+    // The window grows while the RPC backend lags below the current boundary.
+    head.store(stale_head, Ordering::SeqCst);
+    let calls_before = head_calls.load(Ordering::SeqCst);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+    let handle = tokio::spawn(new_tiered("10d").run(shutdown_rx));
+
+    // Without the guard the first tick fills up to the stale head and the second moves the
+    // boundary, then waits the one hour reconcile interval. A third tick means the ticks
+    // returned short waits instead.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let state = load_sync_state(&db.pool, CHAIN_ID).await.unwrap().unwrap();
+            if state.pruned_below != floor - 1
+                || head_calls.load(Ordering::SeqCst) >= calls_before + 3
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("reconciler did not tick again while the RPC head is below the boundary");
+    let _ = shutdown_tx.send(());
+    let _ = handle.await;
+
+    let state = load_sync_state(&db.pool, CHAIN_ID).await.unwrap().unwrap();
+    assert_eq!(
+        state.pruned_below,
+        floor - 1,
+        "a head below the boundary must not move it"
+    );
+    assert!(
+        !has_gaps(&db.pool, state.pruned_below + 1, HEAD)
+            .await
+            .unwrap()
+    );
+}
