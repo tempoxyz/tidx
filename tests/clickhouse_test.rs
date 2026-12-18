@@ -181,6 +181,20 @@ async fn exercise_view_cli(ch: &TestClickHouse, chain_id: u64) -> anyhow::Result
         )
         .await
     });
+    ch.create_mock_logs_table().await?;
+    let created = reqwest::Client::new()
+        .post(format!("{url}/views"))
+        .header(api::ADMIN_MUTATION_HEADER, "1")
+        .json(&serde_json::json!({
+            "chainId": chain_id, "engine":"MergeTree()", "name":"sorted_payload",
+            "signature":"Payload(bytes payload)", "orderBy":["sort_key"],
+            "sql":"SELECT payload AS sort_key FROM Payload"
+        }))
+        .send()
+        .await?;
+    anyhow::ensure!(created.status().is_success(), "{}", created.text().await?);
+    let ty = ch.query("SELECT type FROM system.columns WHERE database=currentDatabase() AND table='sorted_payload' AND name='sort_key'").await?;
+    assert_eq!(ty.trim(), "Nullable(String)");
     let chain = chain_id.to_string();
     for command in ["get", "delete"] {
         let invalid_name = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
@@ -1044,6 +1058,58 @@ async fn test_static_fixed_array_cte_offsets_later_params() {
         serde_json::json!(result.rows),
         serde_json::json!([["3", format!("0x{}", "42".repeat(20))]])
     );
+}
+
+#[tokio::test]
+#[serial(clickhouse)]
+async fn regression_dynamic_bytes() {
+    let ch = TestClickHouse::new("tidx_test_dynamic_bytes").unwrap();
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse unavailable");
+        return;
+    }
+    ch.reset_database().await.unwrap();
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: ch.url.clone(),
+            database: Some(ch.database.clone()),
+            ..Default::default()
+        },
+        4217,
+    )
+    .unwrap();
+    ch.create_mock_logs_table().await.unwrap();
+    let sig = "Payload(bytes payload)";
+    let selector = format!("0x{}", EventSignature::parse(sig).unwrap().topic0_hex());
+    let zero = format!("0x{}", "00".repeat(32));
+    let data = format!("0x{:064x}{:064x}ff00{}", 32, 2, "00".repeat(30));
+    ch.insert_mock_log(
+        1,
+        0,
+        0,
+        &zero,
+        "0x1111111111111111111111111111111111111111",
+        &selector,
+        &zero,
+        &zero,
+        &zero,
+        &data,
+    )
+    .await
+    .unwrap();
+    let result = engine
+        .query_user("SELECT payload.payload FROM payload", &[sig], 5000, 10)
+        .await
+        .unwrap();
+    assert_eq!(result.rows[0][0], "0xff00");
+    for query in [
+        r#"SELECT "payload".payload FROM "payload""#,
+        "SELECT `payload`.payload FROM `payload`",
+    ] {
+        let r = engine.query_user(query, &[sig], 5000, 10).await.unwrap();
+        assert_eq!(r.rows, result.rows);
+    }
 }
 
 #[tokio::test]

@@ -339,8 +339,19 @@ pub async fn create_view(
         .map_err(|e| ApiError::QueryError(format!("Failed to create database: {}", e)))?;
 
     // 2. Create target table (infer schema from SELECT ... LIMIT 0)
+    // Dynamic bytes decode as NULL for malformed data. Keep that distinction
+    // (including through a projected alias) when the column is a sorting key.
+    let settings = if signature.as_ref().is_some_and(|sig| {
+        sig.params
+            .iter()
+            .any(|p| !p.indexed && matches!(p.ty, crate::query::AbiType::Bytes(None)))
+    }) {
+        " SETTINGS allow_nullable_key = 1"
+    } else {
+        ""
+    };
     let create_table = format!(
-        "CREATE TABLE IF NOT EXISTS {}.{} ENGINE = {} ORDER BY ({}) AS {} LIMIT 0",
+        "CREATE TABLE IF NOT EXISTS {}.{} ENGINE = {} ORDER BY ({}){settings} AS {} LIMIT 0",
         database, table_name, req.engine, order_by, sql
     );
     clickhouse

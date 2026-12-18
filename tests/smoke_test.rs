@@ -1466,6 +1466,61 @@ async fn test_query_event_signature_with_user_cte() {
 /// Pushed-down string literals keep their doubled quotes, so the event CTE
 /// keeps its selector restriction and the query stays parseable.
 #[tokio::test]
+async fn regression_signature_order_and_wildcards() {
+    let db = TestDb::empty().await;
+    let one = "One(address indexed owner,uint256 amount)";
+    let two = "Two(uint256 indexed id,address indexed owner,uint256 amount)";
+    let owner = hex::decode(format!("{:024}{}", 0, "11".repeat(20))).unwrap();
+    let now = chrono::Utc::now();
+    let mut logs = Vec::new();
+    for (idx, signature) in [one, two].iter().enumerate() {
+        let topic = EventSignature::parse(signature).unwrap().topic0.to_vec();
+        logs.push(tidx::types::LogRow {
+            block_num: 75000091,
+            block_timestamp: now,
+            log_idx: idx as i32,
+            tx_hash: vec![77; 32],
+            address: vec![55; 20],
+            selector: Some(topic.clone()),
+            topic0: Some(topic),
+            topic1: Some(if idx == 0 { owner.clone() } else { vec![0; 32] }),
+            topic2: Some(owner.clone()),
+            data: vec![0; 32],
+            ..Default::default()
+        });
+    }
+    let conn = db.pool.get().await.unwrap();
+    conn.execute("DELETE FROM logs WHERE block_num=75000091", &[])
+        .await
+        .unwrap();
+    tidx::sync::writer::write_logs(&db.pool, &logs)
+        .await
+        .unwrap();
+    for sigs in [[one, two], [two, one]] {
+        let sql = "SELECT a.*, 'one' AS label FROM one a JOIN two b ON a.owner=b.owner WHERE a.block_num=75000091 AND b.owner='0x1111111111111111111111111111111111111111'";
+        let result = execute_query_postgres(&db.pool, sql, &sigs, &default_options())
+            .await
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert!(result.columns.iter().any(|c| c == "amount"));
+        assert_eq!(result.rows[0].last().unwrap(), "one");
+        assert!(
+            execute_query_postgres(
+                &db.pool,
+                "SELECT owner FROM One a JOIN Two b ON a.owner=b.owner",
+                &sigs,
+                &default_options()
+            )
+            .await
+            .is_err()
+        );
+    }
+    conn.execute("DELETE FROM logs WHERE block_num=75000091", &[])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 #[serial(db)]
 async fn test_query_event_pushdown_keeps_escaped_quotes() {
     let db = TestDb::empty().await;

@@ -542,16 +542,19 @@ fn apply_event_signature_ctes(
         Some(&table_names),
     );
     let ctes: Vec<String> = match dialect {
-        EventCteDialect::Postgres => {
-            let used_columns = extract_column_references(&rewritten_sql);
-            let filter = if used_columns.is_empty() {
-                None
-            } else {
-                Some(&used_columns)
-            };
+        EventCteDialect::Postgres | EventCteDialect::Tiered => {
+            let columns = references(&rewritten_sql);
             sigs.iter()
                 .zip(&pushdowns)
-                .map(|(sig, pushdown)| sig.to_cte_sql_postgres_with_pushdown(filter, pushdown))
+                .map(|(sig, pushdown)| {
+                    let filter = columns.as_ref().and_then(|c| c.filter(&sig.name));
+                    match dialect {
+                        EventCteDialect::Postgres => {
+                            sig.to_cte_sql_postgres_with_pushdown(filter, pushdown)
+                        }
+                        _ => sig.to_cte_sql_tiered_with_pushdown(filter, pushdown),
+                    }
+                })
                 .collect()
         }
         EventCteDialect::ClickHouse => sigs
@@ -559,18 +562,6 @@ fn apply_event_signature_ctes(
             .zip(&pushdowns)
             .map(|(sig, pushdown)| sig.to_cte_sql_clickhouse_with_pushdown(None, pushdown))
             .collect(),
-        EventCteDialect::Tiered => {
-            let used_columns = extract_column_references(&rewritten_sql);
-            let filter = if used_columns.is_empty() {
-                None
-            } else {
-                Some(&used_columns)
-            };
-            sigs.iter()
-                .zip(&pushdowns)
-                .map(|(sig, pushdown)| sig.to_cte_sql_tiered_with_pushdown(filter, pushdown))
-                .collect()
-        }
     };
 
     merge_event_ctes(&rewritten_sql, &ctes, &event_names, dialect)
@@ -612,16 +603,132 @@ fn normalize_event_table_references(sigs: &[EventSignature], sql: &str) -> Strin
         .iter()
         .map(|sig| (sig.name.to_lowercase(), sig.name.as_str()))
         .collect();
-    let alternatives: Vec<String> = sigs
+    // Only replace actual relation tokens. Formatting the entire AST can
+    // change string escapes; matching words also rewrites aliases and data.
+    let Ok(statements) = Parser::parse_sql(&GenericDialect {}, sql)
+        .or_else(|_| Parser::parse_sql(&ClickHouseDialect {}, sql))
+    else {
+        return sql.to_owned();
+    };
+    let mut edits = Vec::new();
+    let _ = sqlparser::ast::visit_relations(&statements, |relation| {
+        if relation.0.len() == 1
+            && let Some(id) = relation.0[0].as_ident()
+            && let Some(name) = names.get(&id.value.to_lowercase())
+            && id.value != *name
+        {
+            edits.push((id.span, *name));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    // Qualifiers on unaliased event tables must follow the relation's case.
+    // Keep an explicit alias (including an alias that spells an event name)
+    // untouched, and do not let nested query bindings escape their scope.
+    struct Qualifiers<'a> {
+        names: &'a HashMap<String, &'a str>,
+        scopes: Vec<HashMap<String, Option<&'a str>>>,
+        edits: Vec<(sqlparser::tokenizer::Span, &'a str)>,
+    }
+    impl Qualifiers<'_> {
+        fn mark(&mut self, id: &sqlparser::ast::Ident) {
+            let key = id.value.to_ascii_lowercase();
+            if let Some(Some(target)) = self.scopes.iter().rev().find_map(|scope| scope.get(&key))
+                && id.value != *target
+            {
+                self.edits.push((id.span, *target));
+            }
+        }
+    }
+    impl Visitor for Qualifiers<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            let mut scope = HashMap::new();
+            let mut selects = Vec::new();
+            super::collect_set_selects(&q.body, &mut selects);
+            for select in &selects {
+                for from in &select.from {
+                    for table in std::iter::once(&from.relation)
+                        .chain(from.joins.iter().map(|j| &j.relation))
+                    {
+                        match table {
+                            TableFactor::Table { alias: Some(a), .. }
+                            | TableFactor::Derived { alias: Some(a), .. } => {
+                                scope.insert(a.name.value.to_ascii_lowercase(), None);
+                            }
+                            TableFactor::Table { name, .. } if name.0.len() == 1 => {
+                                if let Some(id) = name.0[0].as_ident() {
+                                    let key = id.value.to_ascii_lowercase();
+                                    scope
+                                        .entry(key.clone())
+                                        .or_insert_with(|| self.names.get(&key).copied());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            self.scopes.push(scope);
+            for select in selects {
+                for item in &select.projection {
+                    if let SelectItem::QualifiedWildcard(
+                        sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name),
+                        _,
+                    ) = item
+                        && name.0.len() == 1
+                        && let Some(id) = name.0[0].as_ident()
+                    {
+                        self.mark(id);
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.scopes.pop();
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            if let Expr::CompoundIdentifier(ids) = e
+                && ids.len() == 2
+            {
+                self.mark(&ids[0]);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut qualifiers = Qualifiers {
+        names: &names,
+        scopes: Vec::new(),
+        edits: Vec::new(),
+    };
+    let _ = statements.visit(&mut qualifiers);
+    edits.extend(qualifiers.edits);
+    edits.sort_unstable_by_key(|(span, _)| span.start);
+    let locations = edits
         .iter()
-        .map(|sig| regex_lite::escape(&sig.name))
-        .collect();
-    let re = regex_lite::Regex::new(&format!(r"(?i)\b(?:{})\b", alternatives.join("|")))
-        .expect("escaped event names form a valid regex");
-    re.replace_all(sql, |caps: &regex_lite::Captures<'_>| {
-        names[&caps[0].to_lowercase()].to_string()
-    })
-    .into_owned()
+        .flat_map(|(span, _)| [span.start, span.end])
+        .collect::<Vec<_>>();
+    let positions = super::byte_indices_for_locations(sql, &locations);
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0;
+    for ((_, name), pos) in edits.into_iter().zip(positions.chunks_exact(2)) {
+        if let (Some(start), Some(end)) = (pos[0], pos[1])
+            && start >= last
+        {
+            out.push_str(&sql[last..start]);
+            if let Some(quote @ ('"' | '`')) = sql[start..end].chars().next() {
+                out.push(quote);
+                out.push_str(name);
+                out.push(quote);
+            } else {
+                out.push_str(name);
+            }
+            last = end;
+        }
+    }
+    out.push_str(&sql[last..]);
+    out
 }
 
 struct UserWithInfo {
@@ -745,24 +852,90 @@ pub(crate) fn byte_index_for_location(sql: &str, location: Location) -> Option<u
     }
 }
 
-/// Extract all column/identifier references from a SQL query.
-/// Returns a set of lowercase column names referenced in the query.
+#[derive(Default)]
+struct References {
+    columns: HashSet<String>,
+    expanded: HashSet<String>,
+}
+
+impl References {
+    fn filter(&self, event: &str) -> Option<&HashSet<String>> {
+        (!self.expanded.contains(&event.to_lowercase())).then_some(&self.columns)
+    }
+}
+
+// Bind projection stars to their SELECT's inputs. A derived table's own
+// projection is visited separately. Unknown join shapes disable pruning.
+impl Visitor for References {
+    type Break = ();
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        let mut selects = Vec::new();
+        super::collect_set_selects(&query.body, &mut selects);
+        for select in selects {
+            let mut all = false;
+            let mut aliases = HashSet::new();
+            for item in &select.projection {
+                match item {
+                    SelectItem::Wildcard(_) => all = true,
+                    SelectItem::QualifiedWildcard(
+                        sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name),
+                        _,
+                    ) => {
+                        let Some(id) = name.0.last().and_then(|n| n.as_ident()) else {
+                            return ControlFlow::Break(());
+                        };
+                        aliases.insert(id.value.to_lowercase());
+                    }
+                    SelectItem::QualifiedWildcard(..) => return ControlFlow::Break(()),
+                    _ => {}
+                }
+            }
+            if !all && aliases.is_empty() {
+                continue;
+            }
+            for from in &select.from {
+                for table in
+                    std::iter::once(&from.relation).chain(from.joins.iter().map(|j| &j.relation))
+                {
+                    match table {
+                        TableFactor::Table { name, alias, .. } => {
+                            let Some(id) = name.0.last().and_then(|n| n.as_ident()) else {
+                                return ControlFlow::Break(());
+                            };
+                            let binding = alias.as_ref().map_or(id, |a| &a.name);
+                            if all || aliases.contains(&binding.value.to_lowercase()) {
+                                self.expanded.insert(id.value.to_lowercase());
+                            }
+                        }
+                        TableFactor::Derived { .. } => {}
+                        _ => return ControlFlow::Break(()),
+                    }
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        extract_idents_from_expr(expr, &mut self.columns);
+        ControlFlow::Continue(())
+    }
+}
+
 pub fn extract_column_references(sql: &str) -> HashSet<String> {
     let mut columns = HashSet::new();
-
-    let dialect = GenericDialect {};
-    let Ok(statements) = Parser::parse_sql(&dialect, sql) else {
-        return columns;
-    };
-
-    for stmt in &statements {
-        let _ = visit_expressions(stmt, |expr| {
+    if let Ok(statements) = Parser::parse_sql(&GenericDialect {}, sql) {
+        let _ = visit_expressions(&statements, |expr| {
             extract_idents_from_expr(expr, &mut columns);
             ControlFlow::<()>::Continue(())
         });
     }
-
     columns
+}
+
+fn references(sql: &str) -> Option<References> {
+    let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let mut refs = References::default();
+    statements.visit(&mut refs).is_continue().then_some(refs)
 }
 
 /// Recursively extract identifiers from an expression.
@@ -1483,6 +1656,7 @@ impl AbiType {
             AbiType::Bool => format!("abi_bool(substring(data FROM {start} FOR 32))"),
             AbiType::Bytes(Some(n)) => format!("substring(data FROM {start} FOR {n})"),
             AbiType::String => format!("abi_string(data, {offset})"),
+            AbiType::Bytes(None) => format!("abi_bytes(data, {offset})"),
             _ => format!("substring(data FROM {start} FOR 32)"),
         }
     }
@@ -1559,7 +1733,7 @@ impl AbiType {
             // String: offset word → length word → UTF-8 bytes, mirroring
             // PostgreSQL's abi_string (db/functions.sql). Offsets/lengths fit
             // u64, so read each word's last 8 bytes (16 hex chars).
-            AbiType::String => {
+            AbiType::String | AbiType::Bytes(None) => {
                 let off = format!(
                     "reinterpretAsUInt64(reverse(unhex(substring(data, {}, 16))))",
                     hex_start + 48
@@ -1567,7 +1741,21 @@ impl AbiType {
                 let len = format!(
                     "reinterpretAsUInt64(reverse(unhex(substring(data, 51 + 2 * {off}, 16))))"
                 );
-                format!("unhex(substring(data, 67 + 2 * {off}, 2 * {len}))")
+                if matches!(self, AbiType::Bytes(None)) {
+                    // Check the complete words before narrowing to byte indexes.
+                    let offset_word = format!(
+                        "reinterpretAsUInt256(reverse(unhex(substring(data, {hex_start}, 64))))"
+                    );
+                    let length_word = format!(
+                        "reinterpretAsUInt256(reverse(unhex(substring(data, 3 + 2 * {off}, 64))))"
+                    );
+                    format!(
+                        "if(length(data) >= {} AND {offset_word} <= intDiv(length(data), 2) AND 66 + 2 * {off} <= length(data) AND {length_word} <= intDiv(length(data) - (66 + 2 * {off}), 2), concat('0x', lower(substring(data, 67 + 2 * {off}, 2 * {len}))), NULL)",
+                        hex_start + 63
+                    )
+                } else {
+                    format!("unhex(substring(data, 67 + 2 * {off}, 2 * {len}))")
+                }
             }
             _ => format!("concat('0x', lower(substring(data, {hex_start}, 64)))"),
         }
@@ -1627,6 +1815,11 @@ impl AbiType {
             }
             AbiType::String => {
                 format!("abi_string(decode(substring(data FROM 3), 'hex'), {offset})")
+            }
+            AbiType::Bytes(None) => {
+                format!(
+                    "'0x' || encode(abi_bytes(decode(substring(data FROM 3), 'hex'), {offset}), 'hex')"
+                )
             }
             _ => format!("'0x' || lower(substring(data FROM {hex_start} FOR 64))"),
         }
@@ -1849,9 +2042,79 @@ mod tests {
         )
         .unwrap();
         assert!(
-            sql.ends_with("SELECT Deposited, redeemeds FROM Deposited JOIN Redeemed ON true"),
+            sql.ends_with("SELECT deposited, redeemeds FROM Deposited JOIN Redeemed ON true"),
             "{sql}"
         );
+    }
+
+    #[test]
+    fn mixed_case_event_qualifiers() {
+        let sig = EventSignature::parse("Transfer(address owner)").unwrap();
+        for (sql, expected) in [
+            (
+                r#"SELECT "transfer".owner FROM "transfer""#,
+                r#"SELECT "Transfer".owner FROM "Transfer""#,
+            ),
+            (
+                "SELECT transfer.owner, transfer.* FROM transfer",
+                "SELECT Transfer.owner, Transfer.* FROM Transfer",
+            ),
+            (
+                "SELECT transfer.owner FROM transfer AS transfer",
+                "SELECT transfer.owner FROM Transfer AS transfer",
+            ),
+            (
+                "SELECT transfer.owner FROM transfer WHERE EXISTS (SELECT transfer.num FROM blocks AS transfer)",
+                "SELECT Transfer.owner FROM Transfer WHERE EXISTS (SELECT transfer.num FROM blocks AS transfer)",
+            ),
+        ] {
+            assert_eq!(sig.normalize_table_references(sql), expected);
+        }
+    }
+
+    #[test]
+    fn unrelated_stars_do_not_expand_large_events() {
+        let fields = (0..1400)
+            .map(|i| format!("uint256 field{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sig = format!("Big({fields})");
+        for rewrite in [
+            apply_event_signature_ctes_postgres,
+            apply_event_signature_ctes_tiered,
+        ] {
+            for sql in [
+                "SELECT b.*, e.field0 FROM Big e JOIN blocks b ON e.block_num=b.num",
+                "SELECT field0 FROM Big WHERE EXISTS (SELECT * FROM blocks)",
+                "SELECT b.*, e.field0 FROM Big e JOIN Small b ON e.block_num=b.block_num",
+            ] {
+                let result = rewrite(sql, &[&sig, "Small(uint256 value)"]).unwrap();
+                assert!(result.len() < MAX_QUERY_LENGTH);
+                assert!(result.contains("AS \"field0\""));
+                assert!(!result.contains("field1399"));
+                if sql.contains("JOIN Small") {
+                    assert!(result.contains("AS \"value\""));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn event_projection_and_join_scope() {
+        let one = "One(address indexed owner,uint256 amount)";
+        let two = "Two(uint256 indexed id,address indexed owner,uint256 amount)";
+        let sql = r#"SELECT a.*, 'one' AS two FROM one a JOIN two b ON a.owner=b.owner WHERE b.owner='0x1111111111111111111111111111111111111111'"#;
+        for sigs in [[one, two], [two, one]] {
+            let result = apply_event_signature_ctes_postgres(sql, &sigs).unwrap();
+            assert!(
+                result.ends_with(
+                    &sql.replace("FROM one", "FROM One")
+                        .replace("JOIN two", "JOIN Two")
+                ),
+                "{result}"
+            );
+            assert!(result.contains("amount"));
+        }
     }
 
     #[test]

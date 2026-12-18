@@ -687,6 +687,9 @@ Written by the sync engine to both PostgreSQL and ClickHouse. Schemas are identi
 
 ### Event Tables
 
+Non-indexed event `bytes` values are returned as hex payloads (`0x` for empty).
+Indexed dynamic values are the Keccak topic hash, not the original payload.
+
 Pass `?signature=Event(type1,type2,...)` to `/query` and tidx exposes a virtual table named after the event with one column per parameter. The table is generated as a CTE at query time, so no schema registration is needed and any event signature works on demand. Repeat `signature` to expose several events; a query takes at most 16, and its SQL plus all signatures must stay within 65,536 bytes. Works against both `engine=postgres` and `engine=clickhouse`:
 
 ```bash
