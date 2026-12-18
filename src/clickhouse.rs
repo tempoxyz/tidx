@@ -487,7 +487,14 @@ impl ClickHouseEngine {
             } else {
                 None
             };
-            let error_text = read_limited_response(resp).await.unwrap_or_default();
+            let body = read_limited_response(resp).await;
+            // A proxy body that hits the client deadline is a timeout, which
+            // must not fail over, so keep that error over the proxy's status.
+            let error_text = if proxy_error.is_some() {
+                body?
+            } else {
+                body.unwrap_or_default()
+            };
             // Debug-formatted: the body is the server's text and may hold
             // line breaks or control characters.
             debug!(error = ?error_text, database = %database, "ClickHouse query failed");
@@ -1048,6 +1055,53 @@ mod tests {
             );
             assert!(fails_over_on(response).await, "{status}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_proxy_error_with_stalled_body_does_not_fail_over() {
+        // The proxy sends its 503 headers, then stalls the body past the
+        // client deadline: that is a timeout, not an unreachable instance.
+        let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_url = format!("http://{}", primary.local_addr().unwrap());
+        let primary_task = tokio::spawn(async move {
+            let (mut stream, _) = primary.accept().await.unwrap();
+            read_request(&mut stream).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 64\r\n\r\nupstream",
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        });
+        let secondary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secondary_url = format!("http://{}", secondary.local_addr().unwrap());
+        // Would answer if the query were replayed.
+        let secondary_task = tokio::spawn(serve_once(secondary, ok_response()));
+
+        let config = ClickHouseConfig {
+            enabled: true,
+            url: primary_url.clone(),
+            failover_urls: vec![secondary_url],
+            database: Some("default".to_string()),
+            ..Default::default()
+        };
+        let engine = ClickHouseEngine::new(&config, 4217).unwrap();
+        let err = engine
+            .execute_prepared_query_with_settings("SELECT 1 AS n", Some(1), &[])
+            .await
+            .unwrap_err();
+
+        assert!(!is_connection_error(&err), "{err:#}");
+        assert_eq!(engine.active_url(), primary_url);
+        // The stub finishes only once it has accepted a connection.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !secondary_task.is_finished(),
+            "failover instance must not receive the query"
+        );
+        secondary_task.abort();
+        primary_task.abort();
     }
 
     #[tokio::test]
