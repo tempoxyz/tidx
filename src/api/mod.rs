@@ -162,7 +162,7 @@ fn in_any_cidr(cidrs: &[(IpAddr, u8)], ip: &IpAddr) -> bool {
     // written in either form, whichever way it is spelled itself.
     let forms = match ip.to_canonical() {
         IpAddr::V4(v4) => [IpAddr::V4(v4), IpAddr::V6(v4.to_ipv6_mapped())],
-        v6 => [v6, v6],
+        v6 @ IpAddr::V6(_) => [v6, v6],
     };
     cidrs
         .iter()
