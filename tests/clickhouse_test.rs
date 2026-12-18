@@ -262,6 +262,42 @@ async fn exercise_view_cli(ch: &TestClickHouse, chain_id: u64) -> anyhow::Result
             args[0]
         );
     }
+    // A `LIMIT 0` for the schema must cover every arm of a set operation, or the
+    // table starts out with rows the backfill then inserts again.
+    for (name, sql) in [
+        (
+            "cli_union",
+            "SELECT num FROM blocks UNION ALL SELECT num FROM blocks",
+        ),
+        (
+            "cli_union_semi",
+            "SELECT num FROM blocks UNION ALL SELECT num FROM blocks;",
+        ),
+    ] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
+            .args(["views", "--url", &url, "create"])
+            .args(["--chain-id", &chain, "--name", name, "--sql", sql])
+            .args(["--order-by", "num", "--engine", "MergeTree()"])
+            .output()
+            .await?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{sql}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        anyhow::ensure!(stdout.contains("Backfilled 4 rows"), "{sql}: {stdout}");
+        let deleted = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
+            .args(["views", "--url", &url, "delete"])
+            .args(["--chain-id", &chain, name])
+            .output()
+            .await?;
+        anyhow::ensure!(
+            deleted.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&deleted.stderr)
+        );
+    }
     Ok(())
 }
 

@@ -6,13 +6,14 @@ use axum::{
     http::HeaderMap,
 };
 use serde::{Deserialize, Serialize};
+use sqlparser::dialect::ClickHouseDialect;
 use std::net::{IpAddr, SocketAddr};
 
 use super::{ADMIN_MUTATION_HEADER, ApiError, AppState};
 use crate::clickhouse::QueryResult;
 use crate::query::{
     EventSignature, apply_event_signature_ctes_clickhouse, convert_timestamp_literals_clickhouse,
-    validate_clickhouse_query,
+    trim_statement_delimiters, validate_clickhouse_query,
 };
 
 /// Prepare a view's SELECT body once, the way a ClickHouse query is prepared
@@ -30,7 +31,29 @@ fn prepare_view_sql(sql: &str, signature: Option<&str>) -> Result<String, ApiErr
     };
     validate_clickhouse_query(&sql)
         .map_err(|e| ApiError::BadRequest(format!("Unsafe view SQL: {e}")))?;
-    Ok(sql)
+    // The validator accepts `;` around the statement, but the body is embedded
+    // in larger statements below.
+    let sql = trim_statement_delimiters(&sql, &ClickHouseDialect {})
+        .map_err(|e| ApiError::BadRequest(format!("Invalid view SQL: {e}")))?;
+    Ok(sql.to_string())
+}
+
+/// The statement that creates a view's target table with the schema of `sql`
+/// and no rows.
+///
+/// The body is a subquery because a `LIMIT 0` appended to it would bind to the
+/// last arm of a `UNION ALL` only, filling the table with the other arms that
+/// the backfill then inserts again.
+fn create_view_table_sql(
+    database: &str,
+    table: &str,
+    engine: &str,
+    order_by: &str,
+    sql: &str,
+) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {database}.{table} ENGINE = {engine} ORDER BY ({order_by}) AS SELECT * FROM (\n{sql}\n) LIMIT 0"
+    )
 }
 
 fn require_admin_mutation(
@@ -339,10 +362,7 @@ pub async fn create_view(
         .map_err(|e| ApiError::QueryError(format!("Failed to create database: {}", e)))?;
 
     // 2. Create target table (infer schema from SELECT ... LIMIT 0)
-    let create_table = format!(
-        "CREATE TABLE IF NOT EXISTS {}.{} ENGINE = {} ORDER BY ({}) AS {} LIMIT 0",
-        database, table_name, req.engine, order_by, sql
-    );
+    let create_table = create_view_table_sql(&database, table_name, &req.engine, &order_by, &sql);
     clickhouse
         .execute_prepared(&create_table)
         .await
@@ -543,6 +563,28 @@ mod tests {
             "SELECT '2026-07-09T03:30:42+00:00' AS label, count() AS n FROM blocks WHERE timestamp > '2026-07-09 03:30:42'"
         );
         assert!(prepare_view_sql(&format!("{body}{}", " ".repeat(70_000)), None).is_err());
+    }
+
+    #[test]
+    fn view_sql_cuts_statement_delimiters() {
+        assert_eq!(
+            prepare_view_sql("SELECT num FROM blocks ;; ", None).unwrap(),
+            "SELECT num FROM blocks"
+        );
+    }
+
+    #[test]
+    fn view_table_limit_covers_every_set_operation_arm() {
+        assert_eq!(
+            create_view_table_sql(
+                "analytics_1",
+                "v",
+                "MergeTree()",
+                "num",
+                "SELECT num FROM blocks UNION ALL SELECT num FROM txs",
+            ),
+            "CREATE TABLE IF NOT EXISTS analytics_1.v ENGINE = MergeTree() ORDER BY (num) AS SELECT * FROM (\nSELECT num FROM blocks UNION ALL SELECT num FROM txs\n) LIMIT 0"
+        );
     }
 
     #[test]

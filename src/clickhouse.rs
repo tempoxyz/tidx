@@ -10,6 +10,7 @@
 mod wide_integers;
 
 use anyhow::{Result, anyhow};
+use sqlparser::dialect::ClickHouseDialect;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tracing::{debug, error, info, warn};
@@ -17,7 +18,8 @@ use tracing::{debug, error, info, warn};
 use crate::config::ClickHouseConfig;
 use crate::query::{
     HARD_LIMIT_MAX, apply_event_signature_ctes_clickhouse, convert_timestamp_literals_clickhouse,
-    hoist_set_operation_order_by_clickhouse, prepare_blocking, validate_clickhouse_query,
+    hoist_set_operation_order_by_clickhouse, prepare_blocking, trim_statement_delimiters,
+    validate_clickhouse_query,
 };
 
 const MAX_QUERY_RESULT_BYTES: usize = 10 * 1024 * 1024;
@@ -194,10 +196,7 @@ impl ClickHouseEngine {
             // The rewrite only re-renders the validated tree inside a wrapper and
             // fails unless its output parses back to that tree.
             let sql = hoist_set_operation_order_by_clickhouse(&sql)?;
-            Ok(Self::wrap_user_query_with_limit(
-                &sql,
-                limit.clamp(1, HARD_LIMIT_MAX),
-            ))
+            Self::wrap_user_query_with_limit(&sql, limit.clamp(1, HARD_LIMIT_MAX))
         })
         .await?;
         // The memory cap goes last so no caller setting can override it.
@@ -223,10 +222,13 @@ impl ClickHouseEngine {
         apply_event_signature_ctes_clickhouse(&sql, signatures)
     }
 
-    fn wrap_user_query_with_limit(sql: &str, limit: i64) -> String {
+    fn wrap_user_query_with_limit(sql: &str, limit: i64) -> Result<String> {
+        // The validator accepts `;` around a statement, which would end the
+        // subquery early.
+        let sql = trim_statement_delimiters(sql, &ClickHouseDialect {})?;
         // Always apply an outer LIMIT so the public API's row cap is enforced
         // even when the inner query omits LIMIT or requests a larger result set.
-        format!("SELECT * FROM ({sql}) AS tidx_query LIMIT {limit}")
+        Ok(format!("SELECT * FROM ({sql}) AS tidx_query LIMIT {limit}"))
     }
 
     async fn execute_prepared_query(
@@ -1259,11 +1261,30 @@ mod tests {
         let sql = ClickHouseEngine::wrap_user_query_with_limit(
             "SELECT num, hash FROM blocks ORDER BY num DESC LIMIT 5000",
             100,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             sql,
             "SELECT * FROM (SELECT num, hash FROM blocks ORDER BY num DESC LIMIT 5000) AS tidx_query LIMIT 100"
+        );
+    }
+
+    #[test]
+    fn test_wrap_user_query_with_limit_cuts_statement_delimiters() {
+        for sql in ["SELECT num FROM blocks;", " ; SELECT num FROM blocks ;; "] {
+            assert_eq!(
+                ClickHouseEngine::wrap_user_query_with_limit(sql, 100).unwrap(),
+                "SELECT * FROM (SELECT num FROM blocks) AS tidx_query LIMIT 100"
+            );
+        }
+
+        // ClickHouse strings escape with a backslash, so the `;` after `\'` is
+        // still inside the literal and must stay.
+        assert_eq!(
+            ClickHouseEngine::wrap_user_query_with_limit(r"SELECT 'a\';b' AS c FROM blocks;", 100)
+                .unwrap(),
+            r"SELECT * FROM (SELECT 'a\';b' AS c FROM blocks) AS tidx_query LIMIT 100"
         );
     }
 }

@@ -5,7 +5,6 @@ use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use serde::Serialize;
 use sqlparser::dialect::GenericDialect;
-use sqlparser::tokenizer::{Token, Tokenizer};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -257,8 +256,11 @@ impl PostgresQuery {
         // Validate query (after CTE wrapping so signature-derived table names are valid)
         validate_query(&sql)?;
 
+        // A trailing `;` would end up before the LIMIT appended below.
+        let sql = crate::query::trim_statement_delimiters(&sql, &GenericDialect {})?;
+
         // Add LIMIT if not present (AST-based detection to avoid string matching bypass)
-        let sql = append_limit_if_missing(&sql, options.limit);
+        let sql = append_limit_if_missing(sql, options.limit);
 
         // Convert '0x...' hex literals to '\x...' bytea literals for PostgreSQL
         // Only replace hex values (40+ chars), not short '0x' prefixes used in concat()
@@ -1003,8 +1005,10 @@ async fn execute_query_postgres_via_clickhouse_inner(
     let sql = prepare_blocking(sql, signatures, move |sql, signatures| {
         let sql = apply_event_signature_ctes_tiered(sql, signatures)?;
         validate_query(&sql)?;
+        // A trailing `;` would end up before the LIMIT appended below.
+        let sql = crate::query::trim_statement_delimiters(&sql, &GenericDialect {})?;
         // Check the text that runs after the LIMIT rewrite, too.
-        let sql = append_limit_if_missing(&sql, limit);
+        let sql = append_limit_if_missing(sql, limit);
         crate::query::reject_postgres_lexer_mismatches(&sql)?;
         Ok(sql)
     })
@@ -1438,38 +1442,7 @@ async fn run_pg_query(
 /// A trailing `;` would end the subquery early, and the validator accepts
 /// semicolons around the statement, so they are cut off first.
 fn bound_row_size(sql: &str) -> Result<String> {
-    let tokens = Tokenizer::new(&GenericDialect {}, sql)
-        .tokenize_with_location()
-        .map_err(|e| anyhow!("SQL parse error: {e}"))?;
-    let code: Vec<_> = tokens
-        .iter()
-        .filter(|token| !matches!(token.token, Token::Whitespace(_)))
-        .collect();
-    let (Some(first), Some(last)) = (
-        code.iter()
-            .position(|token| token.token != Token::SemiColon),
-        code.iter()
-            .rposition(|token| token.token != Token::SemiColon),
-    ) else {
-        return Err(anyhow!("Empty query"));
-    };
-    // Whitespace and comments around the statement stay: they cannot break the
-    // subquery, as the closing parenthesis follows a newline.
-    let locate = |location| {
-        crate::query::byte_index_for_location(sql, location)
-            .ok_or_else(|| anyhow!("Failed to locate the statement"))
-    };
-    let start = if first == 0 {
-        0
-    } else {
-        locate(code[first].span.start)?
-    };
-    let end = if last + 1 == code.len() {
-        sql.len()
-    } else {
-        locate(code[last].span.end)?
-    };
-    let sql = &sql[start..end];
+    let sql = crate::query::trim_statement_delimiters(sql, &GenericDialect {})?;
     let alias = BOUNDED_ROW_ALIAS;
     let marker = ROW_TOO_LARGE_MARKER;
 
@@ -2300,6 +2273,29 @@ LIMIT 50000"
     fn test_append_limit_preserves_existing_limit() {
         let sql = "SELECT * FROM blocks LIMIT 10";
         assert_eq!(append_limit_if_missing(sql, 100), sql);
+    }
+
+    #[test]
+    fn test_postgres_query_cuts_trailing_semicolons_before_the_limit() {
+        let options = QueryOptions {
+            limit: 100,
+            ..QueryOptions::default()
+        };
+        for sql in [
+            "SELECT num FROM blocks ORDER BY num DESC;",
+            "SELECT num FROM blocks ORDER BY num DESC ;; ",
+            " ; SELECT num FROM blocks ORDER BY num DESC;\n",
+        ] {
+            let sql = PostgresQuery::new(sql, &[], &options).unwrap().sql;
+            assert_eq!(sql, "SELECT num FROM blocks ORDER BY num DESC\nLIMIT 100");
+            validate_query(&sql).unwrap();
+        }
+
+        // A `;` inside a literal is data, not a delimiter.
+        let sql = PostgresQuery::new("SELECT ';' AS c FROM blocks;", &[], &options)
+            .unwrap()
+            .sql;
+        assert_eq!(sql, "SELECT ';' AS c FROM blocks\nLIMIT 100");
     }
 
     #[test]
