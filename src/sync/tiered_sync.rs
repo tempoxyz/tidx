@@ -267,6 +267,10 @@ impl TieredSync {
 
     async fn tick_hot_window(&self) -> Result<Duration> {
         let mut head = self.rpc.latest_block_number().await?;
+        let state = load_sync_state(self.sinks.pool(), self.chain_id)
+            .await?
+            .unwrap_or_default();
+        let realtime_tip = state.tip_num;
         if !self.sinks.has_clickhouse() {
             // Without the archive, PostgreSQL heights above realtime's tip are realtime's
             // to write: it checks parent hashes, a gap fill does not. Realtime also jumps
@@ -276,10 +280,6 @@ impl TieredSync {
             // reconcile interval. A stale tip block can also be older than the hot
             // window, which would move the boundary onto realtime's parent hash anchor.
             // Wait for realtime instead. Without a tip realtime has not started either.
-            let realtime_tip = load_sync_state(self.sinks.pool(), self.chain_id)
-                .await?
-                .map(|s| s.tip_num)
-                .unwrap_or(0);
             if realtime_tip < head.saturating_sub(TAIL_WINDOW) {
                 debug!(
                     chain_id = self.chain_id,
@@ -297,6 +297,23 @@ impl TieredSync {
 
         let boundary_ts = hot_window_start(Utc::now(), self.keep);
         let floor = self.hot_window_floor(head, boundary_ts).await?;
+        // A stale backend (for example behind a load balancer) can answer with a head older
+        // than realtime sync's tip. If the head predates the hot window, the search finds no
+        // hot block and returns `head + 1`. If it is below the current boundary (the window
+        // grew), the gap scan up to the head misses the pruned blocks between it and the
+        // boundary; PostgreSQL holds the blocks above the boundary. Either way the boundary would move below rows PostgreSQL does not
+        // hold and route tiered queries for them there. Retry shortly instead. A head only a
+        // few blocks behind is past the boundary and reconciles.
+        if head < realtime_tip && (floor > head || head < state.pruned_below) {
+            debug!(
+                chain_id = self.chain_id,
+                realtime_tip,
+                head,
+                pruned_below = state.pruned_below,
+                "RPC head is behind the hot window, skipping the PostgreSQL hot window reconcile"
+            );
+            return Ok(Duration::from_secs(2));
+        }
         let boundary = floor.saturating_sub(1);
 
         if has_gaps(self.sinks.pool(), floor, head).await? {
@@ -342,9 +359,6 @@ impl TieredSync {
             }
         }
 
-        let state = load_sync_state(self.sinks.pool(), self.chain_id)
-            .await?
-            .unwrap_or_default();
         if state.pruned_below == boundary {
             update_synced_num(self.sinks.pool(), self.chain_id, head).await?;
             return Ok(self.reconcile_interval);
