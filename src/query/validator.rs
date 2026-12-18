@@ -469,6 +469,13 @@ fn is_plain_clickhouse_number(n: &str) -> bool {
 /// engine-specific scalar functions, but table functions, system catalogs, and
 /// multi-statement/non-SELECT queries are never needed for public queries.
 pub fn validate_clickhouse_query(sql: &str) -> Result<()> {
+    validated_clickhouse(sql, &mut Vec::new()).map(|_| ())
+}
+
+pub(super) fn validated_clickhouse(
+    sql: &str,
+    ends: &mut Vec<sqlparser::tokenizer::Location>,
+) -> Result<Statement> {
     if sql.len() > MAX_QUERY_LENGTH {
         return Err(anyhow!(
             "Query too large ({} bytes, max {})",
@@ -488,14 +495,24 @@ pub fn validate_clickhouse_query(sql: &str) -> Result<()> {
     reject_backslash_identifier_tokens(&tokens)?;
     reject_clickhouse_lexer_mismatch_tokens(sql, &tokens)?;
 
-    match parse_single_statement_from_tokens(&dialect, tokens)? {
-        Statement::Query(query) => {
-            let cte_names = HashSet::new();
-            validate_clickhouse_query_ast(&query, &cte_names, 0)?;
-            validate_clickhouse_query_nodes(&query)
+    // Capture candidate edits before the parser consumes the token stream.
+    let mut significant = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .peekable();
+    while let Some(t) = significant.next() {
+        if matches!(&t.token, Token::Word(w) if w.keyword == sqlparser::keywords::Keyword::DESC)
+            && !significant.peek().is_some_and(|next| matches!(&next.token, Token::Word(w) if w.keyword == sqlparser::keywords::Keyword::NULLS)) {
+            ends.push(t.span.end);
         }
-        _ => Err(anyhow!("Only SELECT queries are allowed")),
     }
+    let statement = parse_single_statement_from_tokens(&dialect, tokens)?;
+    let Statement::Query(query) = &statement else {
+        return Err(anyhow!("Only SELECT queries are allowed"));
+    };
+    validate_clickhouse_query_ast(query, &HashSet::new(), 0)?;
+    validate_clickhouse_query_nodes(query)?;
+    Ok(statement)
 }
 
 /// Rejects quoted identifiers that contain a backslash.

@@ -17,7 +17,7 @@ use tracing::{debug, error, info, warn};
 use crate::config::ClickHouseConfig;
 use crate::query::{
     HARD_LIMIT_MAX, apply_event_signature_ctes_clickhouse, convert_timestamp_literals_clickhouse,
-    hoist_set_operation_order_by_clickhouse, prepare_blocking, validate_clickhouse_query,
+    prepare_blocking, prepare_clickhouse_order,
 };
 
 const MAX_QUERY_RESULT_BYTES: usize = 10 * 1024 * 1024;
@@ -190,10 +190,7 @@ impl ClickHouseEngine {
     ) -> Result<QueryResult> {
         let sql = prepare_blocking(sql, signatures, move |sql, signatures| {
             let sql = Self::prepare_query(sql, signatures)?;
-            validate_clickhouse_query(&sql)?;
-            // The rewrite only re-renders the validated tree inside a wrapper and
-            // fails unless its output parses back to that tree.
-            let sql = hoist_set_operation_order_by_clickhouse(&sql)?;
+            let sql = prepare_clickhouse_order(&sql)?;
             Ok(Self::wrap_user_query_with_limit(
                 &sql,
                 limit.clamp(1, HARD_LIMIT_MAX),
@@ -375,7 +372,7 @@ impl ClickHouseEngine {
         // union_default_mode: bare UNION behaves as UNION DISTINCT
         // (PostgreSQL semantics); ClickHouse otherwise rejects it.
         let mut url = format!(
-            "{}/?database={}&default_format=JSONCompact&max_result_bytes={}&result_overflow_mode=throw&union_default_mode=DISTINCT",
+            "{}/?database={}&default_format=JSONCompact&max_result_bytes={}&result_overflow_mode=throw&union_default_mode=DISTINCT&intersect_default_mode=DISTINCT&except_default_mode=DISTINCT",
             inst.url.trim_end_matches('/'),
             self.database,
             MAX_QUERY_RESULT_BYTES
@@ -1053,7 +1050,10 @@ mod tests {
         assert!(sql.starts_with("WITH Transfer AS ("));
         assert!(sql.contains("), recent AS ("));
         assert_eq!(sql.matches("WITH ").count(), 1);
-        assert!(validate_clickhouse_query(&sql).is_ok(), "got: {sql}");
+        assert!(
+            crate::query::validate_clickhouse_query(&sql).is_ok(),
+            "got: {sql}"
+        );
     }
 
     #[test]
@@ -1082,7 +1082,7 @@ mod tests {
 
         assert_eq!(
             url,
-            "http://clickhouse-1:8123/?database=tidx_4217&default_format=JSONCompact&max_result_bytes=10485760&result_overflow_mode=throw&union_default_mode=DISTINCT"
+            "http://clickhouse-1:8123/?database=tidx_4217&default_format=JSONCompact&max_result_bytes=10485760&result_overflow_mode=throw&union_default_mode=DISTINCT&intersect_default_mode=DISTINCT&except_default_mode=DISTINCT"
         );
         assert!(!url.contains("max_execution_time"));
     }
@@ -1102,7 +1102,7 @@ mod tests {
 
         assert_eq!(
             url,
-            "http://clickhouse-1:8123/?database=tidx_4217&default_format=JSONCompact&max_result_bytes=10485760&result_overflow_mode=throw&union_default_mode=DISTINCT&max_execution_time=2"
+            "http://clickhouse-1:8123/?database=tidx_4217&default_format=JSONCompact&max_result_bytes=10485760&result_overflow_mode=throw&union_default_mode=DISTINCT&intersect_default_mode=DISTINCT&except_default_mode=DISTINCT&max_execution_time=2"
         );
     }
 
@@ -1145,7 +1145,7 @@ mod tests {
             .unwrap();
         engine.query(sql, &[]).await.unwrap();
 
-        let base = "/?database=tidx_4217&default_format=JSONCompact&max_result_bytes=10485760&result_overflow_mode=throw&union_default_mode=DISTINCT";
+        let base = "/?database=tidx_4217&default_format=JSONCompact&max_result_bytes=10485760&result_overflow_mode=throw&union_default_mode=DISTINCT&intersect_default_mode=DISTINCT&except_default_mode=DISTINCT";
         let cap = format!("max_memory_usage={MAX_USER_QUERY_MEMORY_BYTES}");
         assert_eq!(
             server.await.unwrap(),

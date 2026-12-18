@@ -430,6 +430,10 @@ tidx upgrade
 
 tidx exposes an HTTP API for querying the indexer.
 
+Top-level ORDER BY defaults to NULLS FIRST for descending keys and NULLS LAST for
+ascending keys. Use explicit NULLS FIRST/LAST to override. Bare INTERSECT and
+EXCEPT use DISTINCT; specify ALL to retain duplicates.
+
 The PostgreSQL, ClickHouse and tiered query routes return block timestamps as
 RFC 3339 strings in UTC with a `+00:00` offset. Whole seconds have no fractional
 part. Otherwise the formatter uses 3, 6 or 9 digits, whichever shortest group
