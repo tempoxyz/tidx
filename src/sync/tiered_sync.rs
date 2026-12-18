@@ -299,12 +299,12 @@ impl TieredSync {
         let floor = self.hot_window_floor(head, boundary_ts).await?;
         // A stale backend (for example behind a load balancer) can answer with a head older
         // than realtime sync's tip. If the head predates the hot window, the search finds no
-        // hot block and returns `head + 1`. If it is at or below the current boundary (the
-        // window grew), the gap scan up to the head misses the pruned blocks between it and
-        // the boundary. Either way the boundary would move below rows PostgreSQL does not
+        // hot block and returns `head + 1`. If it is below the current boundary (the window
+        // grew), the gap scan up to the head misses the pruned blocks between it and the
+        // boundary; PostgreSQL holds the blocks above the boundary. Either way the boundary would move below rows PostgreSQL does not
         // hold and route tiered queries for them there. Retry shortly instead. A head only a
         // few blocks behind is past the boundary and reconciles.
-        if head < realtime_tip && (floor > head || head <= state.pruned_below) {
+        if head < realtime_tip && (floor > head || head < state.pruned_below) {
             debug!(
                 chain_id = self.chain_id,
                 realtime_tip,

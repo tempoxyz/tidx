@@ -576,4 +576,24 @@ async fn test_grown_hot_window_waits_for_rpc_head_past_boundary() {
             .await
             .unwrap()
     );
+
+    // A head at the boundary already reaches every block PostgreSQL lacks.
+    head.store(floor - 1, Ordering::SeqCst);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+    let handle = tokio::spawn(new_tiered("10d").run(shutdown_rx));
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let state = load_sync_state(&db.pool, CHAIN_ID).await.unwrap().unwrap();
+            if state.pruned_below == grown_floor - 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("grown hot window was not reconciled with the RPC head at the boundary");
+    let _ = shutdown_tx.send(());
+    let _ = handle.await;
+
+    assert!(!has_gaps(&db.pool, grown_floor, HEAD).await.unwrap());
 }
