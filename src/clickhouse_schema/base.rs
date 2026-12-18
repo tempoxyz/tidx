@@ -154,6 +154,8 @@ const DROP_BALANCE_DIRTY_KEYS_20260715: &str =
     include_str!("../../db/clickhouse/migrations/20260715_drop_balance_dirty_keys.sql");
 const FORGET_BALANCE_STATE_BOOTSTRAP_20260715: &str =
     include_str!("../../db/clickhouse/migrations/20260715_forget_balance_state_bootstrap.sql");
+const SEED_DEX_ORDER_EVENTS_20261217: &str =
+    include_str!("../../db/clickhouse/migrations/20261217_seed_dex_order_events.sql");
 
 /// Idempotent cleanup for objects removed from the managed catalog.
 pub(super) const RETIRED_OBJECT_DROPS: &[&str] = &[
@@ -677,6 +679,20 @@ pub const POST_DERIVED_MIGRATIONS: &[ClickHouseObject] = &[
             MATERIALIZE_TOKEN_TRANSFERS_RECIPIENT_PROJECTION_20260806,
         ),
         depends_on: &["token_transfers_20260806_recipient_projection"],
+        public_query: false,
+        block_column: None,
+        backfill: None,
+    },
+    // `dex_ohlc_1m` reads order state from `dex_order_events`, and it is
+    // recreated in the same startup that first creates that table. The derived
+    // repair would fill the table only after the base backfill, and never with
+    // `repair_derived_on_startup = false`, so candles for every existing order
+    // would be missing until then. The order logs are a `logs` primary-key
+    // range, so decode them once before sync starts.
+    ClickHouseObject {
+        name: "dex_order_events_20261217_seed",
+        kind: ClickHouseObjectKind::Migration(SEED_DEX_ORDER_EVENTS_20261217),
+        depends_on: &["dex_order_events"],
         public_query: false,
         block_column: None,
         backfill: None,

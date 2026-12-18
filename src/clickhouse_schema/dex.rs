@@ -6,6 +6,9 @@ const DEX_ORDERS_SCHEMA: &str = include_str!("../../db/clickhouse/dex_orders.sql
 const DEX_ORDERS_SELECT: &str = include_str!("../../db/clickhouse/dex_orders_select.sql");
 const DEX_FILLS_SCHEMA: &str = include_str!("../../db/clickhouse/dex_fills.sql");
 const DEX_FILLS_SELECT: &str = include_str!("../../db/clickhouse/dex_fills_select.sql");
+const DEX_ORDER_EVENTS_SCHEMA: &str = include_str!("../../db/clickhouse/dex_order_events.sql");
+const DEX_ORDER_EVENTS_SELECT: &str =
+    include_str!("../../db/clickhouse/dex_order_events_select.sql");
 const DEX_OHLC_1M: &str = include_str!("../../db/clickhouse/dex_ohlc_1m.sql");
 const DEX_PAIR_LIQUIDITY: &str = include_str!("../../db/clickhouse/dex_pair_liquidity.sql");
 
@@ -16,8 +19,12 @@ const DEX_PAIR_LIQUIDITY: &str = include_str!("../../db/clickhouse/dex_pair_liqu
 /// of `logs` rows on every request and forces the exchange endpoints into a
 /// correlated `OrderFilled … IN (SELECT … FROM OrderPlaced …)` subquery. These
 /// pre-decoded `ReplacingMergeTree` tables make those reads a sort-key seek plus
-/// a plain `dex_fills ⋈ dex_orders` join, mirroring how `token_transfers`
-/// pre-decodes `Transfer`.
+/// a plain join, mirroring how `token_transfers` pre-decodes `Transfer`.
+///
+/// A flip order changes side and tick in place on every full fill
+/// (`OrderFlipped`), so `dex_orders` only holds an order's placement state.
+/// `dex_order_events` adds the flips to the placements: a fill executes at the
+/// state in its order's latest event before the fill.
 pub const OBJECTS: &[ClickHouseObject] = &[
     ClickHouseObject {
         name: "dex_pairs",
@@ -61,6 +68,30 @@ pub const OBJECTS: &[ClickHouseObject] = &[
         block_column: None,
         backfill: None,
     },
+    // Before `dex_fills`, so reorg cleanup (derived tables in reverse) deletes fills
+    // first: a `dex_ohlc_1m` refresh between the two deletes then never prices a
+    // surviving fill against an order state older than its deleted flip.
+    ClickHouseObject {
+        name: "dex_order_events",
+        kind: ClickHouseObjectKind::Table(DEX_ORDER_EVENTS_SCHEMA),
+        depends_on: &["logs"],
+        public_query: true,
+        block_column: Some("block_num"),
+        backfill: Some(BackfillPolicy::Ranged {
+            select_sql: DEX_ORDER_EVENTS_SELECT,
+        }),
+    },
+    ClickHouseObject {
+        name: "dex_order_events_mv",
+        kind: ClickHouseObjectKind::MaterializedView {
+            target_table: "dex_order_events",
+            select_sql: DEX_ORDER_EVENTS_SELECT,
+        },
+        depends_on: &["logs", "dex_order_events"],
+        public_query: false,
+        block_column: None,
+        backfill: None,
+    },
     ClickHouseObject {
         name: "dex_fills",
         kind: ClickHouseObjectKind::Table(DEX_FILLS_SCHEMA),
@@ -93,7 +124,7 @@ pub const OBJECTS: &[ClickHouseObject] = &[
     ClickHouseObject {
         name: "dex_ohlc_1m",
         kind: ClickHouseObjectKind::RefreshableMaterializedView(DEX_OHLC_1M),
-        depends_on: &["dex_fills", "dex_orders"],
+        depends_on: &["dex_fills", "dex_order_events"],
         public_query: true,
         // Self-storing refreshable MV keyed by (token, bucket): fully replaced
         // each refresh, so it's reorg-correct by construction and reorg cleanup
@@ -113,7 +144,7 @@ mod tests {
 
     #[test]
     fn decoded_tables_are_block_scoped_and_public() {
-        for name in ["dex_pairs", "dex_orders", "dex_fills"] {
+        for name in ["dex_pairs", "dex_orders", "dex_fills", "dex_order_events"] {
             let table = object(name);
             assert!(table.is_table(), "{name} should be a table");
             assert!(table.public_query, "{name} should be public");
@@ -161,6 +192,29 @@ mod tests {
     }
 
     #[test]
+    fn order_events_decode_placed_and_flipped_from_logs() {
+        let ddl = object("dex_order_events_mv").ddl();
+        assert!(ddl.starts_with("CREATE MATERIALIZED VIEW IF NOT EXISTS dex_order_events_mv"));
+        assert!(ddl.contains("TO dex_order_events AS\n"));
+        assert!(ddl.contains("FROM logs"));
+        assert!(ddl.contains("address = '0xdec0000000000000000000000000000000000000'"));
+        // OrderPlaced and OrderFlipped selectors (keccak256 of each canonical
+        // signature). Dropping the flip selector would silently price fills
+        // after a flip with the order's placement state again.
+        for selector in [
+            "0xc200d837816d02c5ee9bf081cba1a32ab1482de7a738b41c0b357186b0b998cd",
+            "0x37a42d10bbce3e94e109a6a44e4479f0ee45dd6ecc6ca902168ea58e01ba32fe",
+        ] {
+            assert!(ddl.contains(selector), "should decode {selector}");
+        }
+        // Both events carry amount, isBid, and tick in data words 0-2.
+        assert!(ddl.contains("reinterpretAsUInt8(unhex(substring(data, 129, 2))) AS isBid"));
+        assert!(
+            ddl.contains("reinterpretAsInt16(reverse(unhex(substring(data, 191, 4)))) AS tick")
+        );
+    }
+
+    #[test]
     fn ohlc_is_a_reorg_safe_refreshable_view() {
         let ohlc = object("dex_ohlc_1m");
         assert!(ohlc.is_refreshable_materialized_view());
@@ -173,10 +227,15 @@ mod tests {
         assert!(ddl.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS dex_ohlc_1m"));
         assert!(ddl.contains("REFRESH EVERY"));
         assert!(ddl.contains("toStartOfInterval(block_timestamp, INTERVAL 1 MINUTE)"));
-        // OHLC built from the decoded join, with open/close anchored on the
-        // first/last fill in the bucket by (block_num, log_idx).
-        assert!(ddl.contains("FROM dex_fills"));
-        assert!(ddl.contains("dex_orders"));
+        // OHLC built from each fill and its order's state at the fill, with
+        // open/close anchored on the first/last fill in the bucket by
+        // (block_num, log_idx).
+        assert!(ddl.contains("FROM dex_fills FINAL"));
+        assert!(ddl.contains("FROM dex_order_events FINAL"));
+        assert!(!ddl.contains("FINAL AS"));
+        assert!(ddl.contains("ASOF INNER JOIN"));
+        assert!(ddl.contains("e ON f.orderId = e.orderId AND f.pos > e.pos"));
+        assert!(ddl.contains("toUInt128(block_num) * 4294967296 + toUInt128(log_idx) AS pos"));
         assert!(ddl.contains("argMin(rate, (block_num, log_idx)) AS open"));
         assert!(ddl.contains("argMax(rate, (block_num, log_idx)) AS close"));
         // Price math mirrors the API's priceScale = 100000 rate/quote formulas.
@@ -190,10 +249,19 @@ mod tests {
     #[test]
     fn ohlc_join_builds_only_on_orders_filled_in_the_window() {
         let ddl = object("dex_ohlc_1m").ddl();
-        // Joining the whole `dex_orders` table would load every order ever
-        // placed into memory on each refresh.
-        assert!(!ddl.contains("INNER JOIN dex_orders"));
-        assert!(ddl.contains("FROM dex_orders\n        WHERE orderId IN"));
+        // Joining the whole `dex_order_events` table would load every order
+        // ever placed or flipped into memory on each refresh.
+        assert!(!ddl.contains("JOIN dex_order_events"));
+        assert_eq!(
+            ddl.matches("FROM dex_order_events FINAL\n        WHERE orderId IN")
+                .count(),
+            2
+        );
+        // Events before the window collapse to each order's latest state.
+        assert!(ddl.contains("AND block_timestamp >= now() - INTERVAL 31 DAY\n        UNION ALL"));
+        assert!(
+            ddl.contains("AND block_timestamp < now() - INTERVAL 31 DAY\n        GROUP BY orderId")
+        );
         assert!(ddl.contains("max_memory_usage = 8589934592"));
     }
 

@@ -127,7 +127,7 @@ mod tests {
     fn dex_decoded_tables_are_registered_for_public_query() {
         // Pre-decoded stablecoin-DEX event tables so the exchange endpoints read
         // sort-key seeks + a plain join instead of re-decoding `logs` per request.
-        for table in ["dex_pairs", "dex_orders", "dex_fills"] {
+        for table in ["dex_pairs", "dex_orders", "dex_fills", "dex_order_events"] {
             assert!(is_public_query_table(table), "{table} should be public");
             assert_eq!(block_column(table), Some("block_num"));
         }
@@ -148,6 +148,7 @@ mod tests {
             "dex_pairs_mv",
             "dex_orders_mv",
             "dex_fills_mv",
+            "dex_order_events_mv",
         ] {
             assert!(!is_public_query_table(mv), "{mv} should not be public");
             assert!(is_known_table(mv), "{mv} should be known to the sink");
@@ -175,6 +176,10 @@ mod tests {
 
         // token_transfers prunes before its source `logs`.
         assert!(token_transfers < logs);
+
+        // `dex_ohlc_1m` prices each fill at its order's latest earlier event, so
+        // fills prune before the order state they are priced against.
+        assert!(position("dex_fills") < position("dex_order_events"));
     }
 
     #[test]
@@ -519,6 +524,7 @@ mod tests {
                 "token_holder_counts_20260618_wait_after_guard_delete",
                 "token_holder_counts",
             ),
+            ("dex_order_events_20261217_seed", "dex_order_events"),
         ] {
             assert!(
                 position(migration_name) > position(target),
