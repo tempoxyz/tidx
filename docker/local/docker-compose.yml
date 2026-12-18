@@ -12,8 +12,10 @@ services:
       POSTGRES_PASSWORD: tidx
       POSTGRES_DB: tidx
       POSTGRES_HOST_AUTH_METHOD: md5
+    # Loopback only: the default password is public and the account is a
+    # superuser. tidx connects over the compose network.
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     command:
@@ -110,9 +112,10 @@ services:
 
   clickhouse:
     image: ${CLICKHOUSE_IMAGE:-clickhouse/clickhouse-server:latest}
+    # Loopback only: the default user has no password.
     ports:
-      - "8123:8123"   # HTTP interface
-      - "9000:9000"   # Native interface
+      - "127.0.0.1:8123:8123"   # HTTP interface
+      - "127.0.0.1:9000:9000"   # Native interface
     volumes:
       - clickhouse_data:/var/lib/clickhouse
     environment:
