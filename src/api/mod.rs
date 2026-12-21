@@ -183,17 +183,49 @@ pub fn parse_cidrs(cidrs: &[String]) -> AnyhowResult<Vec<(IpAddr, u8)>> {
             let prefix: u8 = prefix
                 .parse()
                 .map_err(|e| anyhow!("Invalid CIDR '{cidr}': invalid prefix: {e}"))?;
-            match ip {
+            let (ip, prefix) = match ip {
                 IpAddr::V4(_) if prefix > 32 => {
-                    Err(anyhow!("Invalid CIDR '{cidr}': IPv4 prefix exceeds 32"))
+                    return Err(anyhow!("Invalid CIDR '{cidr}': IPv4 prefix exceeds 32"));
                 }
                 IpAddr::V6(_) if prefix > 128 => {
-                    Err(anyhow!("Invalid CIDR '{cidr}': IPv6 prefix exceeds 128"))
+                    return Err(anyhow!("Invalid CIDR '{cidr}': IPv6 prefix exceeds 128"));
                 }
-                _ => Ok((ip, prefix)),
+                // An IPv4-mapped network (`::ffff:a.b.c.d/n`) is stored as the
+                // IPv4 network it names. Its prefix counts the 96 mapping bits,
+                // so one below 96 would cover far more than IPv4.
+                IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                    Some(_) if prefix < 96 => {
+                        return Err(anyhow!(
+                            "Invalid CIDR '{cidr}': IPv4-mapped prefix must be at least 96 (write the IPv4 network instead)"
+                        ));
+                    }
+                    Some(v4) => (IpAddr::V4(v4), prefix - 96),
+                    None => (ip, prefix),
+                },
+                IpAddr::V4(_) => (ip, prefix),
+            };
+            if host_bits_set(&ip, prefix) {
+                return Err(anyhow!(
+                    "Invalid CIDR '{cidr}': address has bits set beyond the prefix"
+                ));
             }
+            Ok((ip, prefix))
         })
         .collect()
+}
+
+/// Whether `ip` has any bit set past the first `prefix_len` bits.
+fn host_bits_set(ip: &IpAddr, prefix_len: u8) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let host = u32::MAX.checked_shr(u32::from(prefix_len)).unwrap_or(0);
+            u32::from(*ip) & host != 0
+        }
+        IpAddr::V6(ip) => {
+            let host = u128::MAX.checked_shr(u32::from(prefix_len)).unwrap_or(0);
+            u128::from(*ip) & host != 0
+        }
+    }
 }
 
 /// Check if an IP is within a CIDR range
@@ -1144,6 +1176,39 @@ mod tests {
         assert!(parse_cidrs(&cidrs).is_err());
         assert!(parse_cidrs(&["100.64.0.0/33".to_string()]).is_err());
         assert!(parse_cidrs(&["fd7a:115c:a1e0::/129".to_string()]).is_err());
+        // Host bits beyond the prefix
+        assert!(parse_cidrs(&["100.64.0.1/10".to_string()]).is_err());
+        assert!(parse_cidrs(&["fd7a:115c:a1e0::1/48".to_string()]).is_err());
+        // An IPv4-mapped network with a prefix that reaches past the mapping
+        assert!(parse_cidrs(&["::ffff:100.64.0.0/10".to_string()]).is_err());
+        assert!(parse_cidrs(&["::ffff:0.0.0.0/95".to_string()]).is_err());
+    }
+
+    #[test]
+    fn test_parse_cidrs_maps_ipv4_mapped_networks_to_ipv4() {
+        let cidrs = vec![
+            "::ffff:100.64.0.0/106".to_string(),
+            "::ffff:127.0.0.1/128".to_string(),
+            "::ffff:0.0.0.0/96".to_string(),
+        ];
+        let parsed = parse_cidrs(&cidrs).unwrap();
+        assert_eq!(parsed[0], ("100.64.0.0".parse().unwrap(), 10));
+        assert_eq!(parsed[1], ("127.0.0.1".parse().unwrap(), 32));
+        assert_eq!(parsed[2], ("0.0.0.0".parse().unwrap(), 0));
+    }
+
+    #[test]
+    fn test_ipv4_mapped_network_trusts_only_its_ipv4_range() {
+        let networks = TrustedNetworks {
+            admins: parse_cidrs(&["::ffff:100.64.0.0/106".to_string()]).unwrap(),
+            proxies: Vec::new(),
+        };
+        for ip in ["100.64.0.1", "::ffff:100.100.1.1"] {
+            assert!(networks.is_admin(&ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["127.0.0.1", "::ffff:127.0.0.1", "10.0.0.1", "::1", "::"] {
+            assert!(!networks.is_admin(&ip.parse().unwrap()), "{ip}");
+        }
     }
 
     #[test]

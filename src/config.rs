@@ -34,7 +34,8 @@ pub struct HttpConfig {
     #[serde(default = "default_bind")]
     pub bind: String,
 
-    /// Trusted CIDRs for admin operations (e.g., `100.64.0.0/10` for Tailscale)
+    /// Trusted CIDRs for admin operations (e.g., `100.64.0.0/10` for Tailscale).
+    /// Default: loopback (`127.0.0.1/32`, `::1/128`); `[]` trusts nobody.
     #[serde(default = "default_trusted_cidrs")]
     pub trusted_cidrs: Vec<String>,
 
