@@ -886,14 +886,14 @@ mod tests {
         assert!(allowed(&state, "::ffff:127.0.0.1", &admin_headers(&[])));
         assert!(allowed(&state, "127.0.0.1", &admin_headers(&[])));
 
-        let state = test_state(&["fd00::/8"], &["::ffff:0.0.0.0/80"]);
+        let state = test_state(&["fd00::/8"], &["::/80"]);
         let headers = admin_headers(&[("x-forwarded-for", "fd00::5")]);
         assert!(allowed(&state, "::ffff:10.0.0.2", &headers));
         assert!(allowed(&state, "10.0.0.2", &headers));
 
         // A proxy hop written in IPv4 form is skipped too, or a listed proxy's
         // loopback address would pass as the admin client.
-        let state = test_state(&["127.0.0.1/32"], &["::ffff:0.0.0.0/80"]);
+        let state = test_state(&["127.0.0.1/32"], &["::/80"]);
         let headers = admin_headers(&[("x-forwarded-for", "203.0.113.10, 127.0.0.1")]);
         assert!(!allowed(&state, "::ffff:10.0.0.2", &headers));
     }
