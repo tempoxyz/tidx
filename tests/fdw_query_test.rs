@@ -172,6 +172,32 @@ async fn test_fdw_fixed_bytes_returns_declared_width() {
     assert_eq!(capped.rows, [vec![serde_json::json!(1)]]);
 }
 
+#[tokio::test]
+#[serial(db)]
+async fn test_fdw_rejects_backslash_literals_and_json_operators() {
+    let Some((db, _ch)) = setup().await else {
+        return;
+    };
+
+    let mut results = Vec::new();
+    for sql in [
+        r"SELECT block_num FROM logs WHERE address = 'a\b'",
+        "SELECT data::jsonb -> 'a' FROM logs",
+        "SELECT data::jsonb ->> 'a' FROM logs",
+    ] {
+        let result =
+            execute_query_postgres_via_clickhouse(&db.pool, sql, &[], &QueryOptions::default())
+                .await;
+        results.push((sql, result));
+    }
+    teardown(&db).await;
+
+    for (sql, result) in results {
+        let err = result.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains("that read ClickHouse"), "{sql}: {err}");
+    }
+}
+
 const API_ROLE: &str = "tidx_test_fdw_api";
 
 async fn create_api_role(db: &TestDb) {
