@@ -828,6 +828,10 @@ const CLICKHOUSE_DANGEROUS_FUNCTIONS: &[&str] = &[
     "executable",
     // Runs its argument as a query, which this validator never sees.
     "eval",
+    // Take an aggregate function name as a string argument.
+    "arrayreduce",
+    "arrayreduceinranges",
+    "initializeaggregation",
     // Scalar functions with network or file access.
     "hascolumnintable",
     "catboostevaluate",
@@ -853,6 +857,14 @@ const CLICKHOUSE_DANGEROUS_FUNCTIONS: &[&str] = &[
     "notnullin",
     "globalnullin",
     "globalnotnullin",
+    "inignoreset",
+    "notinignoreset",
+    "nullinignoreset",
+    "notnullinignoreset",
+    "globalinignoreset",
+    "globalnotinignoreset",
+    "globalnullinignoreset",
+    "globalnotnullinignoreset",
     // Server, session and deployment introspection.
     "hostname",
     "fqdn",
@@ -4370,6 +4382,54 @@ mod tests {
             let error = validate_clickhouse_query(&sql).expect_err(&sql);
             let denied = format!("Function '{name}' is not allowed");
             assert_eq!(error.to_string(), denied, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_clickhouse_rejects_ignore_set_functions() {
+        for name in [
+            "inIgnoreSet",
+            "notInIgnoreSet",
+            "nullInIgnoreSet",
+            "notNullInIgnoreSet",
+            "globalInIgnoreSet",
+            "globalNotInIgnoreSet",
+            "globalNullInIgnoreSet",
+            "globalNotNullInIgnoreSet",
+        ] {
+            for sql in [
+                format!("SELECT {name}(num, blocks) FROM blocks"),
+                format!("SELECT num FROM blocks WHERE \"{name}\"(num, blocks) = 0"),
+            ] {
+                let err = validate_clickhouse_query(&sql).unwrap_err().to_string();
+                assert!(err.contains("is not allowed"), "{sql}: {err}");
+            }
+        }
+        assert!(validate_clickhouse_query("SELECT num FROM blocks WHERE num IN (1, 2)").is_ok());
+    }
+
+    #[test]
+    fn test_clickhouse_rejects_aggregate_names_in_strings() {
+        for sql in [
+            "SELECT arrayReduce('sum', [1, 2])",
+            "SELECT ARRAYREDUCE('sum', [1, 2])",
+            "SELECT \"arrayReduce\"('sum', [1, 2])",
+            "SELECT arrayReduce(concat('su', 'm'), [1, 2])",
+            "SELECT arrayReduce('quantile(0.5)', [1, 2])",
+            "SELECT arrayReduceInRanges('sum', [(1, 2)], [1, 2])",
+            "SELECT initializeAggregation('sum', num) FROM blocks",
+            "SELECT num FROM blocks WHERE arrayReduce('sum', [num]) > 1",
+            "SELECT arrayMap(x -> arrayReduce('sum', [x]), [1, 2])",
+            "WITH t AS (SELECT initializeAggregation('sum', num) AS s FROM blocks) SELECT s FROM t",
+        ] {
+            let err = validate_clickhouse_query(sql).unwrap_err().to_string();
+            assert!(err.contains("is not allowed"), "{sql}: {err}");
+        }
+        for sql in [
+            "SELECT sum(num), quantile(0.5)(num) FROM blocks",
+            "SELECT arraySum([1, 2]), arrayMax([1, 2])",
+        ] {
+            assert!(validate_clickhouse_query(sql).is_ok(), "{sql}");
         }
     }
 
