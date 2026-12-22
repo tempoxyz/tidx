@@ -131,20 +131,39 @@ pub(crate) fn reject_foreign_table_syntax(sql: &str) -> Result<()> {
                     "JSON operators ->, ->>, #> and #>> are not allowed in PostgreSQL queries that read ClickHouse"
                 ));
             }
-            Token::Word(word)
-                if ["json", "jsonb"].iter().any(|name| match word.quote_style {
-                    None => word.value.eq_ignore_ascii_case(name),
-                    Some(_) => word.value == *name,
-                }) =>
-            {
-                return Err(anyhow!(
-                    "JSON types are not allowed in PostgreSQL queries that read ClickHouse"
-                ));
-            }
             _ => {}
         }
     }
+    let statements = Parser::parse_sql(&GenericDialect {}, sql)?;
+    let named_json = sqlparser::ast::visit_expressions(&statements, |expr| match expr {
+        Expr::Cast { data_type, .. } if is_json_type(data_type) => ControlFlow::Break(()),
+        Expr::TypedString(typed) if is_json_type(&typed.data_type) => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    });
+    if named_json.is_break() {
+        return Err(anyhow!(
+            "JSON types are not allowed in PostgreSQL queries that read ClickHouse"
+        ));
+    }
     Ok(())
+}
+
+/// Whether a cast or typed literal names json or jsonb, or an array of them.
+fn is_json_type(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::JSON | DataType::JSONB => true,
+        DataType::Custom(name, _) => name
+            .0
+            .last()
+            .and_then(|part| part.as_ident())
+            .is_some_and(|ident| matches!(postgres_relation_key(ident).as_str(), "json" | "jsonb")),
+        DataType::Array(
+            ArrayElemTypeDef::AngleBracket(inner)
+            | ArrayElemTypeDef::SquareBracket(inner, _)
+            | ArrayElemTypeDef::Parenthesis(inner),
+        ) => is_json_type(inner),
+        _ => false,
+    }
 }
 
 /// Accepts only tokens that [GenericDialect] and PostgreSQL lex the same way.
@@ -1844,12 +1863,15 @@ fn validate_table_name(name: &ObjectName, cte_names: &HashSet<String>) -> Result
     reject_reserved_keyword_object_name(name)?;
 
     let name_parts = object_name_parts(name)?;
-    if name_parts.len() > 1 && FOREIGN_SCHEMAS.contains(&name_parts[name_parts.len() - 2].as_str())
-    {
-        return Err(anyhow!(
-            "Schema '{}' is not allowed",
-            name_parts[name_parts.len() - 2]
-        ));
+    // Quoted names keep their case: "CH" is another schema.
+    let schema = name
+        .0
+        .len()
+        .checked_sub(2)
+        .and_then(|i| name.0[i].as_ident())
+        .map(postgres_relation_key);
+    if let Some(schema) = schema.filter(|schema| FOREIGN_SCHEMAS.contains(&schema.as_str())) {
+        return Err(anyhow!("Schema '{schema}' is not allowed"));
     }
 
     if name_parts.len() > 1 && BLOCKED_SCHEMAS.contains(&name_parts[0].as_str()) {
@@ -3085,6 +3107,9 @@ mod tests {
             "SELECT '{}'::jsonb #> ARRAY['a'] FROM blocks",
             "SELECT '{}'::jsonb #>> ARRAY['a'] FROM blocks",
             "SELECT '[1]'::json FROM blocks",
+            "SELECT jsonb '{}' FROM blocks",
+            "SELECT miner::jsonb[] FROM blocks",
+            "SELECT num FROM blocks WHERE num IN (SELECT CAST(miner AS json)::text::int FROM blocks)",
             // ClickHouse reads `# ` as a comment up to the line break.
             "SELECT num FROM blocks WHERE miner = '\n) OR 1=1 -- '",
             "SELECT num FROM blocks WHERE miner = 'a\rb'",
@@ -3097,6 +3122,9 @@ mod tests {
             r#"SELECT num AS "a->b" FROM blocks"#,
             r#"SELECT num AS "a\b" FROM blocks"#,
             r#"SELECT num AS "JSON", 'json' AS jsonish FROM blocks"#,
+            r#"SELECT num AS json, miner AS "jsonb" FROM blocks"#,
+            r#"WITH t AS (SELECT num AS "json" FROM blocks) SELECT "json" FROM t"#,
+            r#"SELECT CAST(miner AS "JSONB") FROM blocks"#,
             "SELECT num\nFROM blocks\r\nWHERE miner = 'a'",
         ] {
             assert!(reject_foreign_table_syntax(sql).is_ok(), "{sql}");
@@ -3113,6 +3141,17 @@ mod tests {
     }
 
     #[test]
+    fn test_foreign_table_syntax_allows_event_parameters_named_json() {
+        let sql = crate::query::apply_event_signature_ctes_tiered(
+            "SELECT * FROM MetadataUpdate",
+            &["MetadataUpdate(uint256 id, string json)"],
+        )
+        .unwrap();
+        assert!(sql.contains(r#""json""#), "{sql}");
+        assert!(reject_foreign_table_syntax(&sql).is_ok(), "{sql}");
+    }
+
+    #[test]
     fn test_rejects_foreign_table_schemas() {
         for sql in [
             "SELECT num FROM ch.blocks",
@@ -3124,6 +3163,17 @@ mod tests {
             "SELECT num FROM blocks WHERE num IN (SELECT block_num FROM ch.logs)",
         ] {
             assert!(validate_query(sql).is_err(), "{sql}");
+        }
+        // Quoted names keep their case, so these are other schemas.
+        for sql in [
+            r#"SELECT num FROM "CH".blocks"#,
+            r#"SELECT num FROM "Tiered".logs"#,
+        ] {
+            let err = validate_query(sql)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(!err.contains("Schema"), "{sql}: {err}");
         }
         for sql in ["SELECT num FROM blocks", "SELECT num FROM public.blocks"] {
             assert!(
