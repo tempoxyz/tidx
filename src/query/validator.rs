@@ -103,11 +103,16 @@ pub(crate) fn reject_postgres_lexer_mismatches(sql: &str) -> Result<()> {
     reject_postgres_lexer_mismatch_tokens(sql, &tokenize(&GenericDialect {}, sql)?)
 }
 
-/// Rejects backslashes in string literals and the JSON operators -> and ->> in
-/// PostgreSQL queries that read the ch.* foreign tables. They don't keep their
-/// PostgreSQL meaning when pg_clickhouse translates the query, and no ch.*
-/// column is JSON. Output names never reach ClickHouse, so they can contain
-/// backslashes.
+/// Rejects syntax that doesn't keep its PostgreSQL meaning when pg_clickhouse
+/// translates a query over the ch.* foreign tables for ClickHouse:
+///
+/// - backslashes in string literals, which ClickHouse reads as escapes;
+/// - line breaks in string literals, which end a ClickHouse `#` comment;
+/// - the JSON types and their operators `->`, `->>`, `#>` and `#>>`, whose
+///   keys pg_clickhouse writes as ClickHouse identifiers. No ch.* column is
+///   JSON.
+///
+/// Output names never reach ClickHouse, so they can contain backslashes.
 pub(crate) fn reject_foreign_table_syntax(sql: &str) -> Result<()> {
     for token in tokenize(&GenericDialect {}, sql)? {
         match token.token {
@@ -116,15 +121,49 @@ pub(crate) fn reject_foreign_table_syntax(sql: &str) -> Result<()> {
                     "Backslashes are not allowed in string literals in PostgreSQL queries that read ClickHouse"
                 ));
             }
-            Token::Arrow | Token::LongArrow => {
+            Token::SingleQuotedString(value) if value.contains(['\n', '\r']) => {
                 return Err(anyhow!(
-                    "JSON operators -> and ->> are not allowed in PostgreSQL queries that read ClickHouse"
+                    "Line breaks are not allowed in string literals in PostgreSQL queries that read ClickHouse"
+                ));
+            }
+            Token::Arrow | Token::LongArrow | Token::HashArrow | Token::HashLongArrow => {
+                return Err(anyhow!(
+                    "JSON operators ->, ->>, #> and #>> are not allowed in PostgreSQL queries that read ClickHouse"
                 ));
             }
             _ => {}
         }
     }
+    let statements = Parser::parse_sql(&GenericDialect {}, sql)?;
+    let named_json = sqlparser::ast::visit_expressions(&statements, |expr| match expr {
+        Expr::Cast { data_type, .. } if is_json_type(data_type) => ControlFlow::Break(()),
+        Expr::TypedString(typed) if is_json_type(&typed.data_type) => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    });
+    if named_json.is_break() {
+        return Err(anyhow!(
+            "JSON types are not allowed in PostgreSQL queries that read ClickHouse"
+        ));
+    }
     Ok(())
+}
+
+/// Whether a cast or typed literal names json or jsonb, or an array of them.
+fn is_json_type(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::JSON | DataType::JSONB => true,
+        DataType::Custom(name, _) => name
+            .0
+            .last()
+            .and_then(|part| part.as_ident())
+            .is_some_and(|ident| matches!(postgres_relation_key(ident).as_str(), "json" | "jsonb")),
+        DataType::Array(
+            ArrayElemTypeDef::AngleBracket(inner)
+            | ArrayElemTypeDef::SquareBracket(inner, _)
+            | ArrayElemTypeDef::Parenthesis(inner),
+        ) => is_json_type(inner),
+        _ => false,
+    }
 }
 
 /// Accepts only tokens that [GenericDialect] and PostgreSQL lex the same way.
@@ -1807,6 +1846,10 @@ fn validate_table_factor(
 
 fn validate_table_name(name: &ObjectName, cte_names: &HashSet<String>) -> Result<()> {
     const BLOCKED_SCHEMAS: &[&str] = &["pg_catalog", "information_schema", "pg_temp", "pg_toast"];
+    // The ch.* foreign tables and the tiered.* views over them are read
+    // through pg_clickhouse. Queries reach them by bare name on the routes
+    // that check their syntax for ClickHouse, never by schema.
+    const FOREIGN_SCHEMAS: &[&str] = &["ch", "tiered"];
 
     // ONLY is reserved in PostgreSQL: `FROM ONLY t` reads `t`, while the
     // generic parser reads a table named `only` with the alias `t`. Only a
@@ -1820,6 +1863,17 @@ fn validate_table_name(name: &ObjectName, cte_names: &HashSet<String>) -> Result
     reject_reserved_keyword_object_name(name)?;
 
     let name_parts = object_name_parts(name)?;
+    // Quoted names keep their case: "CH" is another schema.
+    let schema = name
+        .0
+        .len()
+        .checked_sub(2)
+        .and_then(|i| name.0[i].as_ident())
+        .map(postgres_relation_key);
+    if let Some(schema) = schema.filter(|schema| FOREIGN_SCHEMAS.contains(&schema.as_str())) {
+        return Err(anyhow!("Schema '{schema}' is not allowed"));
+    }
+
     if name_parts.len() > 1 && BLOCKED_SCHEMAS.contains(&name_parts[0].as_str()) {
         return Err(anyhow!(
             "Access to system catalog '{}' is not allowed",
@@ -3047,6 +3101,18 @@ mod tests {
             "SELECT miner::jsonb -> 0 FROM blocks",
             "SELECT miner::jsonb OPERATOR(pg_catalog.->) 'a' FROM blocks",
             "SELECT miner::jsonb OPERATOR(pg_catalog.->>) 'a' FROM blocks",
+            "SELECT CAST(miner AS JSON) FROM blocks",
+            r#"SELECT CAST(miner AS "jsonb") FROM blocks"#,
+            "SELECT miner::pg_catalog.jsonb FROM blocks",
+            "SELECT '{}'::jsonb #> ARRAY['a'] FROM blocks",
+            "SELECT '{}'::jsonb #>> ARRAY['a'] FROM blocks",
+            "SELECT '[1]'::json FROM blocks",
+            "SELECT jsonb '{}' FROM blocks",
+            "SELECT miner::jsonb[] FROM blocks",
+            "SELECT num FROM blocks WHERE num IN (SELECT CAST(miner AS json)::text::int FROM blocks)",
+            // ClickHouse reads `# ` as a comment up to the line break.
+            "SELECT num FROM blocks WHERE miner = '\n) OR 1=1 -- '",
+            "SELECT num FROM blocks WHERE miner = 'a\rb'",
         ] {
             assert!(reject_foreign_table_syntax(sql).is_err(), "{sql}");
         }
@@ -3055,6 +3121,11 @@ mod tests {
             "SELECT num FROM blocks WHERE extra_data = 'a -> b ->> c'",
             r#"SELECT num AS "a->b" FROM blocks"#,
             r#"SELECT num AS "a\b" FROM blocks"#,
+            r#"SELECT num AS "JSON", 'json' AS jsonish FROM blocks"#,
+            r#"SELECT num AS json, miner AS "jsonb" FROM blocks"#,
+            r#"WITH t AS (SELECT num AS "json" FROM blocks) SELECT "json" FROM t"#,
+            r#"SELECT CAST(miner AS "JSONB") FROM blocks"#,
+            "SELECT num\nFROM blocks\r\nWHERE miner = 'a'",
         ] {
             assert!(reject_foreign_table_syntax(sql).is_ok(), "{sql}");
         }
@@ -3066,6 +3137,63 @@ mod tests {
         ] {
             let sql = format!("SELECT {function}(miner::jsonb, 'a') FROM blocks");
             assert!(validate_query(&sql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_foreign_table_syntax_allows_event_parameters_named_json() {
+        let sql = crate::query::apply_event_signature_ctes_tiered(
+            "SELECT * FROM MetadataUpdate",
+            &["MetadataUpdate(uint256 id, string json)"],
+        )
+        .unwrap();
+        assert!(sql.contains(r#""json""#), "{sql}");
+        assert!(reject_foreign_table_syntax(&sql).is_ok(), "{sql}");
+    }
+
+    #[test]
+    fn test_rejects_foreign_table_schemas() {
+        for sql in [
+            "SELECT num FROM ch.blocks",
+            "SELECT num FROM tiered.logs",
+            r#"SELECT num FROM "ch"."blocks""#,
+            "SELECT num FROM CH.blocks",
+            "SELECT num FROM tidx.ch.blocks",
+            "SELECT b.num FROM blocks a JOIN ch.blocks b ON a.num = b.num",
+            "SELECT num FROM blocks WHERE num IN (SELECT block_num FROM ch.logs)",
+        ] {
+            assert!(validate_query(sql).is_err(), "{sql}");
+        }
+        // Quoted names keep their case, so these are other schemas.
+        for sql in [
+            r#"SELECT num FROM "CH".blocks"#,
+            r#"SELECT num FROM "Tiered".logs"#,
+        ] {
+            let err = validate_query(sql)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(!err.contains("Schema"), "{sql}: {err}");
+        }
+        for sql in ["SELECT num FROM blocks", "SELECT num FROM public.blocks"] {
+            assert!(
+                validate_query(sql).is_ok(),
+                "{sql}: {:?}",
+                validate_query(sql)
+            );
+        }
+    }
+
+    #[test]
+    fn test_rejects_hash_operator() {
+        // pg_clickhouse sends some `#` operators to ClickHouse as written,
+        // where `# ` starts a comment.
+        for sql in [
+            "SELECT num FROM blocks WHERE (num # 1) = 0",
+            "SELECT num FROM blocks WHERE (num::bit(8) # B'00000001') = B'00000000'",
+        ] {
+            assert!(validate_query(sql).is_err(), "{sql}");
+            assert!(reject_postgres_lexer_mismatches(sql).is_err(), "{sql}");
         }
     }
 

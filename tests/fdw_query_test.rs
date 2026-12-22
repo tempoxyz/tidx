@@ -184,6 +184,9 @@ async fn test_fdw_rejects_backslash_literals_and_json_operators() {
         r"SELECT block_num FROM logs WHERE address = 'a\b'",
         "SELECT data::jsonb -> 'a' FROM logs",
         "SELECT data::jsonb ->> 'a' FROM logs",
+        "SELECT data::jsonb #>> ARRAY['a'] FROM logs",
+        "SELECT CAST(data AS json) FROM logs",
+        "SELECT block_num FROM logs WHERE address = 'a\nb'",
     ] {
         let result =
             execute_query_postgres_via_clickhouse(&db.pool, sql, &[], &QueryOptions::default())
