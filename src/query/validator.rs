@@ -103,6 +103,30 @@ pub(crate) fn reject_postgres_lexer_mismatches(sql: &str) -> Result<()> {
     reject_postgres_lexer_mismatch_tokens(sql, &tokenize(&GenericDialect {}, sql)?)
 }
 
+/// Rejects backslashes in string literals and the JSON operators -> and ->> in
+/// PostgreSQL queries that read the ch.* foreign tables. They don't keep their
+/// PostgreSQL meaning when pg_clickhouse translates the query, and no ch.*
+/// column is JSON. Output names never reach ClickHouse, so they can contain
+/// backslashes.
+pub(crate) fn reject_foreign_table_syntax(sql: &str) -> Result<()> {
+    for token in tokenize(&GenericDialect {}, sql)? {
+        match token.token {
+            Token::SingleQuotedString(value) if value.contains('\\') => {
+                return Err(anyhow!(
+                    "Backslashes are not allowed in string literals in PostgreSQL queries that read ClickHouse"
+                ));
+            }
+            Token::Arrow | Token::LongArrow => {
+                return Err(anyhow!(
+                    "JSON operators -> and ->> are not allowed in PostgreSQL queries that read ClickHouse"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Accepts only tokens that [GenericDialect] and PostgreSQL lex the same way.
 ///
 /// The validator checks the tokens it reads, while PostgreSQL runs the text
@@ -3010,6 +3034,38 @@ mod tests {
         ] {
             assert!(validate_query(sql).is_err(), "{sql}");
             assert!(reject_postgres_lexer_mismatches(sql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_foreign_table_syntax() {
+        for sql in [
+            r"SELECT num FROM blocks WHERE miner = 'a\b'",
+            r"SELECT num FROM blocks WHERE miner LIKE 'a\_b'",
+            "SELECT miner::jsonb -> 'a' FROM blocks",
+            "SELECT miner::jsonb->>'a' FROM blocks",
+            "SELECT miner::jsonb -> 0 FROM blocks",
+            "SELECT miner::jsonb OPERATOR(pg_catalog.->) 'a' FROM blocks",
+            "SELECT miner::jsonb OPERATOR(pg_catalog.->>) 'a' FROM blocks",
+        ] {
+            assert!(reject_foreign_table_syntax(sql).is_err(), "{sql}");
+        }
+        for sql in [
+            "SELECT num FROM blocks WHERE miner = '0xab' AND num > -1",
+            "SELECT num FROM blocks WHERE extra_data = 'a -> b ->> c'",
+            r#"SELECT num AS "a->b" FROM blocks"#,
+            r#"SELECT num AS "a\b" FROM blocks"#,
+        ] {
+            assert!(reject_foreign_table_syntax(sql).is_ok(), "{sql}");
+        }
+        for function in [
+            "json_extract_path",
+            "json_extract_path_text",
+            "jsonb_extract_path",
+            "jsonb_extract_path_text",
+        ] {
+            let sql = format!("SELECT {function}(miner::jsonb, 'a') FROM blocks");
+            assert!(validate_query(&sql).is_err(), "{sql}");
         }
     }
 

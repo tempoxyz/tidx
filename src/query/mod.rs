@@ -22,7 +22,8 @@ pub use validator::{
 
 pub(crate) use parser::{check_event_signature_limits, trim_statement_delimiters};
 pub(crate) use validator::{
-    reject_clickhouse_backslash_identifiers, reject_postgres_lexer_mismatches,
+    reject_clickhouse_backslash_identifiers, reject_foreign_table_syntax,
+    reject_postgres_lexer_mismatches,
 };
 
 use regex_lite::Regex;

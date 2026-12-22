@@ -1010,6 +1010,7 @@ async fn execute_query_postgres_via_clickhouse_inner(
         // Check the text that runs after the LIMIT rewrite, too.
         let sql = append_limit_if_missing(sql, limit);
         crate::query::reject_postgres_lexer_mismatches(&sql)?;
+        crate::query::reject_foreign_table_syntax(&sql)?;
         Ok(sql)
     })
     .await?;
