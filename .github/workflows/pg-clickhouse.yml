@@ -3,9 +3,7 @@ name: Publish pg_clickhouse for CloudNativePG
 # Adds ClickHouse/pg_clickhouse to the CloudNativePG PostgreSQL 18 minimal
 # Trixie operand image, upgraded to PG_VERSION from PGDG, and publishes the
 # result as ghcr.io/tempoxyz/pg_clickhouse.
-# The extension is pinned because the fix for LATERAL / correlated-subquery
-# crashes over foreign tables (ClickHouse/pg_clickhouse#296) is only on main
-# (unreleased 0.4).
+# Build pg_clickhouse v0.11.1 by default.
 # Only main publishes and attests: a dispatch on another branch builds without
 # pushing, so no unmerged change can replace the tags a cluster pulls. A
 # dispatch on main publishes only its run-unique pin tag.
@@ -16,7 +14,7 @@ on:
       ref:
         description: 'ClickHouse/pg_clickhouse commit SHA to build'
         required: true
-        default: '02505c48130e3fd7d13bf4ffb2de6bfeca76a84b'
+        default: '36c797a8a07af7656dbaef2c57677072f63ed23c'
         type: string
   push:
     branches: [main]
@@ -31,7 +29,7 @@ on:
 
 env:
   CNPG_BASE: ghcr.io/cloudnative-pg/postgresql:18.6-minimal-trixie
-  UPSTREAM_REF: ${{ inputs.ref || '02505c48130e3fd7d13bf4ffb2de6bfeca76a84b' }}
+  UPSTREAM_REF: ${{ inputs.ref || '36c797a8a07af7656dbaef2c57677072f63ed23c' }}
   PG_MAJOR: '18'
   PG_VERSION: '18.7'
   PUBLISH: ${{ github.ref == 'refs/heads/main' }}

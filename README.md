@@ -96,7 +96,9 @@ Realtime ingestion writes to both PostgreSQL and ClickHouse. With `[chains.reten
 `*`: default when omitted. `engine=tiered` is accepted as a legacy alias for `engine=postgres&source=postgres-clickhouse`.
 
 > [!NOTE]
-> FDW routes require a `pg_clickhouse` build with [ClickHouse/pg_clickhouse#296](https://github.com/ClickHouse/pg_clickhouse/pull/296) (unreleased 0.4): 0.3.2 crashes PostgreSQL on LATERAL / correlated subqueries over foreign tables. `ghcr.io/tempoxyz/pg_clickhouse:16-02505c4` ships a pinned build (see `.github/workflows/pg-clickhouse.yml`). Aggregates pushed to ClickHouse (e.g. `avg`) compute in Float64 and can differ from PostgreSQL `numeric` in the last decimal.
+> The PostgreSQL 16 Compose services and the CloudNativePG image build use [pg_clickhouse v0.11.1](https://github.com/ClickHouse/pg_clickhouse/releases/tag/v0.11.1). After replacing the image and restarting PostgreSQL, run `ALTER EXTENSION pg_clickhouse UPDATE TO '0.11';` as the extension owner in each database still on the pre-release `0.4` catalog. Verify the library with `SELECT pgch_version();` (expected `0.11.1`).
+>
+> Aggregates pushed to ClickHouse (e.g. `avg`) compute in Float64 and can differ from PostgreSQL `numeric` in the last decimal.
 
 ```bash
 # Tiered (default) - last 10 transfers from an address; hot rows come from
