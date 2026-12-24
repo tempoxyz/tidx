@@ -115,10 +115,58 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Attest the image
+      - name: Attest the GHCR image
         if: env.PUBLISH == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/${{ github.repository_owner }}/pg_clickhouse
           subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Request Docker Hub token
+        if: env.PUBLISH == 'true'
+        id: docker-sts
+        uses: tempoxyz/gh-actions/actions/docker-sts@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          policy: pg-clickhouse
+          ttl: 15m
+
+      - name: Log in to Docker Hub
+        if: env.PUBLISH == 'true'
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          username: tempoxyz
+          password: ${{ steps.docker-sts.outputs.token }}
+
+      - name: Copy published image to Docker Hub
+        if: env.PUBLISH == 'true'
+        id: dockerhub
+        shell: bash
+        env:
+          GHCR_TAGS: ${{ steps.meta.outputs.tags }}
+          SOURCE_REF: ghcr.io/${{ github.repository_owner }}/pg_clickhouse@${{ steps.push.outputs.digest }}
+          TARGET_IMAGE: docker.io/${{ github.repository_owner }}/pg_clickhouse
+        run: |
+          set -euo pipefail
+          IFS=',' read -ra ghcr_tags <<< "$GHCR_TAGS"
+          args=()
+          first_tag=""
+          for tag in "${ghcr_tags[@]}"; do
+            [[ -z "$tag" ]] && continue
+            dh_tag="${TARGET_IMAGE}:${tag##*:}"
+            args+=(-t "$dh_tag")
+            [[ -z "$first_tag" ]] && first_tag="$dh_tag"
+          done
+          test -n "$first_tag"
+          docker buildx imagetools create "${args[@]}" "$SOURCE_REF"
+          digest=$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "$first_tag" | jq -er '.')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest the Docker Hub image
+        if: env.PUBLISH == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: index.docker.io/${{ github.repository_owner }}/pg_clickhouse
+          subject-digest: ${{ steps.dockerhub.outputs.digest }}
           push-to-registry: true
