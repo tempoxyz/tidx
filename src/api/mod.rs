@@ -1,5 +1,7 @@
+mod delivery;
 pub mod head_poller;
 mod views;
+pub use delivery::{WRITE_STALL_TIMEOUT, api_listener};
 pub use views::is_valid_view_name;
 
 use std::collections::HashMap;
@@ -382,7 +384,7 @@ fn build_router(state: AppState, mode: ApiMode) -> Router<()> {
             "/query",
             get(handle_query).layer(axum::middleware::from_fn_with_state(
                 state.query_permits.clone(),
-                limit_query,
+                delivery::hold_query_permit,
             )),
         );
     }
@@ -591,19 +593,6 @@ struct QueryResponse {
     #[serde(flatten)]
     result: QueryResult,
     ok: bool,
-}
-
-async fn limit_query(
-    State(permits): State<Arc<Semaphore>>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    let Ok(permit) = permits.acquire_owned().await else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    crate::service::QUERY_PERMIT
-        .scope(Arc::new(permit), next.run(request))
-        .await
 }
 
 async fn handle_query(

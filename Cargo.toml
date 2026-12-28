@@ -22,6 +22,7 @@ futures = "0.3"
 
 # HTTP
 axum = "0.8"
+http-body = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "rustls-tls"] }
 tower = { version = "0.5", features = ["limit"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
@@ -95,6 +96,7 @@ regex-lite = "0.1.8"
 # Testing & Benchmarks
 tokio = { version = "1", features = ["test-util"] }
 criterion = { version = "0.5", features = ["async_tokio", "html_reports"] }
+h2 = "0.4"
 hex-literal = "0.4"
 insta = "1.46.3"
 serial_test = "3"
