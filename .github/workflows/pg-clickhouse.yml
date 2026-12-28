@@ -3,9 +3,10 @@ name: Publish pg_clickhouse for CloudNativePG
 # Adds ClickHouse/pg_clickhouse to the CloudNativePG PostgreSQL 18 minimal
 # Trixie operand image, upgraded to PG_VERSION from PGDG, and publishes the
 # result as ghcr.io/tempoxyz/pg_clickhouse.
-# The extension is pinned because the fix for LATERAL / correlated-subquery
-# crashes over foreign tables (ClickHouse/pg_clickhouse#296) is only on main
-# (unreleased 0.4).
+# Build pg_clickhouse v0.11.1 by default.
+# Only main publishes and attests: a dispatch on another branch builds without
+# pushing, so no unmerged change can replace the tags a cluster pulls. A
+# dispatch on main publishes only its run-unique pin tag.
 
 on:
   workflow_dispatch:
@@ -13,18 +14,25 @@ on:
       ref:
         description: 'ClickHouse/pg_clickhouse commit SHA to build'
         required: true
-        default: '02505c48130e3fd7d13bf4ffb2de6bfeca76a84b'
+        default: '36c797a8a07af7656dbaef2c57677072f63ed23c'
         type: string
   push:
+    branches: [main]
+    paths:
+      - '.github/workflows/pg-clickhouse.yml'
+      - 'docker/pg-clickhouse/**'
+  # Build-only check for branch changes; PUBLISH keeps push and attest to main.
+  pull_request:
     paths:
       - '.github/workflows/pg-clickhouse.yml'
       - 'docker/pg-clickhouse/**'
 
 env:
   CNPG_BASE: ghcr.io/cloudnative-pg/postgresql:18.6-minimal-trixie
-  UPSTREAM_REF: ${{ inputs.ref || '02505c48130e3fd7d13bf4ffb2de6bfeca76a84b' }}
+  UPSTREAM_REF: ${{ inputs.ref || '36c797a8a07af7656dbaef2c57677072f63ed23c' }}
   PG_MAJOR: '18'
   PG_VERSION: '18.7'
+  PUBLISH: ${{ github.ref == 'refs/heads/main' }}
 
 jobs:
   docker:
@@ -38,7 +46,7 @@ jobs:
 
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
 
       - name: Checkout tidx
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -58,17 +66,29 @@ jobs:
         id: meta
         run: |
           short_sha=$(printf '%s' "$UPSTREAM_REF" | cut -c1-7)
+          tidx_sha=$(printf '%s' "$GITHUB_SHA" | cut -c1-7)
           image=ghcr.io/${{ github.repository_owner }}/pg_clickhouse
-          echo "tags=${image}:${PG_VERSION}-minimal-trixie-${short_sha},${image}:${PG_VERSION}-minimal-trixie" >> "$GITHUB_OUTPUT"
+          # One tag per publish (tidx commit, run and attempt), so a rerun never
+          # replaces a build a consumer pinned.
+          pin="${PG_VERSION}-minimal-trixie-${short_sha}-tidx-${tidx_sha}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          tags="${image}:${pin}"
+          # Only a push to main (always the default upstream commit) moves the
+          # shared tags. A manual dispatch can name any upstream commit, so it
+          # publishes only its own pin tag and never replaces what they point to.
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            tags="${image}:${PG_VERSION}-minimal-trixie-${short_sha},${image}:${PG_VERSION}-minimal-trixie,${tags}"
+          fi
+          echo "tags=${tags}" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
-        uses: tempoxyz/gh-actions/vendor/docker/setup-qemu-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/docker/setup-qemu-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
 
       - name: Set up Docker Buildx
-        uses: tempoxyz/gh-actions/vendor/docker/setup-buildx-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/docker/setup-buildx-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
 
       - name: Log in to GHCR
-        uses: tempoxyz/gh-actions/vendor/docker/login-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        if: env.PUBLISH == 'true'
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -76,12 +96,12 @@ jobs:
 
       - name: Build and push
         id: push
-        uses: tempoxyz/gh-actions/vendor/docker/build-push-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/docker/build-push-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           context: docker/pg-clickhouse
           file: docker/pg-clickhouse/Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: true
+          push: ${{ env.PUBLISH == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           build-args: |
             CNPG_BASE=${{ env.CNPG_BASE }}
@@ -95,9 +115,58 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Attest the image
+      - name: Attest the GHCR image
+        if: env.PUBLISH == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/${{ github.repository_owner }}/pg_clickhouse
           subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Request Docker Hub token
+        if: env.PUBLISH == 'true'
+        id: docker-sts
+        uses: tempoxyz/gh-actions/actions/docker-sts@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+        with:
+          policy: pg-clickhouse
+          ttl: 15m
+
+      - name: Log in to Docker Hub
+        if: env.PUBLISH == 'true'
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+        with:
+          username: tempoxyz
+          password: ${{ steps.docker-sts.outputs.token }}
+
+      - name: Copy published image to Docker Hub
+        if: env.PUBLISH == 'true'
+        id: dockerhub
+        shell: bash
+        env:
+          GHCR_TAGS: ${{ steps.meta.outputs.tags }}
+          SOURCE_REF: ghcr.io/${{ github.repository_owner }}/pg_clickhouse@${{ steps.push.outputs.digest }}
+          TARGET_IMAGE: docker.io/${{ github.repository_owner }}/pg_clickhouse
+        run: |
+          set -euo pipefail
+          IFS=',' read -ra ghcr_tags <<< "$GHCR_TAGS"
+          args=()
+          first_tag=""
+          for tag in "${ghcr_tags[@]}"; do
+            [[ -z "$tag" ]] && continue
+            dh_tag="${TARGET_IMAGE}:${tag##*:}"
+            args+=(-t "$dh_tag")
+            [[ -z "$first_tag" ]] && first_tag="$dh_tag"
+          done
+          test -n "$first_tag"
+          docker buildx imagetools create "${args[@]}" "$SOURCE_REF"
+          digest=$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "$first_tag" | jq -er '.')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest the Docker Hub image
+        if: env.PUBLISH == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: index.docker.io/${{ github.repository_owner }}/pg_clickhouse
+          subject-digest: ${{ steps.dockerhub.outputs.digest }}
           push-to-registry: true

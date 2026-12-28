@@ -115,6 +115,32 @@ pub async fn drop_partition(pool: &Pool, table: &str, name: &str) -> Result<()> 
     Ok(())
 }
 
+/// Drop tables on the weekly naming grid of the core tables that are no
+/// longer attached to their parent, as `drop_partition` leaves behind when it
+/// stops between its DETACH and its DROP. Returns the dropped names.
+pub async fn drop_detached_partitions(pool: &Pool) -> Result<Vec<String>> {
+    let conn = pool.get().await?;
+    let rows = conn
+        .query(
+            "SELECT c.relname FROM pg_class c
+             WHERE c.relkind = 'r'
+               AND c.relnamespace = 'public'::regnamespace
+               AND c.relname ~ '^(blocks|txs|logs|receipts)_p[0-9]{8}$'
+               AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid)
+             ORDER BY c.relname",
+            &[],
+        )
+        .await?;
+    let mut dropped = Vec::with_capacity(rows.len());
+    for row in rows {
+        let name: String = row.get(0);
+        conn.execute(&format!("DROP TABLE IF EXISTS {name}"), &[])
+            .await?;
+        dropped.push(name);
+    }
+    Ok(dropped)
+}
+
 async fn create_weeks(pool: &Pool, w0: i64, w1: i64) -> Result<()> {
     if w1 < w0 {
         return Ok(());

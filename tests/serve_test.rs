@@ -170,7 +170,7 @@ async fn service(
         Arc::new(Broadcaster::new()),
         Arc::new(RwLock::new(HashMap::new())),
         Arc::new(RwLock::new(HashMap::new())),
-        Arc::new(std::sync::RwLock::new(Vec::new())),
+        Arc::default(),
         mode,
         api::ApiLimits::default(),
     );

@@ -35,6 +35,9 @@ const RECEIPT_BACKFILL_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const RECEIPT_BACKFILL_MAX_WRITE_ROWS: usize = 50_000;
 const RECEIPT_BACKFILL_INFO_ROWS: usize = 10_000;
 
+/// How many blocks behind head to start realtime sync.
+pub(crate) const TAIL_WINDOW: u64 = 10;
+
 pub struct SyncEngine {
     /// Throttled pool - shared by all, but backfill is rate-limited
     throttled_pool: ThrottledPool,
@@ -133,21 +136,27 @@ impl SyncEngine {
     /// - Gap-fill: fills any gaps in background using detect_gaps
     ///
     /// If backfill_first is true, completes all backfill before starting realtime.
-    pub async fn run(&mut self, shutdown: broadcast::Receiver<()>) -> Result<()> {
+    pub async fn run(&mut self, mut shutdown: broadcast::Receiver<()>) -> Result<()> {
+        let state = tokio::select! {
+            biased;
+            _ = shutdown.recv() => return Ok(()),
+            state = load_sync_state(self.pool(), self.chain_id) => state?.unwrap_or_default(),
+        };
         if self.backfill_first {
-            self.run_backfill_first(shutdown).await
+            self.run_backfill_first(state, shutdown).await
         } else {
-            self.run_concurrent(shutdown).await
+            self.run_concurrent(state, shutdown).await
         }
     }
 
     /// Run backfill to completion, then switch to realtime sync.
-    async fn run_backfill_first(&mut self, shutdown: broadcast::Receiver<()>) -> Result<()> {
-        let state = load_sync_state(self.pool(), self.chain_id)
-            .await?
-            .unwrap_or_default();
+    async fn run_backfill_first(
+        &mut self,
+        state: SyncState,
+        shutdown: broadcast::Receiver<()>,
+    ) -> Result<()> {
         let mut progress = SyncProgress::new(self.chain_id, state.synced_num);
-        let mut shutdown_rx = shutdown.resubscribe();
+        let mut shutdown_rx = shutdown;
 
         info!(
             chain_id = self.chain_id,
@@ -238,15 +247,16 @@ impl SyncEngine {
     }
 
     /// Run realtime, gap-fill, and receipt backfill concurrently (default mode).
-    async fn run_concurrent(&mut self, shutdown: broadcast::Receiver<()>) -> Result<()> {
-        let state = load_sync_state(self.pool(), self.chain_id)
-            .await?
-            .unwrap_or_default();
+    async fn run_concurrent(
+        &mut self,
+        state: SyncState,
+        shutdown: broadcast::Receiver<()>,
+    ) -> Result<()> {
         let mut realtime_progress = SyncProgress::new(self.chain_id, state.tip_num);
 
-        let mut realtime_shutdown = shutdown.resubscribe();
         let gapfill_shutdown = shutdown.resubscribe();
         let receipt_shutdown = shutdown.resubscribe();
+        let mut realtime_shutdown = shutdown;
 
         info!(
             chain_id = self.chain_id,
@@ -333,9 +343,6 @@ impl SyncEngine {
             .await?
             .unwrap_or_default();
         let remote_head = self.realtime_rpc.latest_block_number().await?;
-
-        // TAIL_WINDOW: how many blocks behind head to start realtime sync
-        const TAIL_WINDOW: u64 = 10;
 
         // Jump to near head immediately, don't catch up sequentially
         // Backfill-first mode never jumps: no gap-fill loop would fill the skipped range.
@@ -424,12 +431,15 @@ impl SyncEngine {
 
             let write_ms;
             let fetch_ms;
+            // A failed fetch of the next batch is returned only once the written batch is
+            // checkpointed, so a retry does not start below rows that are already stored.
+            let mut next_fetch = None;
             if let Some(fetch_fut) = next_fetch_future {
                 let fetch_start = std::time::Instant::now();
                 let (write_result, fetch_result) = tokio::join!(write_future, fetch_fut);
                 write_ms = write_result?;
                 fetch_ms = fetch_start.elapsed().as_millis();
-                current_fetch = Some(fetch_result?);
+                next_fetch = Some(fetch_result);
             } else {
                 write_ms = write_future.await?;
                 fetch_ms = 0;
@@ -483,6 +493,7 @@ impl SyncEngine {
                 "Realtime: wrote blocks+txs+receipts+logs"
             );
 
+            current_fetch = next_fetch.transpose()?;
             current_from = next_from;
             current_to = next_to;
         }
@@ -959,7 +970,11 @@ async fn tick_gapfill_parallel(
 
     // Adaptive throttling: pause backfill when realtime lag is high
     // This ensures realtime sync always has priority
-    let remote_head = rpc.latest_block_number().await.unwrap_or(state.tip_num);
+    // Without a head the lag is unknown, so the chain is not reported synced and no round runs.
+    let remote_head = rpc
+        .latest_block_number()
+        .await
+        .inspect_err(|_| metrics::set_synced(chain_id, false))?;
     let realtime_lag = remote_head.saturating_sub(state.tip_num);
 
     const LAG_THRESHOLD: u64 = 10; // Pause backfill if lag exceeds this

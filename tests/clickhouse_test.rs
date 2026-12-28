@@ -8,8 +8,13 @@
 
 mod common;
 
+use alloy::{
+    primitives::{Address, LogData, address},
+    sol_types::SolEvent,
+};
 use common::clickhouse::TestClickHouse;
 use serial_test::serial;
+use tempo_alloy::contracts::precompiles::{IStablecoinDEX, STABLECOIN_DEX_ADDRESS};
 use tidx::clickhouse::ClickHouseEngine;
 use tidx::clickhouse_schema::{base_objects, migrations, post_derived_migrations};
 use tidx::config::ClickHouseConfig;
@@ -20,6 +25,287 @@ use tidx::sync::writer;
 use tidx::types::{BlockRow, LogRow, ReceiptRow, TxRow};
 
 const TEST_DB: &str = "tidx_test";
+
+/// Query errors keep ClickHouse's message but not its server version, and an
+/// unreachable instance's error leaves out the request URL.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn clickhouse_query_errors_leave_out_server_version_and_request_url() {
+    let ch = TestClickHouse::new("default").unwrap();
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse not available");
+        return;
+    }
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: ch.url,
+            database: Some(ch.database),
+            ..Default::default()
+        },
+        1,
+    )
+    .unwrap();
+    let err = engine
+        .query_user("SELECT nope", &[], 5000, 10)
+        .await
+        .expect_err("unknown identifier")
+        .to_string();
+    assert!(err.contains("UNKNOWN_IDENTIFIER"), "{err}");
+    assert!(!err.contains("version"), "{err}");
+
+    // Nothing listens on the port of a listener that was just dropped.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: format!("http://{addr}"),
+            database: Some("tidx_unreachable".to_string()),
+            ..Default::default()
+        },
+        1,
+    )
+    .unwrap();
+    let err = engine
+        .query_user("SELECT 1", &[], 5000, 10)
+        .await
+        .expect_err("unreachable instance")
+        .to_string();
+    assert!(err.starts_with("ClickHouse HTTP request failed"), "{err}");
+    assert!(!err.contains(&addr.port().to_string()), "{err}");
+    assert!(!err.contains("tidx_unreachable"), "{err}");
+}
+
+#[tokio::test]
+#[serial(clickhouse)]
+async fn wide_clickhouse_values_match_decimal_text_with_either_quoting_setting() {
+    let ch = TestClickHouse::new("default").unwrap();
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse not available");
+        return;
+    }
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: ch.url,
+            database: Some(ch.database),
+            ..Default::default()
+        },
+        1,
+    )
+    .unwrap();
+    let value = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+    for quoting in ["0", "1"] {
+        let sql = format!("SELECT toUInt256('{value}') AS n, toString(n), [n]");
+        let result = engine
+            .query_user_with_settings(
+                &sql,
+                &[],
+                5000,
+                10,
+                &[("output_format_json_quote_64bit_integers", quoting)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::json!(result.rows),
+            serde_json::json!([[value, value, [value]]])
+        );
+    }
+
+    // Dynamic metadata leaves both the float and the wide integer untyped.
+    let mixed = engine.query(
+        "SELECT CAST(toFloat64('1e20'), 'Dynamic'), CAST(toUInt256('18446744073709551617'), 'Dynamic') SETTINGS output_format_json_quote_64bit_integers = 0",
+        &[],
+    ).await.unwrap();
+    assert_eq!(
+        serde_json::json!(mixed.rows),
+        serde_json::json!([[1e20, "18446744073709551617"]])
+    );
+}
+
+#[tokio::test]
+#[serial(clickhouse)]
+async fn view_cli_creates_and_deletes_through_the_router() -> anyhow::Result<()> {
+    let chain_id = rand::random::<u64>();
+    let ch = TestClickHouse::new(&format!("analytics_{chain_id}"))?;
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse not available");
+        return Ok(());
+    }
+    // An existing namespace belongs to somebody else, even if the name collides.
+    ch.query_raw(&format!("CREATE DATABASE {}", ch.database))
+        .await?;
+    let result = exercise_view_cli(&ch, chain_id).await;
+    ch.query_raw(&format!("DROP DATABASE {} SYNC", ch.database))
+        .await?;
+    result
+}
+
+async fn exercise_view_cli(ch: &TestClickHouse, chain_id: u64) -> anyhow::Result<()> {
+    use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+    use tidx::{api, broadcast::Broadcaster};
+
+    ch.create_mock_blocks_table().await?;
+    ch.query("INSERT INTO blocks (num) VALUES (1), (2)").await?;
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: ch.url.clone(),
+            database: Some(ch.database.clone()),
+            ..Default::default()
+        },
+        chain_id,
+    )?;
+    let router = api::router_shared(
+        Arc::default(),
+        chain_id,
+        Arc::new(Broadcaster::new()),
+        Arc::default(),
+        Arc::new(tokio::sync::RwLock::new(HashMap::from([(
+            chain_id,
+            Arc::new(engine),
+        )]))),
+        Arc::new(std::sync::RwLock::new(api::TrustedNetworks {
+            admins: api::parse_cidrs(&["127.0.0.1/32".to_string()])?,
+            proxies: Vec::new(),
+        })),
+    );
+    // A retired API URL points to a read-only endpoint.
+    let retired =
+        axum::Router::new().fallback(async || axum::response::Redirect::temporary("/health"));
+    let router = router.nest("/retired", retired);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let mut server = tokio::task::JoinSet::new();
+    server.spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+    });
+    let chain = chain_id.to_string();
+    for command in ["get", "delete"] {
+        let invalid_name = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
+            .args([
+                "views",
+                "--url",
+                &url,
+                command,
+                "--chain-id",
+                &chain,
+                "sales/q1",
+            ])
+            .output()
+            .await?;
+        anyhow::ensure!(
+            invalid_name.status.code() == Some(2)
+                && String::from_utf8_lossy(&invalid_name.stderr)
+                    .contains("view name must start with a letter"),
+            "{command} should reject an invalid view name during argument parsing"
+        );
+    }
+    for args in [
+        vec![
+            "create",
+            "--chain-id",
+            &chain,
+            "--name",
+            "cli_blocks",
+            "--sql",
+            "SELECT num FROM blocks",
+            "--order-by",
+            "num",
+            "--engine",
+            "MergeTree()",
+        ],
+        vec!["delete", "--chain-id", &chain, "cli_blocks"],
+    ] {
+        let redirected = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
+            .args(["views", "--url", &format!("{url}/retired")])
+            .args(&args)
+            .output()
+            .await?;
+        let stderr = String::from_utf8_lossy(&redirected.stderr);
+        anyhow::ensure!(
+            !redirected.status.success() && stderr.contains("View mutation received HTTP 307"),
+            "expected {} to report the redirect: {stderr}",
+            args[0]
+        );
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
+            .args(["views", "--url", &url])
+            .args(&args)
+            .output()
+            .await?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if args[0] == "create" {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            anyhow::ensure!(stdout.contains("Backfilled 2 rows"), "{stdout}");
+            let view = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
+                .args(["views", "--url", &url, "get"])
+                .args(["--chain-id", &chain, "cli_blocks"])
+                .output()
+                .await?;
+            let stdout = String::from_utf8_lossy(&view.stdout);
+            anyhow::ensure!(stdout.contains("Row Count:  2"), "{stdout}");
+        }
+        let present = ch.query("SELECT name FROM system.tables WHERE database = currentDatabase() AND name IN ('cli_blocks', 'cli_blocks_mv') ORDER BY name").await?;
+        let expected = if args[0] == "create" {
+            "cli_blocks\ncli_blocks_mv\n"
+        } else {
+            ""
+        };
+        anyhow::ensure!(
+            present == expected,
+            "unexpected tables after {}: {present:?}",
+            args[0]
+        );
+    }
+    // A `LIMIT 0` for the schema must cover every arm of a set operation, or the
+    // table starts out with rows the backfill then inserts again.
+    for (name, sql) in [
+        (
+            "cli_union",
+            "SELECT num FROM blocks UNION ALL SELECT num FROM blocks",
+        ),
+        (
+            "cli_union_semi",
+            "SELECT num FROM blocks UNION ALL SELECT num FROM blocks;",
+        ),
+    ] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
+            .args(["views", "--url", &url, "create"])
+            .args(["--chain-id", &chain, "--name", name, "--sql", sql])
+            .args(["--order-by", "num", "--engine", "MergeTree()"])
+            .output()
+            .await?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{sql}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        anyhow::ensure!(stdout.contains("Backfilled 4 rows"), "{sql}: {stdout}");
+        let deleted = tokio::process::Command::new(env!("CARGO_BIN_EXE_tidx"))
+            .args(["views", "--url", &url, "delete"])
+            .args(["--chain-id", &chain, name])
+            .output()
+            .await?;
+        anyhow::ensure!(
+            deleted.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&deleted.stderr)
+        );
+    }
+    Ok(())
+}
 
 #[tokio::test]
 #[serial(clickhouse)]
@@ -736,6 +1022,72 @@ async fn test_role_granted_cte() {
     assert_eq!(data.unwrap().len(), 1);
 }
 
+/// A static fixed array takes N inline words in the data section, so later
+/// params are read from after the whole array.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_static_fixed_array_cte_offsets_later_params() {
+    let ch =
+        TestClickHouse::new("tidx_test_fixed_array").expect("Failed to create ClickHouse client");
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse not available");
+        return;
+    }
+    ch.reset_database().await.expect("Failed to reset database");
+    ch.create_mock_logs_table()
+        .await
+        .expect("Failed to create logs table");
+
+    let signature = "Batch(uint256[2] items, uint256 amount, address who)";
+    let selector = format!(
+        "0x{}",
+        EventSignature::parse(signature).unwrap().topic0_hex()
+    );
+    let zero = format!("0x{}", "00".repeat(32));
+    let word = |n: u8| format!("{}{n:02x}", "00".repeat(31));
+    let data = format!(
+        "0x{}{}{}{}{}",
+        word(1),
+        word(2),
+        word(3),
+        "00".repeat(12),
+        "42".repeat(20)
+    );
+    ch.insert_mock_log(
+        1,
+        0,
+        0,
+        &zero,
+        "0x1111111111111111111111111111111111111111",
+        &selector,
+        &zero,
+        &zero,
+        &zero,
+        &data,
+    )
+    .await
+    .expect("Failed to insert log");
+
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: ch.url.clone(),
+            database: Some(ch.database.clone()),
+            ..Default::default()
+        },
+        4217,
+    )
+    .expect("Failed to create engine");
+    let result = engine
+        .query_user("SELECT amount, who FROM Batch", &[signature], 5_000, 100)
+        .await
+        .expect("fixed array query");
+    assert_eq!(
+        serde_json::json!(result.rows),
+        serde_json::json!([["3", format!("0x{}", "42".repeat(20))]])
+    );
+}
+
 #[tokio::test]
 #[serial(clickhouse)]
 async fn test_fixed_bytes_cte_returns_declared_width() {
@@ -865,6 +1217,140 @@ async fn test_fixed_bytes_cte_returns_declared_width() {
             "{sql}"
         );
     }
+}
+
+/// Indexed signed integers are sign-extended to a full topic word and must
+/// decode as signed, like the same type in the data section.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_indexed_signed_int_cte_decodes_as_signed() {
+    let ch =
+        TestClickHouse::new("tidx_test_signed_topic").expect("Failed to create ClickHouse client");
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse not available");
+        return;
+    }
+    ch.reset_database().await.expect("Failed to reset database");
+    ch.create_mock_logs_table()
+        .await
+        .expect("Failed to create logs table");
+
+    let signature = "TickSet(int24 indexed tick, int24 delta)";
+    let selector = format!(
+        "0x{}",
+        EventSignature::parse(signature).unwrap().topic0_hex()
+    );
+    let zero = format!("0x{}", "00".repeat(32));
+    // tick = -5 in topic1, delta = -7 in the data word
+    let tick = format!("0x{}fb", "ff".repeat(31));
+    let delta = format!("0x{}f9", "ff".repeat(31));
+    ch.insert_mock_log(
+        1,
+        0,
+        0,
+        &zero,
+        "0x1111111111111111111111111111111111111111",
+        &selector,
+        &tick,
+        &zero,
+        &zero,
+        &delta,
+    )
+    .await
+    .expect("Failed to insert log");
+
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: ch.url.clone(),
+            database: Some(ch.database.clone()),
+            ..Default::default()
+        },
+        4217,
+    )
+    .expect("Failed to create engine");
+    for sql in [
+        "SELECT tick, delta FROM TickSet",
+        "SELECT tick, delta FROM TickSet WHERE tick < 0",
+        "SELECT tick, delta FROM TickSet WHERE tick = -5",
+    ] {
+        let result = engine
+            .query_user(sql, &[signature], 5_000, 100)
+            .await
+            .expect("signed indexed query");
+        assert_eq!(
+            serde_json::json!(result.rows),
+            serde_json::json!([["-5", "-7"]]),
+            "{sql}"
+        );
+    }
+}
+
+/// Timestamp literals are rewritten to UTC; the same text used as a string
+/// reaches ClickHouse as written.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_timestamp_literal_rewrite_keeps_string_literals() {
+    let ch =
+        TestClickHouse::new("tidx_test_ts_literals").expect("Failed to create ClickHouse client");
+    if ch.wait_for_ready().await.is_err() {
+        common::skip("ClickHouse not available");
+        return;
+    }
+    ch.reset_database().await.expect("Failed to reset database");
+    ch.create_mock_logs_table()
+        .await
+        .expect("Failed to create logs table");
+
+    let signature = "Note(address indexed account, string memo)";
+    let selector = format!(
+        "0x{}",
+        EventSignature::parse(signature).unwrap().topic0_hex()
+    );
+    let memo = "2026-07-09T05:30:42+02:00";
+    let word = |n: usize| format!("{n:064x}");
+    let mut payload = hex::encode(memo);
+    payload.push_str(&"0".repeat(128 - payload.len()));
+    let data = format!("0x{}{}{payload}", word(32), word(memo.len()));
+    let account = format!("0x{}{}", "00".repeat(12), "11".repeat(20));
+    let zero = format!("0x{}", "00".repeat(32));
+    ch.insert_mock_log(
+        1,
+        0,
+        0,
+        &zero,
+        "0x1111111111111111111111111111111111111111",
+        &selector,
+        &account,
+        &zero,
+        &zero,
+        &data,
+    )
+    .await
+    .expect("Failed to insert log");
+
+    let engine = ClickHouseEngine::new(
+        &ClickHouseConfig {
+            enabled: true,
+            url: ch.url.clone(),
+            database: Some(ch.database.clone()),
+            ..Default::default()
+        },
+        4217,
+    )
+    .expect("Failed to create engine");
+    let sql = format!(
+        "SELECT memo, '{memo}' AS label, length('{memo}') AS n FROM Note \
+         WHERE memo = '{memo}' AND block_timestamp > '2020-01-01T02:00:00+02:00'"
+    );
+    let result = engine
+        .query_user(&sql, &[signature], 5_000, 100)
+        .await
+        .expect("query failed");
+    assert_eq!(
+        serde_json::json!(result.rows),
+        serde_json::json!([[memo, memo, 25]])
+    );
 }
 
 /// Native ClickHouse timestamps must match PostgreSQL's RFC 3339
@@ -2195,6 +2681,393 @@ async fn balance_rows(ch: &TestClickHouse, table: &str) -> Vec<(String, String, 
         .collect()
 }
 
+/// Fills after a flip are priced with the flipped side and tick, the fill that
+/// triggers a flip keeps the pre-flip price, and a flip back toggles again.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_dex_ohlc_prices_fills_with_order_state_at_fill() {
+    let Some((sink, ch)) = setup_sink().await else {
+        return;
+    };
+
+    let base = minute_start(10);
+    sink.write_logs(&flip_order_logs(base))
+        .await
+        .expect("write_logs failed");
+
+    assert_eq!(dex_order_events(&ch).await, expected_flip_order_events());
+
+    refresh_dex_ohlc(&ch).await;
+    let ask = 100_000.0 / 100_100.0;
+    assert_eq!(
+        dex_candles(&ch, DEX_TOKEN_A).await,
+        [
+            // The full fill that flips the bid is priced as the bid.
+            candle(base, 1, [1.0, 1.0, 1.0, 1.0], 100_000_000, 100_000_000, 1),
+            // The next full fill hits the flipped ask at tick 100 and flips it
+            // back to a bid at tick 0.
+            candle(base, 2, [ask, ask, ask, ask], 100_000_000, 100_100_000, 1),
+            // The bid flips to the ask again, and a fill later in the same
+            // block takes the ask.
+            candle(base, 3, [1.0, 1.0, ask, ask], 150_000_000, 150_050_000, 2),
+        ]
+    );
+    // A negative flip tick decodes from `OrderFlipped` like any other tick.
+    let pre_flip_ask = 100_000.0 / 100_020.0;
+    let flipped_bid = 99_970.0 / 100_000.0;
+    assert_eq!(
+        dex_candles(&ch, DEX_TOKEN_B).await,
+        [
+            candle(
+                base,
+                1,
+                [pre_flip_ask, pre_flip_ask, pre_flip_ask, pre_flip_ask],
+                10_000_000,
+                10_002_000,
+                1
+            ),
+            candle(
+                base,
+                2,
+                [flipped_bid, flipped_bid, flipped_bid, flipped_bid],
+                4_000_000,
+                3_998_800,
+                1
+            ),
+        ]
+    );
+}
+
+/// Unmerged duplicate source rows, such as a replayed block range leaves,
+/// don't inflate candle volumes or fill counts.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_dex_ohlc_ignores_unmerged_duplicate_rows() {
+    let Some((sink, ch)) = setup_sink().await else {
+        return;
+    };
+
+    let base = minute_start(10);
+    sink.write_logs(&flip_order_logs(base))
+        .await
+        .expect("write_logs failed");
+    for table in ["dex_fills", "dex_order_events"] {
+        ch.query(&format!("SYSTEM STOP MERGES {table}"))
+            .await
+            .unwrap_or_else(|e| panic!("failed to stop merges on {table}: {e}"));
+        let rows = ch.table_count(table).await.expect("count failed");
+        ch.query(&format!("INSERT INTO {table} SELECT * FROM {table}"))
+            .await
+            .unwrap_or_else(|e| panic!("failed to duplicate {table}: {e}"));
+        assert_eq!(ch.table_count(table).await.expect("count failed"), 2 * rows);
+        assert_eq!(
+            ch.table_count_final(table).await.expect("count failed"),
+            rows
+        );
+    }
+
+    refresh_dex_ohlc(&ch).await;
+    let ask = 100_000.0 / 100_100.0;
+    assert_eq!(
+        dex_candles(&ch, DEX_TOKEN_A).await,
+        [
+            candle(base, 1, [1.0, 1.0, 1.0, 1.0], 100_000_000, 100_000_000, 1),
+            candle(base, 2, [ask, ask, ask, ask], 100_000_000, 100_100_000, 1),
+            candle(base, 3, [1.0, 1.0, ask, ask], 150_000_000, 150_050_000, 2),
+        ]
+    );
+
+    for table in ["dex_fills", "dex_order_events"] {
+        ch.query(&format!("SYSTEM START MERGES {table}"))
+            .await
+            .unwrap_or_else(|e| panic!("failed to start merges on {table}: {e}"));
+    }
+}
+
+/// Upgrading a deployment that already indexed DEX logs fills the new
+/// `dex_order_events` during schema setup, before the derived repair runs, and
+/// the repair restores it from `logs` as well.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_sink_schema_upgrade_seeds_and_repairs_dex_order_events() {
+    let Some((sink, ch)) = setup_sink().await else {
+        return;
+    };
+
+    let base = minute_start(10);
+    sink.write_logs(&flip_order_logs(base))
+        .await
+        .expect("write_logs failed");
+
+    // Roll the order-state objects back to a release that predates them, with
+    // `dex_ohlc_1m` still recorded under its earlier definition.
+    for ddl in [
+        "DROP VIEW dex_ohlc_1m SYNC",
+        "DROP VIEW dex_order_events_mv SYNC",
+        "DROP TABLE dex_order_events SYNC",
+        "ALTER TABLE tidx_schema_objects DELETE WHERE name IN (\
+            'dex_order_events', 'dex_order_events_mv', 'dex_order_events_20261217_seed'\
+         ) SETTINGS mutations_sync = 1",
+        "INSERT INTO tidx_schema_objects (name, checksum, kind) \
+         VALUES ('dex_ohlc_1m', 'pre-order-events-definition', 'refreshable_materialized_view')",
+    ] {
+        ch.query(ddl)
+            .await
+            .unwrap_or_else(|e| panic!("failed to run `{ddl}`: {e}"));
+    }
+
+    sink.ensure_schema_only()
+        .await
+        .expect("schema upgrade failed");
+    assert_eq!(dex_order_events(&ch).await, expected_flip_order_events());
+
+    refresh_dex_ohlc(&ch).await;
+    let ask = 100_000.0 / 100_100.0;
+    assert_eq!(
+        dex_candles(&ch, DEX_TOKEN_A).await[1],
+        candle(base, 2, [ask, ask, ask, ask], 100_000_000, 100_100_000, 1)
+    );
+
+    ch.query("TRUNCATE TABLE dex_order_events SYNC")
+        .await
+        .expect("failed to truncate dex_order_events");
+    sink.repair_derived_backfill_gaps()
+        .await
+        .expect("derived repair failed");
+    assert_eq!(dex_order_events(&ch).await, expected_flip_order_events());
+}
+
+const DEX_TOKEN_A: Address = address!("0x20c0000000000000000000000000000000000a0a");
+const DEX_TOKEN_B: Address = address!("0x20c0000000000000000000000000000000000b0b");
+const DEX_MAKER: Address = address!("0x1111111111111111111111111111111111111111");
+const DEX_TAKER: Address = address!("0x2222222222222222222222222222222222222222");
+
+/// Start of the minute `minutes_ago` minutes back, inside `dex_ohlc_1m`'s
+/// rolling window.
+fn minute_start(minutes_ago: i64) -> chrono::DateTime<chrono::Utc> {
+    let now = chrono::Utc::now().timestamp();
+    chrono::DateTime::from_timestamp(now - now.rem_euclid(60) - minutes_ago * 60, 0).unwrap()
+}
+
+/// Two flip orders filled across four blocks, one minute apart from `base`:
+///
+/// - Order 1 (token A) is placed as a bid at tick 0 with flip tick 100. Each
+///   of its full fills flips it in place: to an ask at tick 100 (block 2),
+///   back to a bid at tick 0 (block 3), and to the ask again (block 4), where
+///   a partial fill later in the same block takes the ask.
+/// - Order 2 (token B) is placed as an ask at tick 20 with flip tick -30,
+///   flips to a bid at tick -30 (block 2), and is partially filled (block 3).
+fn flip_order_logs(base: chrono::DateTime<chrono::Utc>) -> Vec<LogRow> {
+    let blocks = [
+        vec![
+            order_placed(1, DEX_TOKEN_A, 100_000_000, true, 0, 100),
+            order_placed(2, DEX_TOKEN_B, 10_000_000, false, 20, -30),
+        ],
+        vec![
+            order_filled(1, 100_000_000, false),
+            order_flipped(1, DEX_TOKEN_A, 100_000_000, false, 100, 0),
+            order_filled(2, 10_000_000, false),
+            order_flipped(2, DEX_TOKEN_B, 10_000_000, true, -30, 20),
+        ],
+        vec![
+            order_filled(1, 100_000_000, false),
+            order_flipped(1, DEX_TOKEN_A, 100_000_000, true, 0, 100),
+            order_filled(2, 4_000_000, true),
+        ],
+        vec![
+            order_filled(1, 100_000_000, false),
+            order_flipped(1, DEX_TOKEN_A, 100_000_000, false, 100, 0),
+            order_filled(1, 50_000_000, true),
+        ],
+    ];
+    blocks
+        .into_iter()
+        .zip(1..)
+        .flat_map(|(events, block_num)| {
+            let block_timestamp = base + chrono::Duration::minutes(block_num - 1);
+            events.into_iter().zip(0..).map(move |(event, log_idx)| {
+                let topics = event.topics();
+                LogRow {
+                    block_num,
+                    block_timestamp,
+                    log_idx,
+                    tx_idx: 0,
+                    tx_hash: vec![block_num as u8; 32],
+                    address: STABLECOIN_DEX_ADDRESS.to_vec(),
+                    selector: Some(topics[0].to_vec()),
+                    topic0: Some(topics[0].to_vec()),
+                    topic1: topics.get(1).map(|topic| topic.to_vec()),
+                    topic2: topics.get(2).map(|topic| topic.to_vec()),
+                    topic3: topics.get(3).map(|topic| topic.to_vec()),
+                    data: event.data.to_vec(),
+                    is_virtual_forward: false,
+                }
+            })
+        })
+        .collect()
+}
+
+fn order_placed(
+    order_id: u128,
+    token: Address,
+    amount: u128,
+    is_bid: bool,
+    tick: i16,
+    flip_tick: i16,
+) -> LogData {
+    IStablecoinDEX::OrderPlaced {
+        orderId: order_id,
+        maker: DEX_MAKER,
+        token,
+        amount,
+        isBid: is_bid,
+        tick,
+        isFlipOrder: true,
+        flipTick: flip_tick,
+    }
+    .encode_log_data()
+}
+
+fn order_flipped(
+    order_id: u128,
+    token: Address,
+    amount: u128,
+    is_bid: bool,
+    tick: i16,
+    flip_tick: i16,
+) -> LogData {
+    IStablecoinDEX::OrderFlipped {
+        orderId: order_id,
+        maker: DEX_MAKER,
+        token,
+        amount,
+        isBid: is_bid,
+        tick,
+        flipTick: flip_tick,
+    }
+    .encode_log_data()
+}
+
+fn order_filled(order_id: u128, amount: u128, partial: bool) -> LogData {
+    IStablecoinDEX::OrderFilled {
+        orderId: order_id,
+        maker: DEX_MAKER,
+        taker: DEX_TAKER,
+        amountFilled: amount,
+        partialFill: partial,
+    }
+    .encode_log_data()
+}
+
+/// `(orderId, eventType, isBid, tick)` per row, in position order.
+fn expected_flip_order_events() -> Vec<(String, String, u64, i64)> {
+    [
+        ("1", "placed", 1, 0),
+        ("1", "flipped", 0, 100),
+        ("1", "flipped", 1, 0),
+        ("1", "flipped", 0, 100),
+        ("2", "placed", 0, 20),
+        ("2", "flipped", 1, -30),
+    ]
+    .map(|(order_id, event_type, is_bid, tick)| {
+        (order_id.to_string(), event_type.to_string(), is_bid, tick)
+    })
+    .to_vec()
+}
+
+async fn dex_order_events(ch: &TestClickHouse) -> Vec<(String, String, u64, i64)> {
+    let result = ch
+        .query_json(
+            "SELECT toString(orderId) AS orderId, eventType, isBid, tick \
+             FROM dex_order_events FINAL ORDER BY orderId, block_num, log_idx",
+        )
+        .await
+        .expect("dex_order_events query failed");
+    result["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["orderId"].as_str().unwrap().to_string(),
+                row["eventType"].as_str().unwrap().to_string(),
+                row["isBid"].as_u64().unwrap(),
+                row["tick"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+async fn refresh_dex_ohlc(ch: &TestClickHouse) {
+    ch.query("SYSTEM REFRESH VIEW dex_ohlc_1m")
+        .await
+        .expect("failed to refresh dex_ohlc_1m");
+    ch.query("SYSTEM WAIT VIEW dex_ohlc_1m")
+        .await
+        .expect("failed to wait for dex_ohlc_1m");
+}
+
+#[derive(Debug, PartialEq)]
+struct Candle {
+    bucket: i64,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    base_volume: String,
+    quote_volume: String,
+    fill_count: String,
+}
+
+/// The candle `minute` minutes after `base`, with `[open, high, low, close]`.
+fn candle(
+    base: chrono::DateTime<chrono::Utc>,
+    minute: i64,
+    [open, high, low, close]: [f64; 4],
+    base_volume: u128,
+    quote_volume: u128,
+    fill_count: u64,
+) -> Candle {
+    Candle {
+        bucket: (base + chrono::Duration::minutes(minute)).timestamp(),
+        open,
+        high,
+        low,
+        close,
+        base_volume: base_volume.to_string(),
+        quote_volume: quote_volume.to_string(),
+        fill_count: fill_count.to_string(),
+    }
+}
+
+async fn dex_candles(ch: &TestClickHouse, token: Address) -> Vec<Candle> {
+    let result = ch
+        .query_json(&format!(
+            "SELECT toUnixTimestamp(bucket) AS bucket, open, high, low, close, \
+             toString(base_volume) AS base_volume, toString(quote_volume) AS quote_volume, \
+             toString(fill_count) AS fill_count \
+             FROM dex_ohlc_1m WHERE token = '{}' ORDER BY bucket",
+            token.to_string().to_lowercase()
+        ))
+        .await
+        .expect("dex_ohlc_1m query failed");
+    result["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| Candle {
+            bucket: row["bucket"].as_i64().unwrap(),
+            open: row["open"].as_f64().unwrap(),
+            high: row["high"].as_f64().unwrap(),
+            low: row["low"].as_f64().unwrap(),
+            close: row["close"].as_f64().unwrap(),
+            base_volume: row["base_volume"].as_str().unwrap().to_string(),
+            quote_volume: row["quote_volume"].as_str().unwrap().to_string(),
+            fill_count: row["fill_count"].as_str().unwrap().to_string(),
+        })
+        .collect()
+}
+
 #[tokio::test]
 #[serial(clickhouse)]
 async fn test_sink_write_receipts() {
@@ -3081,6 +3954,67 @@ async fn test_backfill_restart_does_not_duplicate_present_blocks() {
         .await
         .expect("backfill rerun failed");
     assert_eq!(ch.table_count("blocks").await.unwrap(), 5001);
+}
+
+/// Rows written by realtime sync keep the decoder's JSON key order for
+/// `calls`, while PostgreSQL jsonb returns keys in its own order. Catch-up must
+/// treat those rows as already present instead of deleting and rewriting them.
+#[tokio::test]
+#[serial(clickhouse)]
+async fn test_backfill_keeps_present_txs_with_reordered_calls_keys() {
+    let Some((pool, sinks, _ch_sink, ch)) = setup_backfill().await else {
+        return;
+    };
+
+    let blocks = vec![make_block(1)];
+    let mut tx = make_tx(1, 0);
+    tx.tx_type = 0x76;
+    tx.calls = Some(serde_json::json!([
+        {"to": "0x2222222222222222222222222222222222222222", "value": "0x0", "input": "0xa9059cbb", "data": null}
+    ]));
+    let live_calls = tx.calls.as_ref().unwrap().to_string();
+    let txs = vec![tx];
+    let logs = vec![make_log(1, 0)];
+    // Realtime writes receipts enriched with their transaction's type.
+    let mut receipt = make_receipt(1, 0);
+    receipt.tx_type = Some(txs[0].tx_type);
+    let receipts = vec![receipt];
+
+    sinks
+        .write_all(&blocks, &txs, &logs, &receipts)
+        .await
+        .expect("dual write failed");
+    set_ch_backfill_cursor(&pool, TEST_CHAIN_ID, 0).await;
+
+    let conn = pool.get().await.unwrap();
+    let pg_calls: serde_json::Value = conn
+        .query_one("SELECT calls FROM txs WHERE block_num = 1", &[])
+        .await
+        .unwrap()
+        .get(0);
+    drop(conn);
+    assert_ne!(
+        pg_calls.to_string(),
+        live_calls,
+        "PostgreSQL should return calls with a different key order"
+    );
+
+    sinks
+        .backfill_clickhouse(TEST_CHAIN_ID)
+        .await
+        .expect("backfill failed");
+
+    let result = ch
+        .query_json("SELECT calls FROM txs WHERE block_num = 1")
+        .await
+        .unwrap();
+    let rows = result["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "transaction should not be duplicated");
+    assert_eq!(
+        rows[0]["calls"].as_str(),
+        Some(live_calls.as_str()),
+        "present transaction should not be rewritten by catch-up"
+    );
 }
 
 /// A failed chunk can leave only some rows for a block in a child table.

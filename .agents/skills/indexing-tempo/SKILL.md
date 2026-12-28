@@ -100,6 +100,7 @@ enabled = true
 port = 8080
 bind = "0.0.0.0"
 trusted_cidrs = ["100.64.0.0/10"]  # Tailscale, for admin ops (views)
+# trusted_proxies = ["10.0.0.0/8"] # Reverse proxies whose X-Forwarded-For is believed
 
 [prometheus]
 enabled = true
@@ -140,7 +141,8 @@ pg_password_env = "PG_PASSWORD"
 ├── enabled           bool      = true       Enable HTTP API
 ├── port              u16       = 8080       HTTP port
 ├── bind              string    = "0.0.0.0"  Bind address
-└── trusted_cidrs     string[]  = []         CIDRs for admin ops (view creation/deletion)
+├── trusted_cidrs     string[]  = ["127.0.0.1/32", "::1/128"]  CIDRs for admin ops (view creation/deletion)
+└── trusted_proxies   string[]  = []         Reverse proxies whose X-Forwarded-For is believed
 
 [prometheus]
 ├── enabled           bool      = true       Enable metrics endpoint

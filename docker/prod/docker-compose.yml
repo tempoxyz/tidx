@@ -1,9 +1,7 @@
 services:
   postgres:
-    # postgres:16 + pg_clickhouse (ClickHouse FDW), required for tiered
-    # queries (the default engine). Pinned unreleased-0.4 build published
-    # by .github/workflows/pg-clickhouse.yml.
-    image: ghcr.io/tempoxyz/pg_clickhouse:16-02505c4
+    # PostgreSQL 16 with pg_clickhouse for tiered queries.
+    image: ghcr.io/clickhouse/pg_clickhouse:16-0.11.1@sha256:3554aacf4435e32f332ea6d30f8531dd9501516c228e4c91d4b4686bf9cc8371
     environment:
       POSTGRES_USER: tidx
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tidx}
@@ -14,6 +12,7 @@ services:
       - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ../pg-clickhouse/pg_clickhouse--0.4--0.11.sql:/usr/share/postgresql/16/extension/pg_clickhouse--0.4--0.11.sql:ro
     command:
       - postgres
       - -c

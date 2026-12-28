@@ -90,7 +90,12 @@ async fn hold_query_permit_with(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
 
-    let response = next.run(request).await;
+    // The statement holds its own reference until PostgreSQL is done with it,
+    // which can be after the request itself has ended.
+    let permit = Arc::new(permit);
+    let response = crate::service::QUERY_PERMIT
+        .scope(permit.clone(), next.run(request))
+        .await;
     if response.body().size_hint().exact().is_none() {
         return response;
     }
@@ -115,7 +120,7 @@ struct Pending {
     /// Bytes handed to the connection so far.
     offset: usize,
     /// The query permit, until the response is sent or the deadline passes.
-    permit: Option<OwnedSemaphorePermit>,
+    permit: Option<Arc<OwnedSemaphorePermit>>,
 }
 
 /// A buffered response being sent. A timer releases its permit at the
@@ -133,7 +138,7 @@ fn lock(pending: &Mutex<Pending>) -> std::sync::MutexGuard<'_, Pending> {
 }
 
 impl Delivery {
-    fn start(bytes: Bytes, permit: OwnedSemaphorePermit, limits: DeliveryLimits) -> Self {
+    fn start(bytes: Bytes, permit: Arc<OwnedSemaphorePermit>, limits: DeliveryLimits) -> Self {
         let total = bytes.len();
         let pending = Arc::new(Mutex::new(Pending {
             bytes: Some(bytes),
@@ -548,7 +553,7 @@ mod tests {
     #[tokio::test]
     async fn delivery_below_minimum_rate_is_dropped() {
         let permits = Arc::new(Semaphore::new(1));
-        let permit = permits.clone().acquire_owned().await.unwrap();
+        let permit = Arc::new(permits.clone().acquire_owned().await.unwrap());
         let bytes = Bytes::from(vec![b'x'; 4 * 1024 * 1024]);
         let delivery = Delivery::start(bytes, permit, limits(Duration::from_millis(300)));
         let mut stream = Box::pin(delivery.into_stream());
@@ -563,7 +568,7 @@ mod tests {
     #[tokio::test]
     async fn delivery_above_minimum_rate_finishes_past_deadline() {
         let permits = Arc::new(Semaphore::new(1));
-        let permit = permits.clone().acquire_owned().await.unwrap();
+        let permit = Arc::new(permits.clone().acquire_owned().await.unwrap());
         let bytes = Bytes::from(vec![b'x'; 1024 * 1024]);
         let delivery = Delivery::start(bytes, permit, limits(Duration::from_millis(300)));
         let mut stream = Box::pin(delivery.into_stream());

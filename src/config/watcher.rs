@@ -8,7 +8,7 @@ use tokio::sync::{RwLock, mpsc};
 use tracing::{error, info, warn};
 
 use super::{ChainConfig, Config, HttpConfig};
-use crate::api::{SharedTrustedCidrs, parse_cidrs};
+use crate::api::{SharedTrustedNetworks, TrustedNetworks};
 
 pub type SharedHttpConfig = Arc<RwLock<HttpConfig>>;
 
@@ -20,7 +20,7 @@ pub struct NewChainEvent {
 pub struct ConfigWatcher {
     config_path: PathBuf,
     http_config: SharedHttpConfig,
-    trusted_cidrs: SharedTrustedCidrs,
+    trusted_networks: SharedTrustedNetworks,
     chain_tx: mpsc::Sender<NewChainEvent>,
     known_chain_ids: Arc<RwLock<HashSet<u64>>>,
 }
@@ -33,12 +33,12 @@ impl ConfigWatcher {
     ) -> Result<Self> {
         let known_chain_ids: HashSet<u64> =
             initial_config.chains.iter().map(|c| c.chain_id).collect();
-        let trusted_cidrs = parse_cidrs(&initial_config.http.trusted_cidrs)?;
+        let trusted_networks = TrustedNetworks::from_config(&initial_config.http)?;
 
         Ok(Self {
             config_path,
             http_config: Arc::new(RwLock::new(initial_config.http.clone())),
-            trusted_cidrs: Arc::new(std::sync::RwLock::new(trusted_cidrs)),
+            trusted_networks: Arc::new(std::sync::RwLock::new(trusted_networks)),
             chain_tx,
             known_chain_ids: Arc::new(RwLock::new(known_chain_ids)),
         })
@@ -48,14 +48,14 @@ impl ConfigWatcher {
         Arc::clone(&self.http_config)
     }
 
-    pub fn trusted_cidrs(&self) -> SharedTrustedCidrs {
-        Arc::clone(&self.trusted_cidrs)
+    pub fn trusted_networks(&self) -> SharedTrustedNetworks {
+        Arc::clone(&self.trusted_networks)
     }
 
     pub fn start(self) -> Result<()> {
         let config_path = self.config_path.clone();
         let http_config = self.http_config.clone();
-        let trusted_cidrs = self.trusted_cidrs.clone();
+        let trusted_networks = self.trusted_networks.clone();
         let chain_tx = self.chain_tx.clone();
         let known_chain_ids = self.known_chain_ids.clone();
 
@@ -96,7 +96,7 @@ impl ConfigWatcher {
                             if let Err(e) = reload_config(
                                 &config_path,
                                 &http_config,
-                                &trusted_cidrs,
+                                &trusted_networks,
                                 &chain_tx,
                                 &known_chain_ids,
                             ).await {
@@ -115,12 +115,12 @@ impl ConfigWatcher {
 async fn reload_config(
     config_path: &PathBuf,
     http_config: &SharedHttpConfig,
-    trusted_cidrs: &SharedTrustedCidrs,
+    trusted_networks: &SharedTrustedNetworks,
     chain_tx: &mpsc::Sender<NewChainEvent>,
     known_chain_ids: &Arc<RwLock<HashSet<u64>>>,
 ) -> Result<()> {
     let new_config = Config::load(config_path)?;
-    let new_trusted_cidrs = parse_cidrs(&new_config.http.trusted_cidrs)?;
+    let new_trusted_networks = TrustedNetworks::from_config(&new_config.http)?;
 
     {
         let mut http = http_config.write().await;
@@ -128,10 +128,10 @@ async fn reload_config(
     }
 
     {
-        let mut cidrs = trusted_cidrs
+        let mut networks = trusted_networks
             .write()
-            .map_err(|_| anyhow::anyhow!("trusted CIDR lock poisoned"))?;
-        *cidrs = new_trusted_cidrs;
+            .map_err(|_| anyhow::anyhow!("trusted network lock poisoned"))?;
+        *networks = new_trusted_networks;
     }
 
     let mut known = known_chain_ids.write().await;
@@ -175,5 +175,69 @@ mod tests {
         let result = ConfigWatcher::new(PathBuf::from("config.toml"), &config, chain_tx);
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_new_rejects_invalid_trusted_proxy() {
+        let config = Config {
+            http: HttpConfig {
+                trusted_proxies: vec!["100.64.0.0/33".to_string()],
+                ..Default::default()
+            },
+            prometheus: PrometheusConfig::default(),
+            chains: vec![],
+        };
+        let (chain_tx, _chain_rx) = mpsc::channel(1);
+
+        let result = ConfigWatcher::new(PathBuf::from("config.toml"), &config, chain_tx);
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_reload_updates_trusted_networks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let write_config = |http: &str| {
+            std::fs::write(
+                &path,
+                format!(
+                    "[http]\n{http}\n\n[[chains]]\nname = \"test\"\nchain_id = 1\nrpc_url = \"http://localhost:8545\"\n\n[chains.postgres]\nurl = \"postgres://tidx@localhost/tidx\"\n"
+                ),
+            )
+            .unwrap();
+        };
+        write_config("trusted_cidrs = [\"127.0.0.1/32\"]\ntrusted_proxies = [\"10.0.0.0/8\"]");
+        let config = Config::load(&path).unwrap();
+        let (chain_tx, _chain_rx) = mpsc::channel(1);
+        let watcher = ConfigWatcher::new(path.clone(), &config, chain_tx.clone()).unwrap();
+        let networks = watcher.trusted_networks();
+        let known = Arc::new(RwLock::new(HashSet::from([1])));
+
+        write_config("trusted_cidrs = [\"100.64.0.0/10\"]\ntrusted_proxies = [\"192.168.0.0/16\"]");
+        reload_config(&path, &watcher.http_config(), &networks, &chain_tx, &known)
+            .await
+            .unwrap();
+        {
+            let networks = networks.read().unwrap();
+            assert!(networks.is_admin(&"100.64.0.1".parse().unwrap()));
+            assert!(!networks.is_admin(&"127.0.0.1".parse().unwrap()));
+            assert!(networks.is_proxy(&"192.168.1.1".parse().unwrap()));
+            assert!(!networks.is_proxy(&"10.0.0.1".parse().unwrap()));
+        }
+
+        // An invalid list keeps the previous configuration.
+        write_config("trusted_proxies = [\"100.64.0.0/33\"]");
+        assert!(
+            reload_config(&path, &watcher.http_config(), &networks, &chain_tx, &known)
+                .await
+                .is_err()
+        );
+        assert!(
+            networks
+                .read()
+                .unwrap()
+                .is_proxy(&"192.168.1.1".parse().unwrap())
+        );
     }
 }

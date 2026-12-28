@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Args as ClapArgs;
-use metrics_exporter_prometheus::PrometheusBuilder;
+use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
@@ -64,11 +64,25 @@ pub(crate) fn start_prometheus(config: &Config) -> Result<()> {
         let metrics_addr: SocketAddr =
             format!("{}:{}", config.http.bind, config.prometheus.port).parse()?;
         info!(addr = %metrics_addr, "Starting Prometheus metrics server");
-        PrometheusBuilder::new()
+        prometheus_builder()?
             .with_http_listener(metrics_addr)
             .install()?;
     }
     Ok(())
+}
+
+/// Bucket bounds in seconds for every `*_duration_seconds` histogram, so
+/// they export as Prometheus histograms (`_bucket` series) that
+/// `histogram_quantile` can read, rather than as summaries.
+const DURATION_BUCKETS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+];
+
+fn prometheus_builder() -> Result<PrometheusBuilder> {
+    Ok(PrometheusBuilder::new().set_buckets_for_metric(
+        Matcher::Suffix("_duration_seconds".to_string()),
+        DURATION_BUCKETS,
+    )?)
 }
 
 /// A shutdown channel that fires on SIGTERM or SIGINT.
@@ -150,7 +164,7 @@ async fn run_with_role(args: Args, role: Role) -> Result<()> {
 
     if !args.no_watch {
         let watcher = ConfigWatcher::new(args.config.clone(), &config, chain_tx)?;
-        let trusted_cidrs = watcher.trusted_cidrs();
+        let trusted_networks = watcher.trusted_networks();
         watcher.start()?;
 
         if config.http.enabled && default_chain_id != 0 {
@@ -162,7 +176,7 @@ async fn run_with_role(args: Args, role: Role) -> Result<()> {
                 broadcaster.clone(),
                 Arc::clone(&clickhouse_configs),
                 Arc::clone(&clickhouse_engines),
-                trusted_cidrs,
+                trusted_networks,
                 api_mode,
                 api::ApiLimits::from(&config.http),
             );
@@ -234,8 +248,8 @@ async fn run_with_role(args: Args, role: Role) -> Result<()> {
         // hot-reload path does: ClickHouse engines are registered by each
         // sync task after its schema setup, so a snapshot taken here would
         // leave engine=clickhouse unavailable.
-        let trusted_cidrs: api::SharedTrustedCidrs = Arc::new(std::sync::RwLock::new(
-            api::parse_cidrs(&config.http.trusted_cidrs)?,
+        let trusted_networks: api::SharedTrustedNetworks = Arc::new(std::sync::RwLock::new(
+            api::TrustedNetworks::from_config(&config.http)?,
         ));
         let router = api::router_shared_with_mode(
             Arc::clone(&pools),
@@ -243,7 +257,7 @@ async fn run_with_role(args: Args, role: Role) -> Result<()> {
             broadcaster.clone(),
             Arc::clone(&clickhouse_configs),
             Arc::clone(&clickhouse_engines),
-            trusted_cidrs,
+            trusted_networks,
             api_mode,
             api::ApiLimits::from(&config.http),
         );
@@ -302,7 +316,7 @@ async fn initialize_chain(
 
     // Seed in-memory watermarks and row counts from existing DB data
     // so that status display is accurate immediately after restart.
-    seed_metrics_from_db(&throttled_pool.pool).await;
+    seed_metrics_from_db(chain.chain_id, &throttled_pool.pool).await;
 
     // Store ClickHouse config for this chain (if enabled)
     if let Some(ref ch_config) = chain.clickhouse {
@@ -354,7 +368,7 @@ fn spawn_sync_engine(
 
     tokio::spawn(async move {
         // Build SinkSet with PG (always) + optional ClickHouse direct-write sink
-        let mut sinks = SinkSet::new(throttled_pool.inner().clone());
+        let mut sinks = SinkSet::new(throttled_pool.inner().clone()).with_chain_id(chain.chain_id);
         let mut derived_repair_sink = None;
 
         if let Some(ref ch_config) = chain.clickhouse {
@@ -384,8 +398,10 @@ fn spawn_sync_engine(
                         ch_config.user.as_deref(),
                         ch_password.as_deref(),
                     )
-                    .map(|sink| sink.with_replicated_database(ch_config.replicated_database))
-                    {
+                    .map(|sink| {
+                        sink.with_replicated_database(ch_config.replicated_database)
+                            .with_chain_id(chain.chain_id)
+                    }) {
                         Ok(ch_sink) => match initialize_clickhouse_schema(
                             &ch_sink,
                             &chain.name,
@@ -433,7 +449,7 @@ fn spawn_sync_engine(
                                         "ClickHouse startup derived table repair disabled"
                                     );
                                 }
-                                seed_metrics_from_clickhouse(&ch_sink).await;
+                                seed_metrics_from_clickhouse(chain.chain_id, &ch_sink).await;
                                 sinks = sinks.with_clickhouse(ch_sink);
 
                                 // Tiered storage: pg_clickhouse foreign tables
@@ -449,12 +465,42 @@ fn spawn_sync_engine(
                                         ch_config.user.clone(),
                                         ch_password.clone(),
                                     );
-                                    let result = match (target, chain.api_pg_role()) {
-                                        (Ok(target), Ok(api_role)) => {
+                                    // The API role's mapping carries the API
+                                    // ClickHouse user (read-only in production),
+                                    // never the writer: without its credentials
+                                    // the role gets no mapping.
+                                    let api = chain.api_pg_role().map(|role| {
+                                        role.map(|role| {
+                                            let api_target = ch_config
+                                                .api_credentials()
+                                                .and_then(|(user, password)| {
+                                                    db::tiered::FdwTarget::new(
+                                                        fdw_url,
+                                                        database.clone(),
+                                                        user,
+                                                        password,
+                                                    )
+                                                })
+                                                .inspect_err(|e| {
+                                                    warn!(
+                                                        error = %e,
+                                                        chain = %chain.name,
+                                                        role = %role,
+                                                        "No ClickHouse credentials for the API role; \
+                                                         its tiered cold reads will fail"
+                                                    );
+                                                })
+                                                .ok();
+                                            (role, api_target)
+                                        })
+                                    });
+                                    let result = match (target, api) {
+                                        (Ok(target), Ok(api)) => {
                                             db::tiered::bootstrap(
                                                 throttled_pool.inner(),
                                                 &target,
-                                                api_role.as_deref(),
+                                                api.as_ref()
+                                                    .map(|(role, t)| (role.as_str(), t.as_ref())),
                                                 chain.chain_id,
                                             )
                                             .await
@@ -603,27 +649,37 @@ fn spawn_sync_engine(
             }
         }
 
-        // Create sync engine with throttled pool and configured sinks (retry on transient RPC failures)
-        let mut engine = loop {
-            match SyncEngine::new(throttled_pool.clone(), sinks.clone(), &rpc_url).await {
-                Ok(e) => {
-                    break e
-                        .with_broadcaster(broadcaster)
+        // Retry engine startup without spawning the maintenance workers a second time.
+        let mut attempt = 0u32;
+        loop {
+            let run_shutdown = shutdown_rx.resubscribe();
+            let engine = tokio::select! {
+                biased;
+                _ = shutdown_rx.recv() => return,
+                engine = SyncEngine::new(throttled_pool.clone(), sinks.clone(), &rpc_url) => engine,
+            };
+            let result = match engine {
+                Ok(engine) => {
+                    engine
+                        .with_broadcaster(broadcaster.clone())
                         .with_batch_size(chain.batch_size)
                         .with_concurrency(chain.concurrency)
                         .with_backfill_first(backfill_first && chain.retention.is_none())
                         .with_gapfill_enabled(chain.retention.is_none())
-                        .with_trust_rpc(trust_rpc);
+                        .with_trust_rpc(trust_rpc)
+                        .run(run_shutdown)
+                        .await
                 }
-                Err(e) => {
-                    warn!(error = %e, chain = %chain.name, "Failed to create sync engine, retrying in 10s");
-                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                }
+                Err(error) => Err(error),
+            };
+            let Err(error) = result else { return };
+            let delay = retry_delay_secs(attempt, 30);
+            attempt = attempt.saturating_add(1);
+            warn!(%error, chain = %chain.name, retry_in_secs = delay, "Sync engine failed, retrying");
+            tokio::select! {
+                _ = shutdown_rx.recv() => return,
+                () = tokio::time::sleep(std::time::Duration::from_secs(delay)) => {}
             }
-        };
-
-        if let Err(e) = engine.run(shutdown_rx).await {
-            error!(error = %e, chain = %chain.name, "Sync engine failed");
         }
     });
 }
@@ -729,14 +785,14 @@ async fn run_clickhouse_derived_repair_loop(sink: ClickHouseSink, chain_name: St
 }
 
 /// Seed in-memory ClickHouse watermarks and row counts from existing data.
-async fn seed_metrics_from_clickhouse(sink: &ClickHouseSink) {
+async fn seed_metrics_from_clickhouse(chain_id: u64, sink: &ClickHouseSink) {
     for table in ["blocks", "txs", "logs", "receipts"] {
         if let Ok(Some(max)) = sink.max_block_in_table(table).await {
-            tidx::metrics::update_sink_watermark("clickhouse", table, max);
+            tidx::metrics::update_sink_watermark(chain_id, "clickhouse", table, max);
         }
         if let Ok(count) = sink.row_count(table).await {
             if count > 0 {
-                tidx::metrics::increment_sink_row_count("clickhouse", table, count);
+                tidx::metrics::increment_sink_row_count(chain_id, "clickhouse", table, count);
             }
         }
     }
@@ -744,7 +800,7 @@ async fn seed_metrics_from_clickhouse(sink: &ClickHouseSink) {
 
 /// Seed in-memory watermarks and row counts from existing database data.
 /// Uses index-only scans for watermarks (instant) and pg_stat for approximate row counts.
-async fn seed_metrics_from_db(pool: &tidx::db::Pool) {
+async fn seed_metrics_from_db(chain_id: u64, pool: &tidx::db::Pool) {
     let Ok(conn) = pool.get().await else { return };
 
     // Seed watermarks: MAX(block_num) per table (fast, index-only scans)
@@ -757,7 +813,7 @@ async fn seed_metrics_from_db(pool: &tidx::db::Pool) {
         let query = format!("SELECT MAX({col}) FROM {table}");
         if let Ok(row) = conn.query_one(&query, &[]).await {
             if let Some(max) = row.get::<_, Option<i64>>(0) {
-                tidx::metrics::update_sink_watermark("postgres", table, max);
+                tidx::metrics::update_sink_watermark(chain_id, "postgres", table, max);
             }
         }
     }
@@ -769,7 +825,7 @@ async fn seed_metrics_from_db(pool: &tidx::db::Pool) {
             let table: String = row.get(0);
             let count: i64 = row.get(1);
             if count > 0 {
-                tidx::metrics::increment_sink_row_count("postgres", &table, count as u64);
+                tidx::metrics::increment_sink_row_count(chain_id, "postgres", &table, count as u64);
             }
         }
     }
@@ -778,6 +834,41 @@ async fn seed_metrics_from_db(pool: &tidx::db::Pool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duration_metrics_export_histogram_buckets() {
+        let recorder = prometheus_builder().unwrap().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            let latency = std::time::Duration::from_millis(7_000);
+            tidx::metrics::record_rpc_request("eth_getBlockByNumber", latency, true);
+            tidx::metrics::record_query_duration(latency);
+            tidx::metrics::record_clickhouse_query(latency, true);
+        });
+        let rendered = recorder.handle().render();
+
+        // The series the shipped latency alerts read with histogram_quantile.
+        for name in [
+            "tidx_rpc_request_duration_seconds",
+            "tidx_query_duration_seconds",
+            "tidx_clickhouse_query_duration_seconds",
+        ] {
+            assert!(
+                rendered.contains(&format!("# TYPE {name} histogram")),
+                "{name} is not a histogram:\n{rendered}"
+            );
+            for le in ["5", "10"] {
+                let bucket = rendered
+                    .lines()
+                    .find(|line| {
+                        line.starts_with(&format!("{name}_bucket{{"))
+                            && line.contains(&format!("le=\"{le}\""))
+                    })
+                    .unwrap_or_else(|| panic!("{name} has no le={le} bucket:\n{rendered}"));
+                let expected = if le == "5" { " 0" } else { " 1" };
+                assert!(bucket.ends_with(expected), "{bucket}");
+            }
+        }
+    }
 
     #[test]
     fn retry_delay_backs_off_until_cap() {

@@ -1,17 +1,21 @@
+mod numeric;
+
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use serde::Serialize;
+use sqlparser::dialect::GenericDialect;
+use std::sync::Arc;
 use std::task::Poll;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_postgres::error::SqlState;
-use tokio_postgres::types::{ToSql, Type};
+use tokio_postgres::types::{FromSql, ToSql, Type};
 
 use crate::db::Pool;
 use crate::metrics;
 use crate::query::{
-    EventSignature, HARD_LIMIT_MAX, apply_event_signature_ctes_postgres,
-    apply_event_signature_ctes_tiered, plan_tiered_split, validate_query,
+    EventSignature, HARD_LIMIT_MAX, TieredSplit, apply_event_signature_ctes_postgres,
+    apply_event_signature_ctes_tiered, plan_tiered_split, prepare_blocking, validate_query,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,7 +95,7 @@ pub async fn get_all_status(pool: &Pool) -> Result<Vec<SyncStatus>> {
             // Blocks at or below the prune floor were intentionally dropped.
             let backfill_remaining = match backfill_num {
                 None => synced_num.saturating_sub(1 + pruned_below).max(0),
-                Some(n) => n.saturating_sub(pruned_below).max(0),
+                Some(n) => n.saturating_sub(1 + pruned_below).max(0),
             };
 
             let sync_rate = started_at.and_then(|started| {
@@ -175,6 +179,7 @@ impl From<crate::clickhouse::QueryResult> for QueryResult {
     }
 }
 
+#[derive(Clone)]
 pub struct QueryOptions {
     pub timeout_ms: u64,
     pub limit: i64,
@@ -190,7 +195,26 @@ impl Default for QueryOptions {
 }
 
 const MAX_QUERY_RESULT_BYTES: usize = 10 * 1024 * 1024;
+
+/// Most bytes PostgreSQL may send for one result, counted by wire length. It
+/// bounds the bytes read for cells the response may drop, such as arrays and
+/// `jsonb`, which format as null. It is larger than [`MAX_QUERY_RESULT_BYTES`]
+/// because such cells are not returned.
+const MAX_QUERY_WIRE_BYTES: usize = 4 * MAX_QUERY_RESULT_BYTES;
 const MAX_CELL_BYTES: usize = 1024 * 1024;
+
+/// Text PostgreSQL puts in the error that [`bound_row_size`] raises for a row
+/// over [`MAX_QUERY_RESULT_BYTES`]. [`is_row_too_large`] looks for it.
+const ROW_TOO_LARGE_MARKER: &str = "tidx_row_too_large";
+
+/// Alias of the subquery [`bound_row_size`] wraps around a public query.
+const BOUNDED_ROW_ALIAS: &str = "tidx_bounded_row";
+
+/// Most cells (rows times columns) one result may hold: [`HARD_LIMIT_MAX`] rows
+/// of 100 columns, above the widest core table. Even an empty cell keeps a
+/// `serde_json::Value` (up to 72 bytes) alive for the whole request, so the
+/// byte budget alone would let a result hold millions of them.
+const MAX_QUERY_CELLS: usize = 1_000_000;
 
 #[derive(Debug, thiserror::Error)]
 enum PostgresQueryFailure {
@@ -211,7 +235,8 @@ pub async fn execute_query_postgres(
     signatures: &[&str],
     options: &QueryOptions,
 ) -> Result<QueryResult> {
-    PostgresQuery::new(sql, signatures, options)?
+    PostgresQuery::prepare(sql, signatures, options)
+        .await?
         .execute(pool, &[], options)
         .await
 }
@@ -231,14 +256,32 @@ impl PostgresQuery {
         // Validate query (after CTE wrapping so signature-derived table names are valid)
         validate_query(&sql)?;
 
+        // A trailing `;` would end up before the LIMIT appended below.
+        let sql = crate::query::trim_statement_delimiters(&sql, &GenericDialect {})?;
+
         // Add LIMIT if not present (AST-based detection to avoid string matching bypass)
-        let sql = append_limit_if_missing(&sql, options.limit);
+        let sql = append_limit_if_missing(sql, options.limit);
 
         // Convert '0x...' hex literals to '\x...' bytea literals for PostgreSQL
         // Only replace hex values (40+ chars), not short '0x' prefixes used in concat()
         let sql = crate::query::convert_hex_literals_postgres(&sql);
 
+        // Check that the rewrites (LIMIT, hex literals) left nothing that
+        // PostgreSQL lexes differently from the validator. The full check ran
+        // above: the appended LIMIT comes from the caller's options and may
+        // exceed the cap on user-written limits.
+        crate::query::reject_postgres_lexer_mismatches(&sql)?;
+
         Ok(Self { sql })
+    }
+
+    /// [`Self::new`] on the blocking pool, for async callers.
+    pub async fn prepare(sql: &str, signatures: &[&str], options: &QueryOptions) -> Result<Self> {
+        let options = options.clone();
+        prepare_blocking(sql, signatures, move |sql, signatures| {
+            Self::new(sql, signatures, &options)
+        })
+        .await
     }
 
     /// The rewritten SQL that runs on PostgreSQL.
@@ -259,9 +302,7 @@ impl PostgresQuery {
 
 /// ClickHouse settings for public queries (native `engine=clickhouse` and the
 /// tiered cold arm): ISO timestamps for [`normalize_datetime_columns`].
-/// 64-bit+ integers keep ClickHouse's default quoting (exact strings;
-/// unquoted UInt256 would parse lossily as f64) — [`normalize_cold_result`]
-/// then converts per column type for the tiered cold arm.
+/// The shared response decoder preserves wide integers under either quoting setting.
 const CH_QUERY_SETTINGS: &[(&str, &str)] = &[
     ("date_time_output_format", "iso"),
     // No `final = 1`: reads match the native ClickHouse engine's semantics
@@ -325,9 +366,7 @@ fn normalize_datetime_columns(result: &mut crate::clickhouse::QueryResult) {
 ///
 /// - `Int64`/`UInt64`: quoted string → JSON number (PG int8 is a number);
 /// - `DateTime*`: see [`normalize_datetime_columns`];
-/// - `(U)Int128`/`(U)Int256`: PG NUMERIC parity — decimal string when the
-///   value fits [`rust_decimal::Decimal`], else NULL (PG's formatter nulls
-///   values past Decimal's 96-bit mantissa, see [`try_format_column_json`]);
+/// - Wider integers already have the exact decimal string used for PG NUMERIC.
 /// - `selector_null_cols` (projection indexes): '' → NULL, undoing the
 ///   ClickHouse sink's empty-string encoding of PG NULL selectors.
 fn normalize_cold_result(
@@ -348,12 +387,10 @@ fn normalize_cold_result(
         enum Kind {
             Int64,
             UInt64,
-            BigNum,
         }
         let kind = match ch_base_type(ty) {
             "Int64" => Kind::Int64,
             "UInt64" => Kind::UInt64,
-            "Int128" | "UInt128" | "Int256" | "UInt256" => Kind::BigNum,
             _ => continue,
         };
         for row in &mut result.rows {
@@ -371,12 +408,6 @@ fn normalize_cold_result(
                     if let Ok(v) = s.parse::<u64>() {
                         *cell = serde_json::Value::Number(v.into());
                     }
-                }
-                Kind::BigNum => {
-                    *cell = match s.parse::<rust_decimal::Decimal>() {
-                        Ok(v) => serde_json::Value::String(v.to_string()),
-                        Err(_) => serde_json::Value::Null,
-                    };
                 }
             }
         }
@@ -426,24 +457,60 @@ pub async fn execute_query_tiered(
     signatures: &[&str],
     options: &QueryOptions,
 ) -> Result<QueryResult> {
+    with_request_deadline(
+        options,
+        execute_query_tiered_inner(pool, clickhouse, chain_id, sql, signatures, options),
+    )
+    .await
+}
+
+async fn execute_query_tiered_inner(
+    pool: &Pool,
+    clickhouse: Option<&crate::clickhouse::ClickHouseEngine>,
+    chain_id: u64,
+    sql: &str,
+    signatures: &[&str],
+    options: &QueryOptions,
+) -> Result<QueryResult> {
+    // The keyword check, the split planner and the hot-window check parse the
+    // raw input, partly on this worker: bound it before any of them runs.
+    crate::query::check_event_signature_limits(sql, signatures)?;
     // Parts of this query may run natively on ClickHouse, which only applies
     // the ClickHouse validator: keep PostgreSQL's session-keyword rule.
     crate::query::reject_postgres_session_keywords(sql)?;
+    // Keep its lexer checks too, so a query the PostgreSQL path rejects can't
+    // run there instead.
+    crate::query::reject_postgres_lexer_mismatches(sql)?;
+    // ClickHouse rejects backslashes in quoted identifiers, so such a query
+    // can't run natively there: read the archive through pg_clickhouse.
+    let native_ok = !sql.contains('\\')
+        || prepare_blocking(sql, signatures, |sql, _| {
+            Ok(crate::query::reject_clickhouse_backslash_identifiers(sql).is_ok())
+        })
+        .await?;
     let crate::db::tiered::PruneBoundary {
         boundary,
         boundary_ts,
         tip,
-    } = crate::db::tiered::fetch_prune_boundary(pool, chain_id).await?;
+    } = within_query_timeout(
+        options,
+        crate::db::tiered::fetch_prune_boundary(pool, chain_id),
+    )
+    .await?;
     if boundary <= 0 {
         // Nothing pruned yet: full history is hot in PostgreSQL.
         let mut result = execute_query_postgres(pool, sql, signatures, options).await?;
         result.engine = Some("tiered".to_string());
         return Ok(result);
     }
-    match try_execute_tiered_split(pool, clickhouse, boundary, sql, signatures, options).await? {
+    match try_execute_tiered_split(
+        pool, clickhouse, native_ok, boundary, sql, signatures, options,
+    )
+    .await?
+    {
         Some(result) => Ok(result),
         None => {
-            let hot = crate::query::hot_window_confinement(sql, boundary, boundary_ts);
+            let hot = crate::query::hot_window_confinement(sql, boundary, boundary_ts, signatures);
             let hot_on_pg = match &hot {
                 Some(hw) => clickhouse.is_none() || !hot_query_prefers_clickhouse(hw, tip),
                 None => false,
@@ -451,7 +518,35 @@ pub async fn execute_query_tiered(
             if hot_on_pg {
                 // Every scan is provably above the prune boundary and
                 // index-friendly: plain PostgreSQL serves it whole.
-                let mut result = execute_query_postgres(pool, sql, signatures, options).await?;
+                let start = Instant::now();
+                let mut result = match execute_query_postgres(pool, sql, signatures, options).await
+                {
+                    Ok(result) => result,
+                    // A split query would have degraded to the archive; only
+                    // the split's shapes read the same through pg_clickhouse.
+                    Err(e)
+                        if clickhouse.is_some()
+                            && !native_ok
+                            && is_retryable_hot_postgres_failure(&e) =>
+                    {
+                        let Some(selector_null_cols) =
+                            split_selector_null_cols(sql, signatures).await?
+                        else {
+                            return Err(e);
+                        };
+                        degrade_split_to_fdw(
+                            pool,
+                            sql,
+                            signatures,
+                            &selector_null_cols,
+                            e,
+                            options,
+                            start,
+                        )
+                        .await?
+                    }
+                    Err(e) => return Err(e),
+                };
                 result.engine = Some("tiered".to_string());
                 return Ok(result);
             }
@@ -460,7 +555,7 @@ pub async fn execute_query_tiered(
             // sorts/aggregates, no FDW row transfer), with fallback when
             // ClickHouse fails (e.g. bare UNION, timestamp literals).
             let start = Instant::now();
-            let native = match clickhouse {
+            let native = match clickhouse.filter(|_| native_ok) {
                 Some(ch) => Some(
                     ch.query_user_with_settings(
                         sql,
@@ -508,9 +603,23 @@ pub async fn execute_query_tiered(
                     Ok(result)
                 }
                 None => {
-                    let mut result =
-                        execute_query_postgres_via_clickhouse(pool, sql, signatures, options)
-                            .await?;
+                    // Native ClickHouse can't run it: a hot-window aggregate
+                    // goes to plain PostgreSQL, as after a native failure.
+                    let mut result = if hot.is_some() {
+                        execute_query_postgres(pool, sql, signatures, options).await?
+                    } else {
+                        let mut result =
+                            execute_query_postgres_via_clickhouse(pool, sql, signatures, options)
+                                .await?;
+                        // A split shape native ClickHouse can't run: restore
+                        // NULL selectors as its cold arm would have.
+                        if clickhouse.is_some()
+                            && let Some(cols) = split_selector_null_cols(sql, signatures).await?
+                        {
+                            restore_null_selectors(&mut result, &cols);
+                        }
+                        result
+                    };
                     result.engine = Some("tiered".to_string());
                     Ok(result)
                 }
@@ -523,6 +632,7 @@ pub async fn execute_query_tiered(
 async fn try_execute_tiered_split(
     pool: &Pool,
     clickhouse: Option<&crate::clickhouse::ClickHouseEngine>,
+    cold_runs: bool,
     boundary: i64,
     sql: &str,
     signatures: &[&str],
@@ -530,25 +640,15 @@ async fn try_execute_tiered_split(
 ) -> Result<Option<QueryResult>> {
     let start = Instant::now();
 
-    let mut events = Vec::with_capacity(signatures.len());
-    for sig in signatures {
-        // Let the fallback path surface signature parse errors.
-        let Ok(parsed) = EventSignature::parse(sig) else {
-            return Ok(None);
-        };
-        events.push(parsed);
-    }
-    let Some(plan) = plan_tiered_split(sql, &events) else {
+    // Without a native cold arm (cold_runs false), the hot arm alone serves
+    // a page it fills; anything else goes to the fallback.
+    let Some(plan) = prepare_blocking(sql, signatures, |sql, signatures| {
+        Ok(plan_validated_tiered_split(sql, signatures))
+    })
+    .await?
+    else {
         return Ok(None);
     };
-    // Mirror the fallback's raw-SQL gates (LIMIT ALL, length, …): the arms
-    // re-emit SQL from the AST, which would otherwise erase them.
-    if apply_event_signature_ctes_tiered(sql, signatures)
-        .and_then(|s| validate_query(&s))
-        .is_err()
-    {
-        return Ok(None);
-    }
     // Plain PG errors when an explicit SQL LIMIT streams more rows than the
     // API cap; the split would silently cap. Let the fallback decide.
     if plan.sql_limit.is_some_and(|l| l > options.limit) {
@@ -571,7 +671,7 @@ async fn try_execute_tiered_split(
     let (hot, cold) = if plan.cold_leads {
         // Ascending order: cold (ClickHouse) rows sort first. Run both arms
         // concurrently; cold may fill the page, hot back-fills the rest.
-        let Some(ch) = clickhouse else {
+        let Some(ch) = clickhouse.filter(|_| cold_runs) else {
             return Ok(None);
         };
         let cold_sql = plan.arm_sql(false, boundary, Some(eff_limit));
@@ -581,16 +681,30 @@ async fn try_execute_tiered_split(
             timeout_ms,
             limit: options.limit,
         };
-        let (cold, hot) = tokio::join!(
-            ch.query_user_with_settings(
-                &cold_sql,
-                signatures,
-                timeout_ms,
-                eff_limit.max(1),
-                CH_QUERY_SETTINGS,
-            ),
-            execute_query_postgres(pool, &hot_sql, signatures, &hot_options),
+        let cold_query = ch.query_user_with_settings(
+            &cold_sql,
+            signatures,
+            timeout_ms,
+            eff_limit.max(1),
+            CH_QUERY_SETTINGS,
         );
+        let hot_query = reserve_for_degrade(execute_query_postgres(
+            pool,
+            &hot_sql,
+            signatures,
+            &hot_options,
+        ));
+        let (mut cold_query, mut hot_query) = (Box::pin(cold_query), Box::pin(hot_query));
+        // Handle the hot arm as soon as it settles, so a hot failure degrades
+        // to the archive at once instead of first waiting out the cold arm.
+        let cold_done = tokio::select! {
+            hot = &mut hot_query => Err(hot),
+            cold = &mut cold_query => Ok(cold),
+        };
+        let (cold, hot) = match cold_done {
+            Ok(cold) => (Some(cold), hot_query.await),
+            Err(hot) => (None, hot),
+        };
         let hot = match hot {
             Ok(hot) => hot,
             Err(e) if is_retryable_hot_postgres_failure(&e) => {
@@ -608,18 +722,44 @@ async fn try_execute_tiered_split(
             }
             Err(e) => return Err(e),
         };
+        let cold = match cold {
+            Some(cold) => cold,
+            None => cold_query.await,
+        };
         let mut cold_raw = cold?;
         normalize_cold_result(&mut cold_raw, &plan.selector_null_cols);
         (hot, cold_raw.into())
     } else {
         // Descending or unordered: hot (PostgreSQL) rows first.
         let hot_sql = plan.arm_sql(true, boundary, Some(eff_limit.max(0)));
-        let hot = match execute_query_postgres(pool, &hot_sql, signatures, options).await {
+        let hot_query = execute_query_postgres(pool, &hot_sql, signatures, options);
+        // Only hold back time for the archive fallback when one can run.
+        let hot_result = if clickhouse.is_some() {
+            reserve_for_degrade(hot_query).await
+        } else {
+            hot_query.await
+        };
+        let hot = match hot_result {
             Ok(hot) => hot,
             Err(e) if is_retryable_hot_postgres_failure(&e) => {
                 let Some(ch) = clickhouse else {
                     return Err(e);
                 };
+                if !cold_runs {
+                    // Native ClickHouse would reject this query too: serve
+                    // it from the archive through the pg_clickhouse tables.
+                    return degrade_split_to_fdw(
+                        pool,
+                        sql,
+                        signatures,
+                        &plan.selector_null_cols,
+                        e,
+                        options,
+                        start,
+                    )
+                    .await
+                    .map(Some);
+                }
                 return degrade_split_to_clickhouse(
                     ch,
                     sql,
@@ -638,7 +778,7 @@ async fn try_execute_tiered_split(
             return Ok(Some(finish_tiered(hot, None, false, eff_limit, start)));
         }
         // Hot under-filled: fill the remainder from the ClickHouse archive.
-        let Some(ch) = clickhouse else {
+        let Some(ch) = clickhouse.filter(|_| cold_runs) else {
             return Ok(None);
         };
         let remaining = eff_limit - hot.row_count as i64;
@@ -681,6 +821,29 @@ async fn try_execute_tiered_split(
     )))
 }
 
+/// Plan the tiered split of `sql`, or `None` when it is ineligible or the
+/// fallback path would reject it.
+fn plan_validated_tiered_split(sql: &str, signatures: &[&str]) -> Option<TieredSplit> {
+    let mut events = Vec::with_capacity(signatures.len());
+    for sig in signatures {
+        // Let the fallback path surface signature parse errors.
+        let Ok(parsed) = EventSignature::parse(sig) else {
+            return None;
+        };
+        events.push(parsed);
+    }
+    let plan = plan_tiered_split(sql, &events)?;
+    // Mirror the fallback's raw-SQL gates (LIMIT ALL, length, …): the arms
+    // re-emit SQL from the AST, which would otherwise erase them.
+    if apply_event_signature_ctes_tiered(sql, signatures)
+        .and_then(|s| validate_query(&s))
+        .is_err()
+    {
+        return None;
+    }
+    Some(plan)
+}
+
 /// Degraded split path: the hot PostgreSQL arm failed, so serve the original
 /// query natively on the ClickHouse archive (dual-written, full history).
 async fn degrade_split_to_clickhouse(
@@ -693,10 +856,20 @@ async fn degrade_split_to_clickhouse(
     start: Instant,
 ) -> Result<QueryResult> {
     tracing::warn!(target: "tidx::query", error = %hot_err, "tiered: hot arm failed; degrading split query to the clickhouse archive");
-    let timeout_ms = options
+    let mut timeout_ms = options
         .timeout_ms
         .saturating_sub(start.elapsed().as_millis() as u64)
         .max(TIERED_COLD_MIN_TIMEOUT_MS);
+    // The archive query stays within the request's shared deadline: once it
+    // has passed, the request times out instead of starting a fresh query.
+    if let Ok(remaining) = REQUEST_DEADLINE
+        .try_with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+    {
+        if remaining.is_zero() {
+            return Err(hot_err);
+        }
+        timeout_ms = timeout_ms.min((remaining.as_millis() as u64).max(1));
+    }
     let mut raw = ch
         .query_user_with_settings(
             sql,
@@ -711,6 +884,58 @@ async fn degrade_split_to_clickhouse(
         })?;
     normalize_cold_result(&mut raw, selector_null_cols);
     let mut result: QueryResult = raw.into();
+    result.engine = Some("tiered".to_string());
+    result.query_time_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+    Ok(result)
+}
+
+/// The selector columns of the split plan for the query, or `None` when the
+/// split planner rejects it. Plans on the blocking pool, as the split does.
+async fn split_selector_null_cols(sql: &str, signatures: &[&str]) -> Result<Option<Vec<usize>>> {
+    prepare_blocking(sql, signatures, |sql, signatures| {
+        Ok(plan_validated_tiered_split(sql, signatures).map(|plan| plan.selector_null_cols))
+    })
+    .await
+}
+
+/// The archive stores missing selectors as '': restore NULL, as the native
+/// cold arm does.
+fn restore_null_selectors(result: &mut QueryResult, selector_null_cols: &[usize]) {
+    for &i in selector_null_cols {
+        for row in &mut result.rows {
+            if let Some(cell) = row.get_mut(i)
+                && matches!(&*cell, serde_json::Value::String(s) if s.is_empty())
+            {
+                *cell = serde_json::Value::Null;
+            }
+        }
+    }
+}
+
+/// Degraded split path for a query native ClickHouse rejects: the hot
+/// PostgreSQL arm failed, so serve the original query from the archive
+/// through the pg_clickhouse foreign tables.
+async fn degrade_split_to_fdw(
+    pool: &Pool,
+    sql: &str,
+    signatures: &[&str],
+    selector_null_cols: &[usize],
+    hot_err: anyhow::Error,
+    options: &QueryOptions,
+    start: Instant,
+) -> Result<QueryResult> {
+    tracing::warn!(target: "tidx::query", error = %hot_err, "tiered: hot arm failed; degrading split query to pg_clickhouse");
+    let opts = QueryOptions {
+        timeout_ms: options
+            .timeout_ms
+            .saturating_sub(start.elapsed().as_millis() as u64)
+            .max(TIERED_COLD_MIN_TIMEOUT_MS),
+        limit: options.limit,
+    };
+    // The archive's own error (a timeout keeps its type); the hot one is
+    // logged above.
+    let mut result = execute_query_postgres_via_clickhouse(pool, sql, signatures, &opts).await?;
+    restore_null_selectors(&mut result, selector_null_cols);
     result.engine = Some("tiered".to_string());
     result.query_time_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
     Ok(result)
@@ -754,18 +979,41 @@ pub async fn execute_query_postgres_via_clickhouse(
     signatures: &[&str],
     options: &QueryOptions,
 ) -> Result<QueryResult> {
+    with_request_deadline(
+        options,
+        execute_query_postgres_via_clickhouse_inner(pool, sql, signatures, options),
+    )
+    .await
+}
+
+async fn execute_query_postgres_via_clickhouse_inner(
+    pool: &Pool,
+    sql: &str,
+    signatures: &[&str],
+    options: &QueryOptions,
+) -> Result<QueryResult> {
     // Without the ch.* schema, bare table names would silently resolve to
     // public.* (plain PostgreSQL) — refuse instead.
-    if !crate::db::tiered::is_bootstrapped(pool).await? {
+    if !within_query_timeout(options, crate::db::tiered::is_bootstrapped(pool)).await? {
         return Err(anyhow!(
             "postgres-via-clickhouse requires tiered storage (ch.* foreign tables); enable tiered mode for this chain"
         ));
     }
 
     // ch.* exposes the same ClickHouse text representation as tiered.*.
-    let sql = apply_event_signature_ctes_tiered(sql, signatures)?;
-    validate_query(&sql)?;
-    let sql = append_limit_if_missing(&sql, options.limit);
+    let limit = options.limit;
+    let sql = prepare_blocking(sql, signatures, move |sql, signatures| {
+        let sql = apply_event_signature_ctes_tiered(sql, signatures)?;
+        validate_query(&sql)?;
+        // A trailing `;` would end up before the LIMIT appended below.
+        let sql = crate::query::trim_statement_delimiters(&sql, &GenericDialect {})?;
+        // Check the text that runs after the LIMIT rewrite, too.
+        let sql = append_limit_if_missing(sql, limit);
+        crate::query::reject_postgres_lexer_mismatches(&sql)?;
+        crate::query::reject_foreign_table_syntax(&sql)?;
+        Ok(sql)
+    })
+    .await?;
 
     // ClickHouse aborts its scans strictly before PostgreSQL's
     // statement_timeout: a cancel mid pg_clickhouse scan double-frees and
@@ -820,6 +1068,170 @@ fn set_config_statement(settings: &[(&str, &str)]) -> String {
     format!("SELECT {}", calls.join(", "))
 }
 
+tokio::task_local! {
+    // Snapshot this before dispatch: a dropped request can outlive its task-local scope.
+    pub(crate) static QUERY_PERMIT: Arc<tokio::sync::OwnedSemaphorePermit>;
+}
+
+/// Keep the checkout and the API permit together until the statement is done.
+/// During prepare we may also have a named statement without a driver handle.
+struct QueryConnection {
+    client: Option<deadpool_postgres::Client>,
+    permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    runtime: Option<tokio::runtime::Handle>,
+    preparing: bool,
+}
+
+impl QueryConnection {
+    fn cleanup(&mut self) -> QueryConnectionCleanup {
+        QueryConnectionCleanup {
+            client: self.client.take(),
+            _permit: self.permit.take(),
+        }
+    }
+}
+
+impl Drop for QueryConnection {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take()
+            && self.client.is_some()
+        {
+            let started = tokio::time::Instant::now();
+            let reusable = !self.preparing;
+            runtime.spawn(self.cleanup().drain(started, reusable));
+        }
+    }
+}
+
+/// Retire the session unless cleanup positively confirms it can be reused.
+struct QueryConnectionCleanup {
+    client: Option<deadpool_postgres::Client>,
+    _permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+}
+
+impl QueryConnectionCleanup {
+    async fn verify_reuse(mut self, sql: String, started: tokio::time::Instant) {
+        let client = self.client.as_ref().expect("checked-out client");
+        let params: &[(&(dyn ToSql + Sync), Type)] = &[(&sql, Type::TEXT)];
+        let check = client.query_typed_one(
+            "SELECT NOT EXISTS (SELECT FROM pg_catalog.pg_prepared_statements WHERE statement = $1)",
+            params,
+        );
+        let deadline = started + crate::db::POOL_RECYCLE_TIMEOUT;
+        if let Ok(Ok(row)) = tokio::time::timeout_at(deadline, check).await
+            && row.try_get(0).unwrap_or(false)
+        {
+            // Confirmed clean. Dropping the checkout returns it to the pool.
+            drop(self.client.take());
+        } else {
+            self.drain(started, false).await;
+        }
+    }
+
+    async fn drain(mut self, started: tokio::time::Instant, reusable: bool) {
+        // Even the plain PostgreSQL route can read foreign tables. Cancelling
+        // during a pg_clickhouse scan can crash PostgreSQL. Instead, wait for
+        // ReadyForQuery after the queued rollback, keeping the permit and slot.
+        let client = self.client.as_ref().expect("checked-out client");
+        match wait_for_query_drain(started, client.batch_execute("")).await {
+            Ok(Ok(())) if reusable => drop(self.client.take()),
+            // An interrupted prepare may have leaked a named statement.
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::debug!(%error, "could not drain PostgreSQL connection"),
+            Err(_) => {
+                tracing::warn!("retiring unresponsive PostgreSQL connection after drain deadline");
+            }
+        }
+    }
+}
+
+async fn wait_for_query_drain<F: Future>(
+    started: tokio::time::Instant,
+    drain: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    // A proxy can keep TCP alive without delivering protocol replies.
+    // Retire the connection after the 60s server limit plus 10s grace.
+    tokio::time::timeout_at(started + Duration::from_secs(70), drain).await
+}
+
+impl Drop for QueryConnectionCleanup {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            drop(deadpool_postgres::Client::take(client));
+        }
+    }
+}
+
+tokio::task_local! {
+    /// One deadline for every pre-query step of a request that takes
+    /// several (tiered, postgres-via-clickhouse), so their waits share one
+    /// `timeout_ms` budget instead of each getting a fresh one.
+    static REQUEST_DEADLINE: tokio::time::Instant;
+}
+
+/// Run `fut` with a shared deadline `timeout_ms` from now for its
+/// [`within_query_timeout`] steps.
+async fn with_request_deadline<T>(
+    options: &QueryOptions,
+    fut: impl std::future::Future<Output = T>,
+) -> T {
+    let own = tokio::time::Instant::now() + std::time::Duration::from_millis(options.timeout_ms);
+    // A nested call (e.g. a pg_clickhouse fallback) keeps the outer
+    // request's earlier deadline.
+    let deadline = REQUEST_DEADLINE
+        .try_with(|shared| (*shared).min(own))
+        .unwrap_or(own);
+    // Boxed: the wrapped query futures are large, and the scope would
+    // otherwise inline them into every caller's future.
+    REQUEST_DEADLINE.scope(deadline, Box::pin(fut)).await
+}
+
+/// Run a split's hot arm with its pool waits ending before the request's
+/// shared deadline, so a busy pool still leaves the archive fallback time to
+/// run. The reserve is `TIERED_COLD_MIN_TIMEOUT_MS`, or half the time left
+/// when that is shorter, so short request budgets still give the hot arm a
+/// chance to run.
+async fn reserve_for_degrade<T>(fut: impl std::future::Future<Output = T>) -> T {
+    match REQUEST_DEADLINE.try_with(|deadline| *deadline) {
+        Ok(deadline) => {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let reserve =
+                std::time::Duration::from_millis(TIERED_COLD_MIN_TIMEOUT_MS).min(remaining / 2);
+            REQUEST_DEADLINE
+                .scope(deadline - reserve, Box::pin(fut))
+                .await
+        }
+        Err(_) => fut.await,
+    }
+}
+
+/// Runs a step that checks out a pooled connection before the query itself,
+/// giving up when the query's timeout runs out first, or the request's shared
+/// deadline when one is set. That is reported as a
+/// busy pool with the "Query timeout" message the API maps to 408.
+async fn within_query_timeout<T>(
+    options: &QueryOptions,
+    step: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let own = tokio::time::Instant::now() + std::time::Duration::from_millis(options.timeout_ms);
+    let deadline = REQUEST_DEADLINE
+        .try_with(|shared| (*shared).min(own))
+        .unwrap_or(own);
+    let timed_out = || {
+        Err(anyhow::Error::new(PostgresQueryFailure::Unavailable {
+            message: "Query timeout".to_string(),
+        }))
+    };
+    // Already past the deadline: don't start the step at all, so a pool
+    // checkout never takes a connection only to drop it mid-recycle.
+    if deadline <= tokio::time::Instant::now() {
+        return timed_out();
+    }
+    tokio::time::timeout_at(deadline, step)
+        .await
+        .unwrap_or_else(|_| timed_out())
+}
+
 /// Run prepared SQL on PostgreSQL and stream the result rows into a
 /// [`QueryResult`]. `params` are bound to the query's `$n` placeholders, and
 /// `session_setup` statements (e.g. `SET LOCAL …`) run inside the
@@ -833,12 +1245,31 @@ async fn run_pg_query(
     bound_settings: &[(&str, &str)],
     engine: &str,
 ) -> Result<QueryResult> {
-    let mut conn = pool.get().await.map_err(|e| {
-        anyhow::Error::new(PostgresQueryFailure::Unavailable {
-            message: e.to_string(),
+    let sql = bound_row_size(sql)?;
+    // Waiting for a pooled connection is bounded by the query's timeout too.
+    // Running out of it there is a busy pool, like a pool wait timeout: the
+    // tiered route still falls back, and the API reports the timeout.
+    let client = within_query_timeout(options, async {
+        pool.get().await.map_err(|e| {
+            anyhow::Error::new(PostgresQueryFailure::Unavailable {
+                message: e.to_string(),
+            })
         })
-    })?;
-    let tx = conn.transaction().await.map_err(classify_postgres_error)?;
+    })
+    .await?;
+    let mut conn = QueryConnection {
+        client: Some(client),
+        permit: QUERY_PERMIT.try_with(Arc::clone).ok(),
+        runtime: None,
+        preparing: false,
+    };
+    let tx = conn
+        .client
+        .as_mut()
+        .expect("checked-out client")
+        .transaction()
+        .await
+        .map_err(classify_postgres_error)?;
 
     let mut setup = format!("SET LOCAL statement_timeout = {}", options.timeout_ms);
     // Transaction-local settings whose values vary per request, such as the
@@ -878,10 +1309,12 @@ async fn run_pg_query(
             }
         };
         let param_types: Vec<Type> = params.iter().map(|(_, ty)| ty.clone()).collect();
-        let prepare = tx.prepare_typed(sql, &param_types);
+        let prepare = tx.prepare_typed(&sql, &param_types);
         futures::pin_mut!(setup, set_config, prepare);
         let setup_sent = futures::poll!(setup.as_mut());
         let set_config_sent = futures::poll!(set_config.as_mut());
+        conn.runtime = Some(tokio::runtime::Handle::current());
+        conn.preparing = true;
         let prepare_sent = futures::poll!(prepare.as_mut());
         match setup_sent {
             Poll::Ready(result) => result?,
@@ -895,6 +1328,7 @@ async fn run_pg_query(
             Poll::Ready(result) => result?,
             Poll::Pending => prepare.await?,
         };
+        conn.preparing = false;
         let columns: Vec<String> = statement
             .columns()
             .iter()
@@ -906,25 +1340,31 @@ async fn run_pg_query(
         futures::pin_mut!(stream);
         let mut rows = Vec::new();
         let mut result_bytes = 0usize;
+        let mut result_cells = 0usize;
+        let mut wire_bytes = 0usize;
 
         while let Some(row) = stream.try_next().await? {
             if rows.len() >= limit {
                 return Err(anyhow!("Query returned more than {limit} rows"));
             }
-            let row_values = (0..columns.len())
-                .map(|i| try_format_column_json(&row, i))
-                .collect::<Result<Vec<_>>>()?;
-            result_bytes = result_bytes.saturating_add(
-                row_values
-                    .iter()
-                    .map(estimated_json_value_bytes)
-                    .sum::<usize>(),
-            );
+            result_cells = add_result_cells(result_cells, columns.len())?;
+            // The driver already buffered the row, so its wire size is known
+            // before any cell is formatted. Every cell counts against the wire
+            // budget, including those of types that format as null.
+            let mut row_wire_bytes = 0usize;
+            for i in 0..columns.len() {
+                row_wire_bytes = row_wire_bytes.saturating_add(raw_cell_len(&row, i)?);
+            }
+            wire_bytes = add_wire_bytes(wire_bytes, row_wire_bytes)?;
+            // Sized exactly, unlike a `collect` through `Result`, so the row
+            // holds no spare capacity for the rest of the request.
+            let mut row_values = Vec::with_capacity(columns.len());
+            for i in 0..columns.len() {
+                row_values.push(try_format_column_json(&row, i)?);
+            }
+            result_bytes = result_bytes.saturating_add(row_result_bytes(&row_values));
             if result_bytes > MAX_QUERY_RESULT_BYTES {
-                return Err(anyhow!(
-                    "Query result exceeded {} bytes",
-                    MAX_QUERY_RESULT_BYTES
-                ));
+                return Err(result_too_large());
             }
             rows.push(row_values);
         }
@@ -939,12 +1379,29 @@ async fn run_pg_query(
             result
         }
         Ok(Err(e)) => {
+            // Report the query error immediately. The pool's reuse check has
+            // its own budget and keeps the checkout until it is safe to reuse.
+            if e.downcast_ref::<tokio_postgres::Error>()
+                .is_some_and(|e| e.as_db_error().is_some())
+            {
+                if !conn.preparing {
+                    // PostgreSQL itself finished the statement with an error.
+                    // No cancellation or session retirement is needed.
+                    conn.runtime = None;
+                    return Err(classify_query_execution_error(e));
+                }
+                // Dropping the transaction queues ROLLBACK before the check.
+                drop(tx);
+                let cleanup = conn.cleanup();
+                tokio::spawn(cleanup.verify_reuse(sql, tokio::time::Instant::now()));
+            }
             return Err(classify_query_execution_error(e));
         }
         Err(_) => return Err(PostgresQueryFailure::Timeout.into()),
     };
 
     tx.commit().await.map_err(classify_postgres_error)?;
+    conn.runtime = None;
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     let row_count = result_rows.len();
@@ -957,6 +1414,44 @@ async fn run_pg_query(
         engine: Some(engine.to_string()),
         query_time_ms: Some(elapsed_ms),
     })
+}
+
+/// Wraps `sql` so that PostgreSQL itself refuses to send a row larger than
+/// [`MAX_QUERY_RESULT_BYTES`]. The driver buffers a whole row before any of the
+/// result limits can look at it, and the validator allows aggregates and
+/// concatenation whose single value may reach PostgreSQL's 1 GB limit.
+///
+/// The row is measured as the text of its whole-row reference, which is close to
+/// what the response charges for it (`bytea` is hex in both). Notes on the
+/// shape:
+///
+/// - `alias.*` is a whole-row reference. A bare `alias::text` would resolve to a
+///   column of the public query that has the alias as its name.
+/// - It is not `pg_column_size`, which reports the compressed size of stored
+///   TOAST values: `SELECT input, input, ... FROM txs` over compressible calldata
+///   would be badly undercounted.
+/// - PostgreSQL has no builtin that raises an error with a chosen message, so
+///   the failing branch casts a text to `boolean`, which fails with SQLSTATE
+///   22P02 and the text in its message (see [`is_row_too_large`]). The text must
+///   not be constant: PostgreSQL folds immutable expressions in a `CASE` arm at
+///   plan time, which would fail every query.
+///
+/// The subquery keeps `ORDER BY`, `LIMIT`, CTEs and set operations of `sql`
+/// intact and unflattened. The limit is formatted into the text, which stays
+/// the same for every request, so `pg_stat_statements` keeps one entry per query.
+///
+/// A trailing `;` would end the subquery early, and the validator accepts
+/// semicolons around the statement, so they are cut off first.
+fn bound_row_size(sql: &str) -> Result<String> {
+    let sql = crate::query::trim_statement_delimiters(sql, &GenericDialect {})?;
+    let alias = BOUNDED_ROW_ALIAS;
+    let marker = ROW_TOO_LARGE_MARKER;
+
+    Ok(format!(
+        "SELECT * FROM (\n{sql}\n) AS {alias}\n\
+         WHERE CASE WHEN octet_length(({alias}.*)::text) <= {MAX_QUERY_RESULT_BYTES} THEN true\n\
+         ELSE ('{marker} ' || octet_length(({alias}.*)::text))::boolean END"
+    ))
 }
 
 fn append_limit_if_missing(sql: &str, limit: i64) -> String {
@@ -1005,17 +1500,10 @@ fn try_format_column_json(row: &tokio_postgres::Row, idx: usize) -> Result<serde
             .map_or(serde_json::Value::Null, |v| {
                 serde_json::Value::Number(v.into())
             }),
-        Type::NUMERIC => {
-            // rust_decimal::Decimal panics (not errors) for values exceeding its
-            // 96-bit mantissa (~28 digits). Postgres NUMERIC is arbitrary precision
-            // (e.g. abi_uint() on uint256 = 78 digits), so catch the panic.
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                row.try_get::<_, Option<rust_decimal::Decimal>>(idx)
-            })) {
-                Ok(Ok(Some(v))) => serde_json::Value::String(v.to_string()),
-                _ => serde_json::Value::Null,
-            }
-        }
+        Type::NUMERIC => row
+            .try_get::<_, Option<numeric::PgNumericText>>(idx)?
+            .and_then(|v| v.0)
+            .map_or(serde_json::Value::Null, serde_json::Value::String),
         // Widen via the shortest decimal so 1.1::float4 is 1.1, as PostgreSQL
         // prints it, rather than 1.100000023841858.
         Type::FLOAT4 => row
@@ -1080,30 +1568,15 @@ fn try_format_column_json(row: &tokio_postgres::Row, idx: usize) -> Result<serde
     Ok(value)
 }
 
+/// Exact size of `value` as `serde_json` serializes it, the encoder of API
+/// responses: quotes, escapes and separators included.
 fn estimated_json_value_bytes(value: &serde_json::Value) -> usize {
-    match value {
-        serde_json::Value::Null => 4,
-        serde_json::Value::Bool(_) => 5,
-        serde_json::Value::Number(n) => {
-            use std::fmt::Write;
-
-            struct ByteCount(usize);
-            impl Write for ByteCount {
-                fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                    self.0 += s.len();
-                    Ok(())
-                }
-            }
-            let mut count = ByteCount(0);
-            let _ = write!(count, "{n}");
-            count.0
-        }
-        serde_json::Value::String(s) => s.len(),
-        serde_json::Value::Array(values) => values.iter().map(estimated_json_value_bytes).sum(),
-        serde_json::Value::Object(values) => values
-            .iter()
-            .map(|(key, value)| key.len() + estimated_json_value_bytes(value))
-            .sum(),
+    let mut count = ByteCount(0);
+    // Serializing a `Value` into a counter cannot fail; if it ever did, charge
+    // everything so the result is rejected.
+    match serde_json::to_writer(&mut count, value) {
+        Ok(()) => count.0,
+        Err(_) => usize::MAX,
     }
 }
 
@@ -1118,13 +1591,29 @@ pub fn format_column_string(row: &tokio_postgres::Row, idx: usize) -> String {
 }
 
 fn classify_query_execution_error(error: anyhow::Error) -> anyhow::Error {
-    match error.downcast::<tokio_postgres::Error>() {
-        Ok(error) => classify_postgres_error(error),
-        Err(error) => PostgresQueryFailure::Processing {
-            message: format!("Query error: {}", sanitize_db_error(&format!("{error:#}"))),
+    let error = match error.downcast::<tokio_postgres::Error>() {
+        Ok(error) => {
+            let oversized = error
+                .as_db_error()
+                .is_some_and(|db| is_row_too_large(db.code(), db.message()));
+            if !oversized {
+                return classify_postgres_error(error);
+            }
+            row_too_large()
         }
-        .into(),
+        Err(error) => error,
+    };
+    PostgresQueryFailure::Processing {
+        message: format!("Query error: {}", sanitize_db_error(&format!("{error:#}"))),
     }
+    .into()
+}
+
+/// Whether a database error is the one [`bound_row_size`] raises for an
+/// oversized row. A public query that casts text containing the marker to
+/// `boolean` itself is reported the same way, which does no harm.
+fn is_row_too_large(code: &SqlState, message: &str) -> bool {
+    code == &SqlState::INVALID_TEXT_REPRESENTATION && message.contains(ROW_TOO_LARGE_MARKER)
 }
 
 fn classify_postgres_error(error: tokio_postgres::Error) -> anyhow::Error {
@@ -1163,7 +1652,7 @@ fn is_retryable_hot_postgres_failure(error: &anyhow::Error) -> bool {
 ///
 /// Removes file paths, internal schema details, and other sensitive info
 /// while preserving useful error context for debugging.
-fn sanitize_db_error(error: &str) -> String {
+pub(crate) fn sanitize_db_error(error: &str) -> String {
     // Truncate very long errors on a char boundary (byte 500 may split a
     // multi-byte character).
     let error = if error.len() > 500 {
@@ -1194,12 +1683,255 @@ fn sanitize_db_error(error: &str) -> String {
     error
 }
 
+/// Adds one row of `columns` cells to the `total` cells of a result, failing
+/// once the result would hold more than [`MAX_QUERY_CELLS`].
+fn add_result_cells(total: usize, columns: usize) -> Result<usize> {
+    total
+        .checked_add(columns)
+        .filter(|cells| *cells <= MAX_QUERY_CELLS)
+        .ok_or_else(|| anyhow!("Query result exceeded {} cells", MAX_QUERY_CELLS))
+}
+
+/// Adds one row's `row_wire_bytes` to the `total` read from the database so
+/// far, failing once the result would exceed [`MAX_QUERY_WIRE_BYTES`].
+fn add_wire_bytes(total: usize, row_wire_bytes: usize) -> Result<usize> {
+    total
+        .checked_add(row_wire_bytes)
+        .filter(|bytes| *bytes <= MAX_QUERY_WIRE_BYTES)
+        .ok_or_else(|| {
+            anyhow!(
+                "Query read more than {} bytes from the database",
+                MAX_QUERY_WIRE_BYTES
+            )
+        })
+}
+
+/// Wire length of the cell at `idx`, failing if it exceeds [`MAX_CELL_BYTES`].
+/// Unlike [`try_format_column_json`], this bounds every column type.
+fn raw_cell_len(row: &tokio_postgres::Row, idx: usize) -> Result<usize> {
+    let RawCell(len) = row.try_get(idx)?;
+    check_cell_len(len)
+}
+
+fn check_cell_len(len: usize) -> Result<usize> {
+    if len > MAX_CELL_BYTES {
+        return Err(anyhow!(
+            "Query result cell exceeded {} bytes",
+            MAX_CELL_BYTES
+        ));
+    }
+    Ok(len)
+}
+
+/// Bytes charged against [`MAX_QUERY_RESULT_BYTES`] for one row: the exact
+/// JSON size of each cell, so an escape-heavy string is charged what it
+/// serializes to and a cell formatted as null only its `null`. The row's
+/// brackets, the commas between its cells and the comma after the row are
+/// counted, so the charges of all rows add up to the size of the response's
+/// `rows` array, give or take the array's own two brackets.
+fn row_result_bytes(values: &[serde_json::Value]) -> usize {
+    let structure = 2 + values.len().saturating_sub(1) + 1;
+    values
+        .iter()
+        .map(estimated_json_value_bytes)
+        .fold(structure, usize::saturating_add)
+}
+
+fn result_too_large() -> anyhow::Error {
+    anyhow!("Query result exceeded {} bytes", MAX_QUERY_RESULT_BYTES)
+}
+
+fn row_too_large() -> anyhow::Error {
+    anyhow!("Query result row exceeded {} bytes", MAX_QUERY_RESULT_BYTES)
+}
+
+/// A cell's wire length, read from any column type and from NULLs.
+struct RawCell(usize);
+
+impl FromSql<'_> for RawCell {
+    fn from_sql(_: &Type, raw: &[u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self(raw.len()))
+    }
+
+    fn from_sql_null(_: &Type) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self(0))
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+}
+
+/// Counts the bytes written to it.
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::query::EventSignature;
     use insta::assert_snapshot;
     use serde_json::{Value as J, json};
+
+    #[tokio::test(start_paused = true)]
+    async fn split_does_not_degrade_past_the_request_deadline() {
+        let config = crate::config::ClickHouseConfig {
+            enabled: true,
+            url: "http://127.0.0.1:1".to_string(),
+            database: Some("default".to_string()),
+            ..Default::default()
+        };
+        let ch = crate::clickhouse::ClickHouseEngine::new(&config, 4217).unwrap();
+        let options = QueryOptions {
+            timeout_ms: 1_000,
+            ..QueryOptions::default()
+        };
+        let err = with_request_deadline(&options, async {
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+            degrade_split_to_clickhouse(
+                &ch,
+                "SELECT 1",
+                &[],
+                &[],
+                anyhow!("Query timeout"),
+                &options,
+                Instant::now(),
+            )
+            .await
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "Query timeout");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hot_arm_pool_wait_leaves_time_for_the_archive_fallback() {
+        let options = QueryOptions {
+            timeout_ms: 1_000,
+            ..QueryOptions::default()
+        };
+        let remaining = with_request_deadline(&options, async {
+            let waited = reserve_for_degrade(within_query_timeout(&options, async {
+                std::future::pending::<Result<()>>().await
+            }))
+            .await;
+            assert!(waited.is_err());
+            REQUEST_DEADLINE
+                .with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+        })
+        .await;
+        assert_eq!(
+            remaining,
+            std::time::Duration::from_millis(TIERED_COLD_MIN_TIMEOUT_MS)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hot_arm_keeps_half_of_a_short_request_budget() {
+        let options = QueryOptions {
+            timeout_ms: 200,
+            ..QueryOptions::default()
+        };
+        let (ran, remaining) = with_request_deadline(&options, async {
+            let ran = reserve_for_degrade(within_query_timeout(&options, async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                Ok(())
+            }))
+            .await;
+            let waited = reserve_for_degrade(within_query_timeout(&options, async {
+                std::future::pending::<Result<()>>().await
+            }))
+            .await;
+            assert!(waited.is_err());
+            let remaining = REQUEST_DEADLINE
+                .with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
+            (ran, remaining)
+        })
+        .await;
+        assert!(ran.is_ok());
+        assert_eq!(remaining, std::time::Duration::from_millis(75));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_request_deadline_skips_the_step() {
+        let options = QueryOptions {
+            timeout_ms: 1_000,
+            ..QueryOptions::default()
+        };
+        let polled = std::sync::atomic::AtomicBool::new(false);
+        let result = with_request_deadline(&options, async {
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+            within_query_timeout(&options, async {
+                polled.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(!polled.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a test PostgreSQL instance"]
+    async fn fdw_timeout_keeps_permit_until_statement_finishes() {
+        // Exercise the FDW timeout policy on a real backend without requiring
+        // pg_clickhouse: PostgreSQL's deadline exceeds the client's by 5s.
+        let pool = crate::db::connect_pool(&std::env::var("DATABASE_URL").unwrap(), 2)
+            .await
+            .unwrap();
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::new(permits.clone().acquire_owned().await.unwrap());
+        let options = QueryOptions {
+            timeout_ms: 100,
+            limit: 1,
+        };
+        let result = QUERY_PERMIT
+            .scope(
+                permit,
+                run_pg_query(
+                    &pool,
+                    "SELECT 1 FROM pg_sleep(1)",
+                    &[],
+                    &options,
+                    &["SET LOCAL statement_timeout = 5100"],
+                    &[],
+                    "postgres-via-clickhouse",
+                ),
+            )
+            .await;
+        assert_eq!(result.unwrap_err().to_string(), "Query timeout");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), permits.acquire())
+                .await
+                .is_err()
+        );
+        let _next = tokio::time::timeout(Duration::from_secs(3), permits.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pool.status().available, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_query_drain_is_bounded() {
+        let drain = wait_for_query_drain(tokio::time::Instant::now(), std::future::pending::<()>());
+        tokio::pin!(drain);
+        tokio::time::advance(Duration::from_secs(69)).await;
+        assert!(futures::poll!(drain.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(futures::poll!(drain), Poll::Ready(Err(_))));
+    }
 
     // ========================================================================
     // Tiered cold-arm normalization
@@ -1245,10 +1977,11 @@ mod tests {
         assert_eq!(r.rows[0][2], json!(18_446_744_073_709_551_615_u64));
         // RFC 3339 in UTC, matching PG timestamptz serialization.
         assert_eq!(r.rows[0][3], json!("2025-06-01T12:30:45.123+00:00"));
-        // Fits rust_decimal: decimal string, like PG NUMERIC.
         assert_eq!(r.rows[0][4], json!("1000000000000000000"));
-        // Exceeds Decimal's 96-bit mantissa: NULL, matching PG's formatter.
-        assert_eq!(r.rows[0][5], J::Null);
+        assert_eq!(
+            r.rows[0][5],
+            json!("115792089237316195423570985008687907853269984665640564039457584007913129639935")
+        );
     }
 
     #[test]
@@ -1498,6 +2231,36 @@ mod tests {
     }
 
     #[test]
+    fn test_postgres_query_validates_the_rewritten_sql() {
+        let options = QueryOptions::default();
+        let hash = format!("'0x{}'", "ab".repeat(32));
+        let query = PostgresQuery::new(
+            &format!("SELECT num FROM blocks WHERE hash = {hash}"),
+            &[],
+            &options,
+        )
+        .unwrap();
+        assert!(query.sql().contains("'\\xabab"), "{}", query.sql());
+        assert!(query.sql().ends_with("\nLIMIT 10000"), "{}", query.sql());
+        assert!(PostgresQuery::new("SELECT num FROM blocks -- c", &[], &options).is_err());
+
+        // The caller's limit may exceed the cap on limits users write.
+        let options = QueryOptions {
+            limit: HARD_LIMIT_MAX * 5,
+            ..QueryOptions::default()
+        };
+        let query = PostgresQuery::new("SELECT num FROM blocks", &[], &options).unwrap();
+        assert!(
+            query.sql().ends_with(
+                "
+LIMIT 50000"
+            ),
+            "{}",
+            query.sql()
+        );
+    }
+
+    #[test]
     fn test_append_limit_uses_newline_after_line_comment() {
         let sql = "SELECT * FROM blocks -- trailing comment";
         let limited = append_limit_if_missing(sql, 100);
@@ -1514,13 +2277,234 @@ mod tests {
     }
 
     #[test]
+    fn test_postgres_query_cuts_trailing_semicolons_before_the_limit() {
+        let options = QueryOptions {
+            limit: 100,
+            ..QueryOptions::default()
+        };
+        for sql in [
+            "SELECT num FROM blocks ORDER BY num DESC;",
+            "SELECT num FROM blocks ORDER BY num DESC ;; ",
+            " ; SELECT num FROM blocks ORDER BY num DESC;\n",
+        ] {
+            let sql = PostgresQuery::new(sql, &[], &options).unwrap().sql;
+            assert_eq!(sql, "SELECT num FROM blocks ORDER BY num DESC\nLIMIT 100");
+            validate_query(&sql).unwrap();
+        }
+
+        // A `;` inside a literal is data, not a delimiter.
+        let sql = PostgresQuery::new("SELECT ';' AS c FROM blocks;", &[], &options)
+            .unwrap()
+            .sql;
+        assert_eq!(sql, "SELECT ';' AS c FROM blocks\nLIMIT 100");
+    }
+
+    #[test]
     fn test_estimated_json_value_bytes_counts_nested_strings() {
         let value = serde_json::json!({
             "rows": [["abc"], ["defg"]],
             "ok": true
         });
 
-        assert!(estimated_json_value_bytes(&value) >= 10);
+        assert_eq!(
+            estimated_json_value_bytes(&value),
+            serde_json::to_vec(&value).unwrap().len()
+        );
+    }
+
+    #[test]
+    fn test_estimated_json_value_bytes_counts_escapes_and_quotes() {
+        for s in [
+            String::new(),
+            "\"".repeat(1024),
+            "\u{1}".repeat(1024),
+            "a\\b\n\t\"\u{1f}\u{7f}".repeat(100),
+            "h\u{e9}llo \u{1f600}".repeat(100),
+        ] {
+            let value = J::String(s);
+            assert_eq!(
+                estimated_json_value_bytes(&value),
+                serde_json::to_vec(&value).unwrap().len()
+            );
+        }
+
+        // Quotes double and control characters take six bytes, plus the quotes.
+        assert_eq!(estimated_json_value_bytes(&json!("\"".repeat(1024))), 2050);
+        assert_eq!(
+            estimated_json_value_bytes(&json!("\u{1}".repeat(1024))),
+            6146
+        );
+    }
+
+    #[test]
+    fn test_row_result_bytes_charges_empty_cells() {
+        let values = vec![json!(""); 512];
+        let row = row_result_bytes(&values);
+
+        // 512 times `""`, 511 commas, the brackets and the comma after the row.
+        assert_eq!(row, 512 * 2 + 511 + 2 + 1);
+        assert_eq!(row, serde_json::to_vec(&values).unwrap().len() + 1);
+        // 10,000 such rows far exceed the budget they used to stay under.
+        assert!(row * 10_000 > MAX_QUERY_RESULT_BYTES);
+    }
+
+    #[test]
+    fn test_row_result_bytes_matches_serialized_row() {
+        let values = vec![
+            json!("\"quoted\" \u{1}"),
+            json!(null),
+            json!(-42),
+            json!(true),
+            json!("0xdeadbeef"),
+        ];
+        assert_eq!(
+            row_result_bytes(&values),
+            serde_json::to_vec(&values).unwrap().len() + 1
+        );
+        assert_eq!(row_result_bytes(&[]), 3);
+    }
+
+    #[test]
+    fn test_row_result_bytes_charges_null_cells_only_their_json_size() {
+        // A `jsonb` column formats as null (4 bytes) however large its wire
+        // length, so it costs the response budget only `null`.
+        let values = vec![J::Null, json!("a")];
+        assert_eq!(row_result_bytes(&values), 4 + 3 + 1 + 2 + 1);
+
+        // Its wire length counts against the larger wire budget instead: 10,000
+        // such rows stay under the response budget but not under the wire one.
+        assert!(row_result_bytes(&values) * 10_000 < MAX_QUERY_RESULT_BYTES);
+        let mut wire = 0;
+        let mut rows = 0;
+        while let Ok(total) = add_wire_bytes(wire, 500_000) {
+            wire = total;
+            rows += 1;
+        }
+        assert!(rows < 10_000);
+        assert!(wire > MAX_QUERY_RESULT_BYTES);
+        assert_eq!(
+            add_wire_bytes(wire, MAX_QUERY_WIRE_BYTES)
+                .unwrap_err()
+                .to_string(),
+            "Query read more than 41943040 bytes from the database"
+        );
+        assert_eq!(
+            add_wire_bytes(0, MAX_QUERY_WIRE_BYTES).unwrap(),
+            MAX_QUERY_WIRE_BYTES
+        );
+    }
+
+    #[test]
+    fn test_raw_cell_reads_wire_length_of_any_type() {
+        for ty in [
+            Type::INT4_ARRAY,
+            Type::TEXT_ARRAY,
+            Type::JSONB,
+            Type::UUID,
+            Type::INT8,
+            Type::TEXT,
+        ] {
+            assert!(RawCell::accepts(&ty), "{ty}");
+            let RawCell(len) = RawCell::from_sql_nullable(&ty, Some(&[0; 4096])).unwrap();
+            assert_eq!(len, 4096, "{ty}");
+            let RawCell(len) = RawCell::from_sql_nullable(&ty, None).unwrap();
+            assert_eq!(len, 0, "{ty}");
+        }
+    }
+
+    #[test]
+    fn test_check_cell_len_boundary() {
+        assert_eq!(check_cell_len(MAX_CELL_BYTES).unwrap(), MAX_CELL_BYTES);
+        assert_eq!(
+            check_cell_len(MAX_CELL_BYTES + 1).unwrap_err().to_string(),
+            "Query result cell exceeded 1048576 bytes"
+        );
+    }
+
+    #[test]
+    fn test_add_result_cells_boundary() {
+        assert_eq!(add_result_cells(0, 512).unwrap(), 512);
+        assert_eq!(
+            add_result_cells(MAX_QUERY_CELLS - 512, 512).unwrap(),
+            MAX_QUERY_CELLS
+        );
+        assert_eq!(
+            add_result_cells(MAX_QUERY_CELLS - 511, 512)
+                .unwrap_err()
+                .to_string(),
+            "Query result exceeded 1000000 cells"
+        );
+        assert!(add_result_cells(usize::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn test_bound_row_size_wraps_the_query() {
+        assert_eq!(
+            bound_row_size("SELECT num FROM blocks ORDER BY num LIMIT 5").unwrap(),
+            "SELECT * FROM (\n\
+             SELECT num FROM blocks ORDER BY num LIMIT 5\n\
+             ) AS tidx_bounded_row\n\
+             WHERE CASE WHEN octet_length((tidx_bounded_row.*)::text) <= 10485760 THEN true\n\
+             ELSE ('tidx_row_too_large ' || octet_length((tidx_bounded_row.*)::text))::boolean END"
+        );
+    }
+
+    #[test]
+    fn test_bound_row_size_cuts_statement_delimiters() {
+        let inner = |sql: &str| {
+            let wrapped = bound_row_size(sql).unwrap();
+            let body = wrapped.strip_prefix("SELECT * FROM (\n").unwrap();
+            body.split_once("\n) AS tidx_bounded_row")
+                .unwrap()
+                .0
+                .to_string()
+        };
+
+        assert_eq!(inner("SELECT 1 LIMIT 5;"), "SELECT 1 LIMIT 5");
+        assert_eq!(inner(" ; SELECT 1 LIMIT 5 ;; "), "SELECT 1 LIMIT 5");
+        // Comments after the last token go with the delimiter; inner ones stay.
+        assert_eq!(inner("SELECT 1 -- a\n; -- b"), "SELECT 1");
+        assert_eq!(inner("SELECT 1 -- a\n, 2;"), "SELECT 1 -- a\n, 2");
+        assert_eq!(inner("SELECT ';' ; "), "SELECT ';'");
+        // Offsets count characters of a line, not bytes, and lines from the top.
+        assert_eq!(
+            inner("; SELECT '\u{e9}\u{e9}'\n, 2\n;"),
+            "SELECT '\u{e9}\u{e9}'\n, 2"
+        );
+        // Without delimiters the text, comments included, is kept as it is.
+        assert_eq!(inner("-- top\nSELECT 1 -- end"), "-- top\nSELECT 1 -- end");
+
+        assert_eq!(
+            bound_row_size(" ; ;").unwrap_err().to_string(),
+            "Empty query"
+        );
+    }
+
+    #[test]
+    fn test_row_too_large_is_the_bounded_row_error_only() {
+        let message =
+            format!("invalid input syntax for type boolean: \"{ROW_TOO_LARGE_MARKER} 6400002\"");
+        assert!(is_row_too_large(
+            &SqlState::INVALID_TEXT_REPRESENTATION,
+            &message
+        ));
+        // Other casts to boolean, and other errors that show the marker, are not it.
+        assert!(!is_row_too_large(
+            &SqlState::INVALID_TEXT_REPRESENTATION,
+            "invalid input syntax for type boolean: \"maybe\""
+        ));
+        assert!(!is_row_too_large(&SqlState::SYNTAX_ERROR, &message));
+
+        assert_eq!(
+            row_too_large().to_string(),
+            "Query result row exceeded 10485760 bytes"
+        );
+        let classified = classify_query_execution_error(row_too_large());
+        assert_eq!(
+            classified.to_string(),
+            "Query error: Query result row exceeded 10485760 bytes"
+        );
+        assert!(!is_retryable_hot_postgres_failure(&classified));
     }
 
     #[test]

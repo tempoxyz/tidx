@@ -44,6 +44,8 @@ pub struct SinkSet {
     pool: Pool,
     ch: Option<ClickHouseSink>,
     partitions: PartitionCoverage,
+    /// Chain whose in-memory PostgreSQL watermarks these writes update.
+    chain_id: u64,
 }
 
 impl SinkSet {
@@ -52,6 +54,46 @@ impl SinkSet {
             pool,
             ch: None,
             partitions: PartitionCoverage::default(),
+            chain_id: 0,
+        }
+    }
+
+    /// Set the chain whose in-memory PostgreSQL watermarks these writes update.
+    /// The ClickHouse sink carries its own (`ClickHouseSink::with_chain_id`).
+    pub fn with_chain_id(mut self, chain_id: u64) -> Self {
+        self.chain_id = chain_id;
+        self
+    }
+
+    /// Update the chain's in-memory PostgreSQL watermarks, row counts and
+    /// write rate after a successful write.
+    fn record_postgres_write(
+        &self,
+        blocks: &[BlockRow],
+        txs: &[TxRow],
+        logs: &[LogRow],
+        receipts: &[ReceiptRow],
+    ) {
+        const SINK: &str = "postgres";
+        let chain_id = self.chain_id;
+        if !blocks.is_empty() {
+            metrics::update_sink_block_rate(chain_id, SINK, blocks.len() as u64);
+        }
+        let tables = [
+            ("blocks", blocks.len(), blocks.iter().map(|b| b.num).max()),
+            ("txs", txs.len(), txs.iter().map(|t| t.block_num).max()),
+            ("logs", logs.len(), logs.iter().map(|l| l.block_num).max()),
+            (
+                "receipts",
+                receipts.len(),
+                receipts.iter().map(|r| r.block_num).max(),
+            ),
+        ];
+        for (table, rows, max) in tables {
+            if let Some(max) = max {
+                metrics::increment_sink_row_count(chain_id, SINK, table, rows as u64);
+                metrics::update_sink_watermark(chain_id, SINK, table, max);
+            }
         }
     }
 
@@ -101,13 +143,15 @@ impl SinkSet {
     pub async fn write_blocks(&self, blocks: &[BlockRow]) -> Result<()> {
         self.ensure_partitions(blocks.iter().map(|b| b.timestamp))
             .await?;
-        if let Some(ch) = &self.ch {
-            tokio::try_join!(
-                writer::write_blocks(&self.pool, blocks),
-                ch.write_blocks(blocks),
-            )?;
-        } else {
+        let write_postgres = async {
             writer::write_blocks(&self.pool, blocks).await?;
+            self.record_postgres_write(blocks, &[], &[], &[]);
+            Ok(())
+        };
+        if let Some(ch) = &self.ch {
+            tokio::try_join!(write_postgres, ch.write_blocks(blocks))?;
+        } else {
+            write_postgres.await?;
         }
         Ok(())
     }
@@ -115,10 +159,15 @@ impl SinkSet {
     pub async fn write_txs(&self, txs: &[TxRow]) -> Result<()> {
         self.ensure_partitions(txs.iter().map(|t| t.block_timestamp))
             .await?;
-        if let Some(ch) = &self.ch {
-            tokio::try_join!(writer::write_txs(&self.pool, txs), ch.write_txs(txs),)?;
-        } else {
+        let write_postgres = async {
             writer::write_txs(&self.pool, txs).await?;
+            self.record_postgres_write(&[], txs, &[], &[]);
+            Ok(())
+        };
+        if let Some(ch) = &self.ch {
+            tokio::try_join!(write_postgres, ch.write_txs(txs))?;
+        } else {
+            write_postgres.await?;
         }
         Ok(())
     }
@@ -126,10 +175,15 @@ impl SinkSet {
     pub async fn write_logs(&self, logs: &[LogRow]) -> Result<()> {
         self.ensure_partitions(logs.iter().map(|l| l.block_timestamp))
             .await?;
-        if let Some(ch) = &self.ch {
-            tokio::try_join!(writer::write_logs(&self.pool, logs), ch.write_logs(logs),)?;
-        } else {
+        let write_postgres = async {
             writer::write_logs(&self.pool, logs).await?;
+            self.record_postgres_write(&[], &[], logs, &[]);
+            Ok(())
+        };
+        if let Some(ch) = &self.ch {
+            tokio::try_join!(write_postgres, ch.write_logs(logs))?;
+        } else {
+            write_postgres.await?;
         }
         Ok(())
     }
@@ -137,13 +191,15 @@ impl SinkSet {
     pub async fn write_receipts(&self, receipts: &[ReceiptRow]) -> Result<()> {
         self.ensure_partitions(receipts.iter().map(|r| r.block_timestamp))
             .await?;
-        if let Some(ch) = &self.ch {
-            tokio::try_join!(
-                writer::write_receipts(&self.pool, receipts),
-                ch.write_receipts(receipts),
-            )?;
-        } else {
+        let write_postgres = async {
             writer::write_receipts(&self.pool, receipts).await?;
+            self.record_postgres_write(&[], &[], &[], receipts);
+            Ok(())
+        };
+        if let Some(ch) = &self.ch {
+            tokio::try_join!(write_postgres, ch.write_receipts(receipts))?;
+        } else {
+            write_postgres.await?;
         }
         Ok(())
     }
@@ -272,10 +328,12 @@ impl SinkSet {
                     receipts,
                     application_name,
                 )
-                .await
+                .await?;
             } else {
-                writer::write_batch(&self.pool, blocks, txs, logs, receipts).await
+                writer::write_batch(&self.pool, blocks, txs, logs, receipts).await?;
             }
+            self.record_postgres_write(blocks, txs, logs, receipts);
+            Ok(())
         };
 
         match (target, &self.ch) {

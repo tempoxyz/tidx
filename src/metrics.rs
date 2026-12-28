@@ -328,7 +328,7 @@ pub fn record_clickhouse_rows(count: u64) {
 
 // ── Per-sink watermarks (in-memory, no table scans) ──────────────────────
 //
-// Tracks the highest block number written to each table in each sink.
+// Tracks the highest block number written to each table in each chain's sinks.
 // Updated atomically on every write, queried by status endpoints for
 // instant per-table progress without touching the actual tables.
 
@@ -380,35 +380,51 @@ impl SinkWatermarks {
     }
 }
 
-static PG_WATERMARKS: OnceLock<SinkWatermarks> = OnceLock::new();
-static CH_WATERMARKS: OnceLock<SinkWatermarks> = OnceLock::new();
+type SinkKey = (u64, &'static str);
 
-fn watermarks_for(sink: &str) -> &'static SinkWatermarks {
+static WATERMARKS: OnceLock<
+    std::sync::Mutex<std::collections::HashMap<SinkKey, std::sync::Arc<SinkWatermarks>>>,
+> = OnceLock::new();
+
+/// Sink names are normalized to the two backends so keys stay `'static`.
+fn sink_key(chain_id: u64, sink: &str) -> SinkKey {
     match sink {
-        "clickhouse" => CH_WATERMARKS.get_or_init(SinkWatermarks::new),
-        _ => PG_WATERMARKS.get_or_init(SinkWatermarks::new),
+        "clickhouse" => (chain_id, "clickhouse"),
+        _ => (chain_id, "postgres"),
     }
 }
 
-/// Update the high-water mark for a table in a sink.
+/// Watermarks of one chain's sink.
+fn watermarks_for(chain_id: u64, sink: &str) -> std::sync::Arc<SinkWatermarks> {
+    let map = WATERMARKS.get_or_init(Default::default);
+    let mut map = map.lock().unwrap();
+    map.entry(sink_key(chain_id, sink))
+        .or_insert_with(|| std::sync::Arc::new(SinkWatermarks::new()))
+        .clone()
+}
+
+/// Update the high-water mark for a table in a chain's sink.
 /// Only increases (never decreases) to handle concurrent writers.
-pub fn update_sink_watermark(sink: &str, table: &str, max_block: i64) {
-    let wm = watermarks_for(sink);
+pub fn update_sink_watermark(chain_id: u64, sink: &str, table: &str, max_block: i64) {
+    let wm = watermarks_for(chain_id, sink);
     let atomic = wm.get_table(table);
     atomic.fetch_max(max_block, Ordering::Relaxed);
 }
 
-/// Get the high-water mark for a table in a sink, or None if no writes yet.
-pub fn get_sink_watermark(sink: &str, table: &str) -> Option<i64> {
-    let wm = watermarks_for(sink);
+/// Get the high-water mark for a table in a chain's sink, or None if no writes yet.
+pub fn get_sink_watermark(chain_id: u64, sink: &str, table: &str) -> Option<i64> {
+    let wm = watermarks_for(chain_id, sink);
     let val = wm.get_table(table).load(Ordering::Relaxed);
     if val >= 0 { Some(val) } else { None }
 }
 
-/// Get all 4 table watermarks for a sink as (blocks, txs, logs, receipts).
-pub fn get_sink_watermarks(sink: &str) -> (Option<i64>, Option<i64>, Option<i64>, Option<i64>) {
+/// Get all 4 table watermarks for a chain's sink as (blocks, txs, logs, receipts).
+pub fn get_sink_watermarks(
+    chain_id: u64,
+    sink: &str,
+) -> (Option<i64>, Option<i64>, Option<i64>, Option<i64>) {
     let to_opt = |v: i64| if v >= 0 { Some(v) } else { None };
-    let wm = watermarks_for(sink);
+    let wm = watermarks_for(chain_id, sink);
     (
         to_opt(wm.blocks.load(Ordering::Relaxed)),
         to_opt(wm.txs.load(Ordering::Relaxed)),
@@ -417,16 +433,16 @@ pub fn get_sink_watermarks(sink: &str) -> (Option<i64>, Option<i64>, Option<i64>
     )
 }
 
-/// Increment the cumulative row count for a table in a sink.
-pub fn increment_sink_row_count(sink: &str, table: &str, count: u64) {
-    let wm = watermarks_for(sink);
+/// Increment the cumulative row count for a table in a chain's sink.
+pub fn increment_sink_row_count(chain_id: u64, sink: &str, table: &str, count: u64) {
+    let wm = watermarks_for(chain_id, sink);
     wm.get_row_counter(table)
         .fetch_add(count, Ordering::Relaxed);
 }
 
-/// Get cumulative row counts for a sink as (blocks, txs, logs, receipts).
-pub fn get_sink_row_counts(sink: &str) -> (u64, u64, u64, u64) {
-    let wm = watermarks_for(sink);
+/// Get cumulative row counts for a chain's sink as (blocks, txs, logs, receipts).
+pub fn get_sink_row_counts(chain_id: u64, sink: &str) -> (u64, u64, u64, u64) {
+    let wm = watermarks_for(chain_id, sink);
     (
         wm.blocks_rows.load(Ordering::Relaxed),
         wm.txs_rows.load(Ordering::Relaxed),
@@ -443,18 +459,20 @@ struct RateWindow {
     current_rate: f64,
 }
 
-static SINK_RATES: OnceLock<std::sync::Mutex<std::collections::HashMap<String, RateWindow>>> =
+static SINK_RATES: OnceLock<std::sync::Mutex<std::collections::HashMap<SinkKey, RateWindow>>> =
     OnceLock::new();
 
-/// Record that `count` blocks were written to `sink` (e.g., "postgres", "clickhouse").
-pub fn update_sink_block_rate(sink: &str, count: u64) {
+/// Record that `count` blocks were written to a chain's `sink` (e.g., "postgres", "clickhouse").
+pub fn update_sink_block_rate(chain_id: u64, sink: &str, count: u64) {
     let rates = SINK_RATES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut map = rates.lock().unwrap();
-    let entry = map.entry(sink.to_string()).or_insert_with(|| RateWindow {
-        last_reset: Instant::now(),
-        rows_since_reset: 0,
-        current_rate: 0.0,
-    });
+    let entry = map
+        .entry(sink_key(chain_id, sink))
+        .or_insert_with(|| RateWindow {
+            last_reset: Instant::now(),
+            rows_since_reset: 0,
+            current_rate: 0.0,
+        });
     entry.rows_since_reset += count;
     let elapsed = entry.last_reset.elapsed();
     if elapsed.as_secs() >= 3 {
@@ -465,10 +483,12 @@ pub fn update_sink_block_rate(sink: &str, count: u64) {
 }
 
 /// Get the current write rate (blocks/sec) for a sink, or None if not yet measured.
-pub fn get_sink_block_rate(sink: &str) -> Option<f64> {
+pub fn get_sink_block_rate(chain_id: u64, sink: &str) -> Option<f64> {
     let rates = SINK_RATES.get()?;
     let map = rates.lock().unwrap();
-    map.get(sink).map(|w| w.current_rate).filter(|r| *r > 0.0)
+    map.get(&sink_key(chain_id, sink))
+        .map(|w| w.current_rate)
+        .filter(|r| *r > 0.0)
 }
 
 fn reverse_backfill_remaining(current_block: u64, target_block: u64) -> u64 {

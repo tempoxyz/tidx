@@ -79,6 +79,18 @@ impl Pruner {
             return Ok(0);
         }
 
+        // Finish drops an earlier round detached but did not get to drop.
+        let leftovers = partitions::drop_detached_partitions(pool).await?;
+        if !leftovers.is_empty() {
+            info!(
+                chain_id = self.chain_id,
+                partitions = ?leftovers,
+                "Dropped partitions left detached by an earlier prune round"
+            );
+            // A write may have cached a week as covered while its name was taken.
+            self.sinks.reset_partition_coverage().await;
+        }
+
         // Candidate weeks: blocks partitions whose entire range is below cutoff.
         let cutoff = Utc::now() - self.keep;
         let candidates: Vec<_> = partitions::list_partitions(pool, "blocks")

@@ -229,13 +229,18 @@ async fn print_status(config: &Config) -> Result<()> {
 
         // PostgreSQL per-table status (from in-memory watermarks)
         println!("│");
-        print_store_status_from_watermarks("PostgreSQL", "postgres", head as i64);
+        print_store_status_from_watermarks(chain.chain_id, "PostgreSQL", "postgres", head as i64);
 
         // ClickHouse per-table status (from in-memory watermarks)
         if let Some(ref ch_config) = chain.clickhouse {
             if ch_config.enabled {
                 println!("│");
-                print_store_status_from_watermarks("ClickHouse", "clickhouse", head as i64);
+                print_store_status_from_watermarks(
+                    chain.chain_id,
+                    "ClickHouse",
+                    "clickhouse",
+                    head as i64,
+                );
             }
         }
 
@@ -334,17 +339,18 @@ async fn print_json_status(config: &Config) -> Result<()> {
 }
 
 /// Print per-table status using in-memory watermarks (instant, no DB queries).
-fn print_store_status_from_watermarks(label: &str, sink_name: &str, head: i64) {
-    let rate = tidx::metrics::get_sink_block_rate(sink_name);
+fn print_store_status_from_watermarks(chain_id: u64, label: &str, sink_name: &str, head: i64) {
+    let rate = tidx::metrics::get_sink_block_rate(chain_id, sink_name);
     if let Some(r) = rate {
         println!("│  {label} ({:.0} blk/s)", r);
     } else {
         println!("│  {label}");
     }
-    let (_, txs_count, logs_count, receipts_count) = tidx::metrics::get_sink_row_counts(sink_name);
+    let (_, txs_count, logs_count, receipts_count) =
+        tidx::metrics::get_sink_row_counts(chain_id, sink_name);
 
     // blocks: show watermark / head progress
-    let blocks_wm = tidx::metrics::get_sink_watermark(sink_name, "blocks");
+    let blocks_wm = tidx::metrics::get_sink_watermark(chain_id, sink_name, "blocks");
     print_table_row("├", "blocks", blocks_wm, head);
 
     // txs, logs, receipts: show row counts

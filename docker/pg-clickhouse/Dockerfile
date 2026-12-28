@@ -89,6 +89,9 @@ COPY --chmod=644 --from=build \
     /dest/usr/share/postgresql/${PG_MAJOR}/extension/*.* \
     /usr/share/postgresql/${PG_MAJOR}/extension/
 
+# The previous image shipped an unreleased 0.4 catalog.
+COPY --chmod=644 pg_clickhouse--0.4--0.11.sql /usr/share/postgresql/${PG_MAJOR}/extension/
+
 COPY --chmod=755 --from=build \
     /dest/usr/lib/postgresql/${PG_MAJOR}/lib/*.so* \
     /usr/lib/postgresql/${PG_MAJOR}/lib/

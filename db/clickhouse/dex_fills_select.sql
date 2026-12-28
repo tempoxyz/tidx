@@ -7,8 +7,9 @@
 --   word0 amountFilled hex 3..66   (value in the low 16 bytes, 35..66)
 --   word1 partialFill  hex 67..130 (bool in the last byte, 129..130)
 --
--- The pair (`token`, `isBid`, `tick`) is not on this event; resolve it by
--- joining `orderId` to `dex_orders`.
+-- The pair, side, and tick (`token`, `isBid`, `tick`) are not on this event.
+-- They are the order's state at the fill: its latest `dex_order_events` row
+-- before the fill's `(block_num, log_idx)`.
 SELECT
     block_num,
     block_timestamp,

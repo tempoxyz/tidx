@@ -10,6 +10,8 @@ use sqlparser::tokenizer::{Location, Token, Tokenizer};
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
+use super::validator::MAX_QUERY_LENGTH;
+
 /// Raw columns on the `logs` table that can be safely pushed down into CTEs.
 const RAW_PUSHDOWN_COLUMNS: &[&str] = &[
     "block_num",
@@ -21,6 +23,12 @@ const RAW_PUSHDOWN_COLUMNS: &[&str] = &[
 ];
 
 const MAX_ABI_TYPE_DEPTH: usize = 10;
+
+/// Maximum number of `signature` params a single query may carry.
+const MAX_EVENT_SIGNATURES: usize = 16;
+
+/// Maximum combined ABI head size, in bytes, of an event's non-indexed params.
+const MAX_EVENT_DATA_HEAD_BYTES: usize = i32::MAX as usize / 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventSignature {
@@ -66,6 +74,15 @@ impl EventSignature {
 
         let params_str = &sig[open_paren + 1..close_paren];
         let params = parse_params(params_str)?;
+
+        // Non-indexed params are laid out back to back in the data section;
+        // every decoded offset must fit the engines' integer positions.
+        params
+            .iter()
+            .filter(|p| !p.indexed)
+            .try_fold(0usize, |total, p| total.checked_add(p.ty.head_size()?))
+            .filter(|total| *total <= MAX_EVENT_DATA_HEAD_BYTES)
+            .ok_or_else(|| anyhow!("Invalid signature: event data layout too large"))?;
 
         let canonical = Self::canonical_signature(&name, &params);
         let hash = Keccak256::digest(canonical.as_bytes());
@@ -257,7 +274,7 @@ impl EventSignature {
                 (expr, topic_idx + 1, data_offset)
             } else {
                 let expr = param.ty.data_decode_sql_tiered(data_offset);
-                (expr, topic_idx, data_offset + 32)
+                (expr, topic_idx, data_offset + param.ty.head_size_or_max())
             };
 
             topic_idx = new_topic_idx;
@@ -296,7 +313,7 @@ impl EventSignature {
                 (expr, topic_idx + 1, data_offset)
             } else {
                 let expr = param.ty.data_decode_sql_clickhouse(data_offset);
-                (expr, topic_idx, data_offset + 32)
+                (expr, topic_idx, data_offset + param.ty.head_size_or_max())
             };
 
             topic_idx = new_topic_idx;
@@ -335,7 +352,7 @@ impl EventSignature {
                 (expr, topic_idx + 1, data_offset)
             } else {
                 let expr = param.ty.data_decode_sql_postgres(data_offset);
-                (expr, topic_idx, data_offset + 32)
+                (expr, topic_idx, data_offset + param.ty.head_size_or_max())
             };
 
             topic_idx = new_topic_idx;
@@ -402,10 +419,7 @@ impl EventSignature {
     /// Normalize table references in SQL to match the CTE name (case-insensitive).
     /// E.g., if event name is "Transfer", converts "FROM transfer" or "FROM TRANSFER" to "FROM Transfer"
     pub fn normalize_table_references(&self, sql: &str) -> String {
-        // Build a case-insensitive regex to match the event name as a table reference
-        let pattern = format!(r"(?i)\b{}\b", regex_lite::escape(&self.name));
-        let re = regex_lite::Regex::new(&pattern).unwrap();
-        re.replace_all(sql, self.name.as_str()).into_owned()
+        normalize_event_table_references(std::slice::from_ref(self), sql)
     }
 
     /// Rewrite a SQL query to push down filters on decoded columns to use indexed raw columns.
@@ -500,6 +514,8 @@ fn apply_event_signature_ctes(
         return Ok(sql.to_string());
     }
 
+    check_event_signature_limits(sql, signatures)?;
+
     let sigs: Vec<EventSignature> = signatures
         .iter()
         .map(|s| EventSignature::parse(s))
@@ -515,20 +531,16 @@ fn apply_event_signature_ctes(
         }
     }
 
-    let mut rewritten_sql = sql.to_string();
-    for sig in &sigs {
-        rewritten_sql = sig.normalize_table_references(&rewritten_sql);
-    }
+    let mut rewritten_sql = normalize_event_table_references(&sigs, sql);
     rewritten_sql =
         super::filters::rewrite(&rewritten_sql, &sigs, dialect.parser_dialect().as_ref());
 
-    let pushdown = |sig: &EventSignature| {
-        extract_raw_column_predicates_for_table(
-            &rewritten_sql,
-            matches!(dialect, EventCteDialect::ClickHouse).then_some("logs"),
-            Some(&sig.name),
-        )
-    };
+    let table_names: Vec<&str> = sigs.iter().map(|sig| sig.name.as_str()).collect();
+    let pushdowns = extract_raw_column_predicates_for_tables(
+        &rewritten_sql,
+        matches!(dialect, EventCteDialect::ClickHouse).then_some("logs"),
+        Some(&table_names),
+    );
     let ctes: Vec<String> = match dialect {
         EventCteDialect::Postgres => {
             let used_columns = extract_column_references(&rewritten_sql);
@@ -538,12 +550,14 @@ fn apply_event_signature_ctes(
                 Some(&used_columns)
             };
             sigs.iter()
-                .map(|sig| sig.to_cte_sql_postgres_with_pushdown(filter, &pushdown(sig)))
+                .zip(&pushdowns)
+                .map(|(sig, pushdown)| sig.to_cte_sql_postgres_with_pushdown(filter, pushdown))
                 .collect()
         }
         EventCteDialect::ClickHouse => sigs
             .iter()
-            .map(|sig| sig.to_cte_sql_clickhouse_with_pushdown(None, &pushdown(sig)))
+            .zip(&pushdowns)
+            .map(|(sig, pushdown)| sig.to_cte_sql_clickhouse_with_pushdown(None, pushdown))
             .collect(),
         EventCteDialect::Tiered => {
             let used_columns = extract_column_references(&rewritten_sql);
@@ -553,12 +567,61 @@ fn apply_event_signature_ctes(
                 Some(&used_columns)
             };
             sigs.iter()
-                .map(|sig| sig.to_cte_sql_tiered_with_pushdown(filter, &pushdown(sig)))
+                .zip(&pushdowns)
+                .map(|(sig, pushdown)| sig.to_cte_sql_tiered_with_pushdown(filter, pushdown))
                 .collect()
         }
     };
 
     merge_event_ctes(&rewritten_sql, &ctes, &event_names, dialect)
+}
+
+/// Rejects signature input that is too large to rewrite, before any of it is
+/// parsed.
+///
+/// The rewrite scans the SQL once per request, so bounding the raw input
+/// bounds its cost; the composed query is checked against the same limit when
+/// it is validated.
+pub(crate) fn check_event_signature_limits(sql: &str, signatures: &[&str]) -> Result<()> {
+    if signatures.len() > MAX_EVENT_SIGNATURES {
+        return Err(anyhow!(
+            "Too many event signatures ({} given, max {})",
+            signatures.len(),
+            MAX_EVENT_SIGNATURES
+        ));
+    }
+    let size = sql.len() + signatures.iter().map(|s| s.len()).sum::<usize>();
+    if size > MAX_QUERY_LENGTH {
+        return Err(anyhow!(
+            "Query too large ({} bytes, max {})",
+            size,
+            MAX_QUERY_LENGTH
+        ));
+    }
+    Ok(())
+}
+
+/// Rewrites every case-insensitive reference to an event name in `sql` to the
+/// signature's spelling, in one pass over `sql`.
+///
+/// Event names are distinct ignoring case and consist of ASCII word
+/// characters only, so the word-bounded matches never overlap and each
+/// lowercased match is a key of `names`.
+fn normalize_event_table_references(sigs: &[EventSignature], sql: &str) -> String {
+    let names: HashMap<String, &str> = sigs
+        .iter()
+        .map(|sig| (sig.name.to_lowercase(), sig.name.as_str()))
+        .collect();
+    let alternatives: Vec<String> = sigs
+        .iter()
+        .map(|sig| regex_lite::escape(&sig.name))
+        .collect();
+    let re = regex_lite::Regex::new(&format!(r"(?i)\b(?:{})\b", alternatives.join("|")))
+        .expect("escaped event names form a valid regex");
+    re.replace_all(sql, |caps: &regex_lite::Captures<'_>| {
+        names[&caps[0].to_lowercase()].to_string()
+    })
+    .into_owned()
 }
 
 struct UserWithInfo {
@@ -655,7 +718,52 @@ fn top_level_with_end(sql: &str, dialect: &dyn Dialect) -> Result<usize> {
     Err(anyhow!("Failed to locate WITH clause"))
 }
 
-pub(super) fn byte_index_for_location(sql: &str, location: Location) -> Option<usize> {
+/// Cuts the statement delimiters (`;`) around a statement, keeping its text as
+/// written: the result runs from the first token that is not a `;` to the end
+/// of the last one.
+///
+/// The validators accept `;` around a statement, but text appended after it
+/// (a `LIMIT`) or a wrapper around it (a subquery) would end up behind the
+/// delimiter and be a syntax error. Whitespace and comments around the
+/// statement stay when no delimiter is on that side. The dialect must be the
+/// one the statement runs under, as it decides how string literals escape.
+pub(crate) fn trim_statement_delimiters<'a>(
+    sql: &'a str,
+    dialect: &dyn Dialect,
+) -> Result<&'a str> {
+    let tokens = Tokenizer::new(dialect, sql)
+        .tokenize_with_location()
+        .map_err(|e| anyhow!("SQL parse error: {e}"))?;
+    let code: Vec<_> = tokens
+        .iter()
+        .filter(|token| !matches!(token.token, Token::Whitespace(_)))
+        .collect();
+    let (Some(first), Some(last)) = (
+        code.iter()
+            .position(|token| token.token != Token::SemiColon),
+        code.iter()
+            .rposition(|token| token.token != Token::SemiColon),
+    ) else {
+        return Err(anyhow!("Empty query"));
+    };
+    let locate = |location| {
+        byte_index_for_location(sql, location)
+            .ok_or_else(|| anyhow!("Failed to locate the statement"))
+    };
+    let start = if first == 0 {
+        0
+    } else {
+        locate(code[first].span.start)?
+    };
+    let end = if last + 1 == code.len() {
+        sql.len()
+    } else {
+        locate(code[last].span.end)?
+    };
+    Ok(&sql[start..end])
+}
+
+pub(crate) fn byte_index_for_location(sql: &str, location: Location) -> Option<usize> {
     if location.line == 0 || location.column == 0 {
         return None;
     }
@@ -881,52 +989,74 @@ pub fn extract_raw_column_predicates(sql: &str) -> Vec<String> {
 }
 
 fn extract_raw_column_predicates_with_qualifier(sql: &str, qualifier: Option<&str>) -> Vec<String> {
-    extract_raw_column_predicates_for_table(sql, qualifier, None)
+    extract_raw_column_predicates_for_tables(sql, qualifier, None)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
 }
 
-fn extract_raw_column_predicates_for_table(
+/// Extracts the raw-column predicates of each table in `tables` from one
+/// parse of `sql`, in the order of `tables`. With `None`, a single entry
+/// covers every table name.
+fn extract_raw_column_predicates_for_tables(
     sql: &str,
     qualifier: Option<&str>,
-    table: Option<&str>,
-) -> Vec<String> {
+    tables: Option<&[&str]>,
+) -> Vec<Vec<String>> {
+    let count = tables.map_or(1, <[_]>::len);
     let dialect = GenericDialect {};
     let Ok(statements) = Parser::parse_sql(&dialect, sql) else {
-        return Vec::new();
+        return vec![Vec::new(); count];
     };
     let mut visitor = RawPredicateVisitor {
-        predicates: Vec::new(),
         qualifier,
-        references: 0,
-        table,
+        tables,
+        scans: (0..count).map(|_| TableScan::default()).collect(),
     };
     let _ = statements.visit(&mut visitor);
-    // A shared CTE cannot be restricted by just one of its consumers.
-    if visitor.references == 1 {
-        visitor.predicates
-    } else {
-        Vec::new()
-    }
+    visitor
+        .scans
+        .into_iter()
+        // A shared CTE cannot be restricted by just one of its consumers.
+        .map(|scan| {
+            if scan.references == 1 {
+                scan.predicates
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
 }
 
 struct RawPredicateVisitor<'a> {
-    predicates: Vec<String>,
     qualifier: Option<&'a str>,
+    tables: Option<&'a [&'a str]>,
+    /// One entry per table in `tables`, or a single entry without it.
+    scans: Vec<TableScan>,
+}
+
+#[derive(Default)]
+struct TableScan {
+    predicates: Vec<String>,
     references: usize,
-    table: Option<&'a str>,
 }
 
 impl RawPredicateVisitor<'_> {
-    fn matches(&self, factor: &TableFactor) -> bool {
+    /// Index into `scans` of the table that `factor` references, if any.
+    fn matches(&self, factor: &TableFactor) -> Option<usize> {
         let TableFactor::Table { name, .. } = factor else {
-            return false;
+            return None;
         };
         let [part] = name.0.as_slice() else {
-            return false;
+            return None;
         };
-        part.as_ident().is_some_and(|name| {
-            self.table
-                .is_none_or(|table| name.value.eq_ignore_ascii_case(table))
-        })
+        let name = part.as_ident()?;
+        match self.tables {
+            None => Some(0),
+            Some(tables) => tables
+                .iter()
+                .position(|table| name.value.eq_ignore_ascii_case(table)),
+        }
     }
 
     fn collect(&mut self, body: &SetExpr) {
@@ -942,9 +1072,11 @@ impl RawPredicateVisitor<'_> {
                 let TableFactor::Table { alias, args, .. } = &source.relation else {
                     return;
                 };
+                let Some(scan) = self.matches(&source.relation) else {
+                    return;
+                };
                 // Joins and output aliases can change which column an unqualified name denotes.
                 if !source.joins.is_empty()
-                    || !self.matches(&source.relation)
                     || args.is_some()
                     || alias
                         .as_ref()
@@ -958,7 +1090,7 @@ impl RawPredicateVisitor<'_> {
                     return;
                 }
                 if let Some(selection) = &select.selection {
-                    self.collect_conjuncts(selection);
+                    self.collect_conjuncts(scan, selection);
                 }
             }
             // Nested queries are visited independently by the AST visitor.
@@ -966,19 +1098,19 @@ impl RawPredicateVisitor<'_> {
         }
     }
 
-    fn collect_conjuncts(&mut self, expr: &Expr) {
+    fn collect_conjuncts(&mut self, scan: usize, expr: &Expr) {
         match expr {
-            Expr::Nested(expr) => self.collect_conjuncts(expr),
+            Expr::Nested(expr) => self.collect_conjuncts(scan, expr),
             Expr::BinaryOp {
                 left,
                 op: BinaryOperator::And,
                 right,
             } => {
-                self.collect_conjuncts(left);
-                self.collect_conjuncts(right);
+                self.collect_conjuncts(scan, left);
+                self.collect_conjuncts(scan, right);
             }
             // Never descend into OR, NOT, functions, or subqueries: their children need not hold.
-            _ => extract_raw_predicate(expr, &mut self.predicates, self.qualifier),
+            _ => extract_raw_predicate(expr, &mut self.scans[scan].predicates, self.qualifier),
         }
     }
 }
@@ -992,8 +1124,8 @@ impl Visitor for RawPredicateVisitor<'_> {
     }
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
-        if self.matches(factor) {
-            self.references += 1;
+        if let Some(scan) = self.matches(factor) {
+            self.scans[scan].references += 1;
         }
         ControlFlow::Continue(())
     }
@@ -1041,7 +1173,10 @@ fn extract_raw_predicate(expr: &Expr, predicates: &mut Vec<String>, qualifier: O
             for item in list {
                 if let Expr::Value(v) = item {
                     match &v.value {
-                        Value::SingleQuotedString(s) => values.push(format!("'{s}'")),
+                        Value::SingleQuotedString(s) => match pushdown_string_literal(s) {
+                            Some(literal) => values.push(literal),
+                            None => return,
+                        },
                         Value::Number(n, _) => values.push(n.clone()),
                         _ => return,
                     }
@@ -1114,10 +1249,22 @@ fn qualify_raw_column(column: &str, qualifier: Option<&str>) -> String {
     )
 }
 
+/// Quote a parsed string value for a pushed-down predicate. The parser has
+/// already decoded doubled quotes, so they are doubled again. Values with a
+/// backslash are not pushed down: ClickHouse reads a backslash in a string
+/// literal as an escape and PostgreSQL does not, so no single spelling means
+/// the same value on every engine. The caller's own predicate still applies.
+fn pushdown_string_literal(s: &str) -> Option<String> {
+    if s.contains('\\') {
+        return None;
+    }
+    Some(format!("'{}'", s.replace('\'', "''")))
+}
+
 fn expr_to_sql_literal(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Value(v) => match &v.value {
-            Value::SingleQuotedString(s) => Some(format!("'{s}'")),
+            Value::SingleQuotedString(s) => pushdown_string_literal(s),
             Value::Number(n, _) => Some(n.clone()),
             _ => None,
         },
@@ -1320,6 +1467,36 @@ impl AbiType {
         }
     }
 
+    /// Whether the type is ABI-dynamic (encoded as an offset into the tail).
+    pub fn is_dynamic(&self) -> bool {
+        match self {
+            AbiType::String | AbiType::Bytes(None) | AbiType::DynamicArray(_) => true,
+            AbiType::FixedArray(inner, _) => inner.is_dynamic(),
+            AbiType::Tuple(types) => types.iter().any(AbiType::is_dynamic),
+            _ => false,
+        }
+    }
+
+    /// Bytes the type occupies in the ABI head: one 32-byte word for scalars
+    /// and dynamic types, the inline elements for static fixed arrays and
+    /// tuples. None if the size overflows.
+    pub fn head_size(&self) -> Option<usize> {
+        if self.is_dynamic() {
+            return Some(32);
+        }
+        match self {
+            AbiType::FixedArray(inner, size) => inner.head_size()?.checked_mul(*size),
+            AbiType::Tuple(types) => types
+                .iter()
+                .try_fold(0usize, |total, ty| total.checked_add(ty.head_size()?)),
+            _ => Some(32),
+        }
+    }
+
+    fn head_size_or_max(&self) -> usize {
+        self.head_size().unwrap_or(MAX_EVENT_DATA_HEAD_BYTES)
+    }
+
     // PostgreSQL decode functions (bytea-based)
 
     pub fn topic_decode_sql_postgres(&self, topic_idx: usize) -> String {
@@ -1327,7 +1504,9 @@ impl AbiType {
         let col = format!("topic{}", topic_idx.saturating_sub(1));
         match self {
             AbiType::Address => format!("abi_address({col})"),
-            AbiType::Uint(_) | AbiType::Int(_) => format!("abi_uint({col})"),
+            AbiType::Uint(_) => format!("abi_uint({col})"),
+            // intN is sign-extended to the full 32-byte word
+            AbiType::Int(_) => format!("abi_int({col})"),
             AbiType::Bool => format!("abi_bool({col})"),
             // bytesN is left-aligned in its 32-byte word
             AbiType::Bytes(Some(n)) if *n < 32 => format!("substring({col} FROM 1 FOR {n})"),
@@ -1370,8 +1549,12 @@ impl AbiType {
             // Address: last 20 bytes = last 40 hex chars, add 0x prefix
             AbiType::Address => format!("concat('0x', lower(substring({col}, 27)))"),
             // Uint: unhex the full 64 chars, reverse for big-endian, reinterpret
-            AbiType::Uint(_) | AbiType::Int(_) => {
+            AbiType::Uint(_) => {
                 format!("reinterpretAsUInt256(reverse(unhex(substring({col}, 3))))")
+            }
+            // Int: same word read as two's complement
+            AbiType::Int(_) => {
+                format!("reinterpretAsInt256(reverse(unhex(substring({col}, 3))))")
             }
             // Bool: check last byte (last 2 hex chars)
             AbiType::Bool => format!("unhex(substring({col}, 67, 2)) != unhex('00')"),
@@ -1445,8 +1628,11 @@ impl AbiType {
         match self {
             // Address: last 20 bytes = last 40 hex chars, keep 0x-text form
             AbiType::Address => format!("'0x' || lower(substring({col} FROM 27))"),
-            AbiType::Uint(_) | AbiType::Int(_) => {
+            AbiType::Uint(_) => {
                 format!("abi_uint(decode(substring({col} FROM 3), 'hex'))")
+            }
+            AbiType::Int(_) => {
+                format!("abi_int(decode(substring({col} FROM 3), 'hex'))")
             }
             AbiType::Bool => format!("abi_bool(decode(substring({col} FROM 3), 'hex'))"),
             // bytesN: '0x' plus the left-aligned first N bytes (2N hex chars)
@@ -1642,6 +1828,115 @@ mod tests {
         .unwrap_err();
 
         assert!(err.to_string().contains("Recursive CTEs"));
+    }
+
+    #[test]
+    fn test_apply_event_cte_rejects_too_many_signatures() {
+        let signatures: Vec<String> = (0..=MAX_EVENT_SIGNATURES)
+            .map(|i| format!("Evt{i}(uint256 value)"))
+            .collect();
+        let signatures: Vec<&str> = signatures.iter().map(String::as_str).collect();
+
+        let err =
+            apply_event_signature_ctes_postgres("SELECT * FROM Evt0", &signatures).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Too many event signatures (17 given, max 16)"
+        );
+
+        apply_event_signature_ctes_postgres(
+            "SELECT * FROM Evt0",
+            &signatures[..MAX_EVENT_SIGNATURES],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_apply_event_cte_rejects_oversized_input_before_parsing_signatures() {
+        // The signature is invalid: a parse error would mean it was parsed.
+        let sql = format!("SELECT * FROM Evt{}", " ".repeat(MAX_QUERY_LENGTH));
+        let err = apply_event_signature_ctes_postgres(&sql, &["not a signature"]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Query too large ({} bytes, max {MAX_QUERY_LENGTH})",
+                sql.len() + "not a signature".len()
+            )
+        );
+    }
+
+    #[test]
+    fn test_apply_event_cte_counts_signature_bytes_towards_size_limit() {
+        let signature = "Evt(uint256 value)";
+        let prefix = "SELECT * FROM Evt";
+        let limit_sql = format!(
+            "{prefix}{}",
+            " ".repeat(MAX_QUERY_LENGTH - signature.len() - prefix.len())
+        );
+        apply_event_signature_ctes_postgres(&limit_sql, &[signature]).unwrap();
+
+        let err = apply_event_signature_ctes_postgres(&format!("{limit_sql} "), &[signature])
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Query too large ({} bytes, max {MAX_QUERY_LENGTH})",
+                MAX_QUERY_LENGTH + 1
+            )
+        );
+    }
+
+    #[test]
+    fn test_apply_event_cte_normalizes_every_event_name_in_one_pass() {
+        let sql = apply_event_signature_ctes_clickhouse(
+            "SELECT deposited, redeemeds FROM DEPOSITED JOIN redeemed ON true",
+            &["Deposited(uint256 assets)", "Redeemed(uint256 assets)"],
+        )
+        .unwrap();
+        assert!(
+            sql.ends_with("SELECT Deposited, redeemeds FROM Deposited JOIN Redeemed ON true"),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn test_apply_event_cte_pushes_down_each_event_table_independently() {
+        let deposited = EventSignature::parse("Deposited(uint256 assets)").unwrap();
+        let redeemed = EventSignature::parse("Redeemed(uint256 assets)").unwrap();
+        let signatures = ["Deposited(uint256 assets)", "Redeemed(uint256 assets)"];
+
+        // Each event table is scanned once, so each keeps its own predicates.
+        let query = "SELECT * FROM Deposited WHERE block_num > 100 \
+                     UNION ALL SELECT * FROM Redeemed WHERE block_num < 50";
+        assert_eq!(
+            apply_event_signature_ctes_clickhouse(
+                &query
+                    .replace("Deposited", "deposited")
+                    .replace("Redeemed", "REDEEMED"),
+                &signatures
+            )
+            .unwrap(),
+            format!(
+                "WITH {}, {} {query}",
+                deposited
+                    .to_cte_sql_clickhouse_with_pushdown(None, &["logs.block_num > 100".into()]),
+                redeemed.to_cte_sql_clickhouse_with_pushdown(None, &["logs.block_num < 50".into()]),
+            )
+        );
+
+        // A table referenced twice is shared by its consumers, so only the
+        // table scanned once is restricted.
+        let query = "SELECT * FROM Deposited WHERE block_num > 100 \
+                     UNION ALL SELECT * FROM Deposited WHERE block_num < 50 \
+                     UNION ALL SELECT * FROM Redeemed WHERE block_num < 7";
+        assert_eq!(
+            apply_event_signature_ctes_clickhouse(query, &signatures).unwrap(),
+            format!(
+                "WITH {}, {} {query}",
+                deposited.to_cte_sql_clickhouse_with_pushdown(None, &[]),
+                redeemed.to_cte_sql_clickhouse_with_pushdown(None, &["logs.block_num < 7".into()]),
+            )
+        );
     }
 
     #[test]
@@ -2032,6 +2327,91 @@ mod tests {
     }
 
     #[test]
+    fn test_indexed_signed_int_uses_signed_decoder() {
+        let sig = EventSignature::parse("TickSet(int24 indexed tick, int24 delta)").unwrap();
+        assert!(
+            sig.to_cte_sql_postgres()
+                .contains(r#"abi_int(topic1) AS "tick""#)
+        );
+        assert!(
+            sig.to_cte_sql_clickhouse()
+                .contains(r#"reinterpretAsInt256(reverse(unhex(substring(topic1, 3)))) AS "tick""#)
+        );
+        assert!(
+            sig.to_cte_sql_tiered()
+                .contains(r#"abi_int(decode(substring(topic1 FROM 3), 'hex')) AS "tick""#)
+        );
+        let sig = EventSignature::parse("Mint(uint24 indexed id)").unwrap();
+        assert!(
+            sig.to_cte_sql_postgres()
+                .contains(r#"abi_uint(topic1) AS "id""#)
+        );
+    }
+
+    #[test]
+    fn test_static_fixed_array_advances_data_offset_by_its_words() {
+        let sig = EventSignature::parse("E(uint256[2] items, uint256 amount)").unwrap();
+        assert!(
+            sig.to_cte_sql_postgres()
+                .contains(r#"abi_uint(substring(data FROM 65 FOR 32)) AS "amount""#)
+        );
+        assert!(sig.to_cte_sql_clickhouse().contains(
+            r#"reinterpretAsUInt256(reverse(unhex(substring(data, 131, 64)))) AS "amount""#
+        ));
+        assert!(
+            sig.to_cte_sql_tiered().contains(
+                r#"abi_uint(decode(substring(data FROM 131 FOR 64), 'hex')) AS "amount""#
+            )
+        );
+
+        // Nested static arrays take every inline word; dynamic element types
+        // take one head word and indexed arrays none.
+        let sig = EventSignature::parse(
+            "E(bytes32[2][3] grid, string[2] names, uint8[4] indexed tags, address who)",
+        )
+        .unwrap();
+        assert!(
+            sig.to_cte_sql_postgres()
+                .contains(r#"abi_address(substring(data FROM 225 FOR 32)) AS "who""#)
+        );
+    }
+
+    #[test]
+    fn test_head_size() {
+        assert_eq!(AbiType::parse("uint256").unwrap().head_size(), Some(32));
+        assert_eq!(AbiType::parse("string").unwrap().head_size(), Some(32));
+        assert_eq!(AbiType::parse("uint8[]").unwrap().head_size(), Some(32));
+        assert_eq!(AbiType::parse("address[3]").unwrap().head_size(), Some(96));
+        assert_eq!(
+            AbiType::parse("bytes32[2][2]").unwrap().head_size(),
+            Some(128)
+        );
+        assert_eq!(AbiType::parse("bytes[2]").unwrap().head_size(), Some(32));
+        assert_eq!(
+            AbiType::parse(&format!("uint256[{}]", usize::MAX))
+                .unwrap()
+                .head_size(),
+            None
+        );
+    }
+
+    #[test]
+    fn test_parse_signature_rejects_oversized_data_layout() {
+        for sig in [
+            format!("E(uint256[{}] items)", usize::MAX),
+            "E(uint256[100000000] items)".to_string(),
+        ] {
+            let err = EventSignature::parse(&sig).unwrap_err();
+            assert!(
+                err.to_string().contains("event data layout too large"),
+                "{err}"
+            );
+        }
+        // Indexed arrays live in a topic hash, not in the data section.
+        EventSignature::parse("E(uint256[100000000] indexed items)").unwrap();
+    }
+
+    #[test]
     fn test_encode_address_for_topic() {
         let encoded = encode_address_for_topic("0xdAC17F958D2ee523a2206206994597C13D831ec7");
         assert_eq!(
@@ -2203,6 +2583,37 @@ mod tests {
             ),
             vec!["block_num <= 200"]
         );
+    }
+
+    #[test]
+    fn test_raw_pushdown_requotes_string_literals() {
+        assert_eq!(
+            extract_raw_column_predicates(
+                "SELECT * FROM Deposited WHERE address > ''' OR address > '''"
+            ),
+            vec!["address > ''' OR address > '''"]
+        );
+        assert_eq!(
+            extract_raw_column_predicates(
+                "SELECT * FROM Deposited WHERE address = 'a''b' AND tx_hash IN ('c''d', 'e')"
+            ),
+            vec!["address = 'a''b'", "tx_hash IN ('c''d', 'e')"]
+        );
+        // A backslash is an escape on ClickHouse only, so it is not pushed down.
+        for query in [
+            r"SELECT * FROM Deposited WHERE address = 'a\b'",
+            r"SELECT * FROM Deposited WHERE address IN ('a', 'b\')",
+        ] {
+            assert!(extract_raw_column_predicates(query).is_empty(), "{query}");
+        }
+
+        let rewritten = apply_event_signature_ctes_postgres(
+            "SELECT block_num FROM Memo WHERE address = 'a''b'",
+            &["Memo()"],
+        )
+        .unwrap();
+        assert!(rewritten.contains("AND address = 'a''b'"), "{rewritten}");
+        super::super::validator::validate_query(&rewritten).unwrap();
     }
 
     #[test]
