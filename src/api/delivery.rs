@@ -12,10 +12,11 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::serve::{Listener, ListenerExt, TapIo};
+use http_body::{Frame, SizeHint};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -106,17 +107,12 @@ async fn hold_query_permit_with(
         return response;
     }
 
-    let (mut parts, body) = response.into_parts();
+    let (parts, body) = response.into_parts();
     let bytes = match axum::body::to_bytes(body, usize::MAX).await {
         Ok(bytes) => bytes,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    parts
-        .headers
-        .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
-
-    let body = Delivery::start(bytes, permit, limits);
-    Response::from_parts(parts, Body::from_stream(body.into_stream()))
+    Response::from_parts(parts, Body::new(Delivery::start(bytes, permit, limits)))
 }
 
 /// What a buffered response still holds while it is being sent.
@@ -136,6 +132,10 @@ struct Pending {
 struct Delivery {
     pending: Arc<Mutex<Pending>>,
     total: usize,
+    /// Bytes handed to the connection so far.
+    sent: usize,
+    /// Whether the body ended with an error.
+    failed: bool,
     timer: AbortHandle,
 }
 
@@ -186,6 +186,8 @@ impl Delivery {
         Self {
             pending,
             total,
+            sent: 0,
+            failed: false,
             timer,
         }
     }
@@ -205,27 +207,44 @@ impl Delivery {
         }
         Some(chunk)
     }
+}
 
-    fn into_stream(self) -> impl futures::Stream<Item = io::Result<Bytes>> + Send {
-        let total = self.total;
-        futures::stream::unfold((self, 0usize), move |(delivery, sent)| async move {
-            if sent >= total {
-                return None;
+/// Reports its end together with the last chunk. Over HTTP/2 a body that only
+/// ends on the next poll is not polled again until the peer grants more
+/// window, so a response that uses up the window would never be finished.
+impl HttpBody for Delivery {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        if self.failed || self.is_end_stream() {
+            return Poll::Ready(None);
+        }
+        Poll::Ready(Some(match self.next_chunk() {
+            Some(chunk) => {
+                self.sent += chunk.len();
+                Ok(Frame::data(chunk))
             }
-            match delivery.next_chunk() {
-                Some(chunk) => {
-                    let sent = sent + chunk.len();
-                    Some((Ok(chunk), (delivery, sent)))
-                }
-                None => Some((
-                    Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "response delivery fell below the minimum rate",
-                    )),
-                    (delivery, total),
-                )),
+            None => {
+                self.failed = true;
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "response delivery fell below the minimum rate",
+                ))
             }
-        })
+        }))
+    }
+
+    /// True only once the whole response was sent, not when it was dropped.
+    fn is_end_stream(&self) -> bool {
+        self.sent >= self.total
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact((self.total - self.sent) as u64)
     }
 }
 
@@ -351,6 +370,7 @@ mod tests {
     use super::*;
     use crate::broadcast::Broadcaster;
     use crate::config::HttpConfig;
+    use axum::http::header;
     use axum::routing::{MethodRouter, get};
     use axum::{Json, Router, middleware};
     use std::collections::HashMap;
@@ -531,6 +551,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn h2_response_ends_when_its_length_uses_up_the_window() {
+        const LEN: usize = 2 * RESPONSE_CHUNK_BYTES + 100;
+        let addr = start_with(
+            get(|| async { vec![b'x'; LEN] }),
+            Arc::new(Semaphore::new(1)),
+            WRITE_STALL_TIMEOUT,
+            DeliveryLimits::default(),
+        )
+        .await;
+
+        // The client never grants more than the length of the body.
+        let (_client, response) = h2_response(addr, "/query", LEN as u32).await;
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], LEN.to_string());
+        let mut body = response.into_body();
+        let mut received = 0;
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), body.data())
+            .await
+            .unwrap_or_else(|_| panic!("stream still open after {received} of {LEN} bytes"))
+        {
+            received += chunk.unwrap().len();
+        }
+        assert_eq!(received, LEN);
+        assert!(body.is_end_stream());
+    }
+
+    #[tokio::test]
     async fn only_large_results_hold_the_permit_while_they_are_sent() {
         for (status, len, held) in [
             (StatusCode::OK, RESPONSE_CHUNK_BYTES, false),
@@ -634,11 +680,9 @@ mod tests {
     }
 
     /// Takes chunks from a delivery, pausing between them.
-    async fn drain(
-        stream: &mut (impl futures::Stream<Item = io::Result<Bytes>> + Unpin),
-        pause: Duration,
-    ) -> (usize, bool) {
+    async fn drain(delivery: Delivery, pause: Duration) -> (usize, bool) {
         use futures::StreamExt;
+        let mut stream = Body::new(delivery).into_data_stream();
         let mut sent = 0;
         while let Some(item) = stream.next().await {
             match item {
@@ -656,10 +700,9 @@ mod tests {
         let permit = Arc::new(permits.clone().acquire_owned().await.unwrap());
         let bytes = Bytes::from(vec![b'x'; 4 * 1024 * 1024]);
         let delivery = Delivery::start(bytes, permit, limits(Duration::from_millis(300)));
-        let mut stream = Box::pin(delivery.into_stream());
 
         // One 16 KiB chunk per 200 ms is 40 KiB per window, below 64 KiB.
-        let (sent, finished) = drain(&mut stream, Duration::from_millis(200)).await;
+        let (sent, finished) = drain(delivery, Duration::from_millis(200)).await;
         assert!(!finished, "slow delivery was not dropped");
         assert!(sent < 4 * 1024 * 1024);
         assert_eq!(permits.available_permits(), 1);
@@ -671,11 +714,10 @@ mod tests {
         let permit = Arc::new(permits.clone().acquire_owned().await.unwrap());
         let bytes = Bytes::from(vec![b'x'; 1024 * 1024]);
         let delivery = Delivery::start(bytes, permit, limits(Duration::from_millis(300)));
-        let mut stream = Box::pin(delivery.into_stream());
 
         // One 16 KiB chunk per 20 ms is 400 KiB per window: about 1.3 s in
         // all, well past the deadline.
-        let (sent, finished) = drain(&mut stream, Duration::from_millis(20)).await;
+        let (sent, finished) = drain(delivery, Duration::from_millis(20)).await;
         assert!(finished);
         assert_eq!(sent, 1024 * 1024);
         assert_eq!(permits.available_permits(), 1);

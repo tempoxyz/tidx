@@ -6560,6 +6560,7 @@ dependencies = [
  "h2",
  "hex",
  "hex-literal",
+ "http-body",
  "insta",
  "jiter",
  "metrics",
