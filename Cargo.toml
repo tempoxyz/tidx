@@ -95,6 +95,7 @@ regex-lite = "0.1.8"
 # Testing & Benchmarks
 tokio = { version = "1", features = ["test-util"] }
 criterion = { version = "0.5", features = ["async_tokio", "html_reports"] }
+h2 = "0.4"
 hex-literal = "0.4"
 insta = "1.46.3"
 serial_test = "3"

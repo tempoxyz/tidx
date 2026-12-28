@@ -6557,6 +6557,7 @@ dependencies = [
  "form_urlencoded",
  "futures",
  "glob",
+ "h2",
  "hex",
  "hex-literal",
  "insta",

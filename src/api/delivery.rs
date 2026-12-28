@@ -26,10 +26,9 @@ use tokio::time::Sleep;
 /// closed. Matches the longest query timeout a request can ask for.
 pub const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long a buffered query response holds its permit while it is being
-/// sent. Past it the permit is released, and the response keeps going for as
-/// long as the client keeps up with `MIN_DELIVERY_RATE`. Matches the longest
-/// query timeout.
+/// How long a large query result holds its permit while it is being sent. Past
+/// it the permit is released, and the response keeps going for as long as the
+/// client keeps up with `MIN_DELIVERY_RATE`. Matches the longest query timeout.
 pub const DELIVERY_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Past the deadline, the slowest delivery that is still allowed to finish,
@@ -68,10 +67,14 @@ impl Default for DeliveryLimits {
 /// the response body has been handed to the connection, or until
 /// `DELIVERY_DEADLINE` passes, rather than only until the handler returns.
 ///
-/// A fully buffered response is resent in copied chunks, so its full
-/// allocation is freed once it is sent, or once a delivery past the deadline
-/// falls below `MIN_DELIVERY_RATE`. Streaming responses (live queries) pass
-/// through unchanged: each of their statements takes its own permit.
+/// Only a successful result larger than one chunk keeps its permit. Errors hold
+/// no rows and are often returned before any statement runs, and a small
+/// result takes no more memory than the chunk it would be sent in.
+///
+/// A large result is resent in copied chunks, so its full allocation is freed
+/// once it is sent, or once a delivery past the deadline falls below
+/// `MIN_DELIVERY_RATE`. Streaming responses (live queries) pass through
+/// unchanged: each of their statements takes its own permit.
 pub async fn hold_query_permit(
     State(permits): State<Arc<Semaphore>>,
     request: Request,
@@ -96,7 +99,10 @@ async fn hold_query_permit_with(
     let response = crate::service::QUERY_PERMIT
         .scope(permit.clone(), next.run(request))
         .await;
-    if response.body().size_hint().exact().is_none() {
+    let Some(len) = response.body().size_hint().exact() else {
+        return response;
+    };
+    if !response.status().is_success() || len <= RESPONSE_CHUNK_BYTES as u64 {
         return response;
     }
 
@@ -343,8 +349,11 @@ impl AsyncWrite for StallTimeoutStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::routing::get;
+    use crate::broadcast::Broadcaster;
+    use crate::config::HttpConfig;
+    use axum::routing::{MethodRouter, get};
     use axum::{Json, Router, middleware};
+    use std::collections::HashMap;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpSocket;
 
@@ -365,12 +374,25 @@ mod tests {
     }
 
     async fn start(permits: Arc<Semaphore>, stall: Duration, limits: DeliveryLimits) -> SocketAddr {
+        start_with(get(large), permits, stall, limits).await
+    }
+
+    async fn start_with(
+        handler: MethodRouter,
+        permits: Arc<Semaphore>,
+        stall: Duration,
+        limits: DeliveryLimits,
+    ) -> SocketAddr {
         let router = Router::new().route(
             "/query",
-            get(large).layer(middleware::from_fn(move |request, next| {
+            handler.layer(middleware::from_fn(move |request, next| {
                 hold_query_permit_with(permits.clone(), request, next, limits)
             })),
         );
+        serve(router, stall).await
+    }
+
+    async fn serve(router: Router, stall: Duration) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -394,6 +416,29 @@ mod tests {
             .await
             .unwrap();
         stream
+    }
+
+    /// Sends a request over a new HTTP/2 connection that lets the server send
+    /// `window` bytes of the body, and waits for the response headers. The
+    /// connection stays open for as long as the sender is kept.
+    async fn h2_response(
+        addr: SocketAddr,
+        path: &str,
+        window: u32,
+    ) -> (h2::client::SendRequest<Bytes>, Response<h2::RecvStream>) {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (client, connection) = h2::client::Builder::new()
+            .initial_window_size(window)
+            .handshake::<_, Bytes>(stream)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let mut client = client.ready().await.unwrap();
+        let request = Request::get(format!("http://{addr}{path}"))
+            .body(())
+            .unwrap();
+        let (response, _) = client.send_request(request, true).unwrap();
+        (client, response.await.unwrap())
     }
 
     async fn full_response(addr: SocketAddr) -> Vec<u8> {
@@ -483,6 +528,61 @@ mod tests {
             .await
             .expect("second request never served");
         assert!(response.starts_with(b"HTTP/1.1 200"));
+    }
+
+    #[tokio::test]
+    async fn only_large_results_hold_the_permit_while_they_are_sent() {
+        for (status, len, held) in [
+            (StatusCode::OK, RESPONSE_CHUNK_BYTES, false),
+            (StatusCode::OK, RESPONSE_CHUNK_BYTES + 1, true),
+            (StatusCode::BAD_REQUEST, 8 * RESPONSE_CHUNK_BYTES, false),
+        ] {
+            let permits = Arc::new(Semaphore::new(1));
+            let addr = start_with(
+                get(move || async move { (status, vec![b'x'; len]) }),
+                permits.clone(),
+                WRITE_STALL_TIMEOUT,
+                DeliveryLimits::default(),
+            )
+            .await;
+
+            // The client lets the server send none of the body.
+            let (_client, response) = h2_response(addr, "/query", 0).await;
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                permits.available_permits(),
+                usize::from(!held),
+                "{status}, {len} bytes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_queries_do_not_hold_permits_while_they_are_sent() {
+        let router = crate::api::router_with_options(
+            HashMap::new(),
+            1,
+            Arc::new(Broadcaster::new()),
+            HashMap::new(),
+            &HttpConfig {
+                max_concurrent_queries: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let addr = serve(router, WRITE_STALL_TIMEOUT).await;
+
+        // With one permit, each request is answered although no client has
+        // let the server send the body of the ones before it.
+        let mut stalled = Vec::new();
+        for _ in 0..3 {
+            let response = h2_response(addr, "/query?sql=SELECT%201&chainId=1", 0);
+            let response = tokio::time::timeout(Duration::from_secs(5), response)
+                .await
+                .expect("query waited for an undelivered error response");
+            assert_eq!(response.1.status(), StatusCode::BAD_REQUEST);
+            stalled.push(response);
+        }
     }
 
     /// Reads the whole response `chunk` bytes at a time, pausing between
